@@ -18,6 +18,7 @@
 // Exit codes and PIDs are always within i32 range in practice
 #![allow(clippy::cast_possible_wrap)]
 
+use crate::agy_stream::{AgySessionState, AgyStreamParser, dispatch_agy_stream_event};
 use crate::claude_stream::{
     ClaudeSessionMetrics, ClaudeStreamEvent, ClaudeStreamParser, ContentBlock, UserContentBlock,
 };
@@ -672,6 +673,7 @@ impl PtyExecutor {
             OutputFormat::PiStreamJson => "Pi",
             _ => "Pi-family",
         };
+        let is_agy_stream = output_format == OutputFormat::AgyStreamJson;
 
         if is_pi_family_stream {
             let configured_provider =
@@ -717,6 +719,7 @@ impl PtyExecutor {
         // Claude session state: peak input/cache tokens across turns, plus a
         // cumulative output_tokens sum (see `ClaudeSessionMetrics` for rationale).
         let mut claude_state = ClaudeSessionMetrics::default();
+        let mut agy_state = AgySessionState::new();
         let mut completion: Option<SessionResult> = None;
         let context_window = self.context_window;
         let start_time = Instant::now();
@@ -858,6 +861,26 @@ impl PtyExecutor {
 
                                         family_state.process_line(&line, handler, show_pi_thinking);
                                     }
+                                } else if is_agy_stream {
+                                    // AgyStreamJson format: Parse NDJSON lines from agy
+                                    line_buffer.push_str(text);
+
+                                    while let Some(newline_pos) = line_buffer.find('\n') {
+                                        let line = line_buffer[..newline_pos].to_string();
+                                        line_buffer = line_buffer[newline_pos + 1..].to_string();
+
+                                        if let Some(event) = AgyStreamParser::parse_line(&line)
+                                            && let Some(session_result) = dispatch_agy_stream_event(
+                                                event,
+                                                handler,
+                                                &mut extracted_text,
+                                                &mut agy_state,
+                                                context_window,
+                                            )
+                                        {
+                                            completion = Some(session_result);
+                                        }
+                                    }
                                 } else {
                                     // Text format: Stream raw output directly to handler
                                     // This preserves ANSI escape codes for TUI rendering
@@ -892,6 +915,16 @@ impl PtyExecutor {
                             } else if is_pi_family_stream && !line_buffer.is_empty() {
                                 family_state
                                     .process_line(&line_buffer, handler, show_pi_thinking);
+                            } else if is_agy_stream && !line_buffer.is_empty()
+                                && let Some(event) = AgyStreamParser::parse_line(&line_buffer)
+                                && let Some(session_result) = dispatch_agy_stream_event(
+                                    event,
+                                    handler,
+                                    &mut extracted_text,
+                                    &mut agy_state,
+                                    context_window,
+                                ) {
+                                completion = Some(session_result);
                             }
                             break;
                         }

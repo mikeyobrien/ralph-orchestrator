@@ -191,6 +191,7 @@ impl AuthChecker {
         match backend {
             Backend::Claude => Self::check_claude_auth().await,
             Backend::Kiro => Self::check_kiro_auth().await,
+            Backend::Agy => Self::check_agy_auth().await,
             Backend::OpenCode => Self::check_opencode_auth().await,
         }
     }
@@ -214,6 +215,18 @@ impl AuthChecker {
     async fn check_kiro_auth() -> bool {
         // Similar to Claude
         let output = Command::new(Backend::Kiro.command())
+            .arg("--version")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await;
+
+        matches!(output, Ok(o) if o.status.success())
+    }
+
+    /// Antigravity (agy)-specific authentication check.
+    async fn check_agy_auth() -> bool {
+        let output = Command::new(Backend::Agy.command())
             .arg("--version")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -310,12 +323,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_all_returns_three_backends() {
+    async fn test_check_all_returns_all_backends() {
         let checker = AuthChecker::new();
         let results = checker.check_all().await;
-        assert_eq!(results.len(), 3);
+        assert_eq!(results.len(), 4);
         assert!(results.iter().any(|r| r.backend == Backend::Claude));
         assert!(results.iter().any(|r| r.backend == Backend::Kiro));
+        assert!(results.iter().any(|r| r.backend == Backend::Agy));
         assert!(results.iter().any(|r| r.backend == Backend::OpenCode));
     }
 

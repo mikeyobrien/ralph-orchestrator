@@ -33,7 +33,7 @@ pub struct BackendMetadata {
 /// The catalog of built-in backends in canonical auto-detection order.
 ///
 /// Order exactly preserves the historic `auto_detect::DEFAULT_PRIORITY`,
-/// including Roo, with OMP appended last (the newest named backend) so existing
+/// including Roo, with OMP and then Antigravity appended after it so existing
 /// installations keep selecting the same backend. New named backends are
 /// appended here (and only here) to appear in detection, validation, help, and
 /// install guidance simultaneously.
@@ -61,6 +61,18 @@ static CATALOG: &[BackendMetadata] = &[
         display_name: "Gemini",
         command: "gemini",
         install_url: "https://cloud.google.com/gemini",
+    },
+    BackendMetadata {
+        id: "agy",
+        display_name: "Antigravity",
+        command: "agy",
+        install_url: "https://antigravity.google",
+    },
+    BackendMetadata {
+        id: "antigravity",
+        display_name: "Antigravity",
+        command: "agy",
+        install_url: "https://antigravity.google",
     },
     BackendMetadata {
         id: "codex",
@@ -133,8 +145,8 @@ pub fn is_named(name: &str) -> bool {
 
 /// The executable command for a backend, if it is catalogued.
 ///
-/// Both `kiro` and `kiro-acp` map to `kiro-cli`; every other built-in backend
-/// uses its own name as the command.
+/// Both `kiro` and `kiro-acp` map to `kiro-cli` and `antigravity` maps to `agy`;
+/// every other built-in backend uses its own name as the command.
 pub fn command_for(name: &str) -> Option<&'static str> {
     lookup(name).map(|metadata| metadata.command)
 }
@@ -168,10 +180,22 @@ mod tests {
     use std::collections::HashSet;
 
     /// The exact canonical order the catalog must preserve (historic
-    /// `auto_detect::DEFAULT_PRIORITY`, including Roo, with OMP appended last).
+    /// `auto_detect::DEFAULT_PRIORITY`, including Roo, with OMP appended at the tail).
     const EXPECTED_ORDER: &[&str] = &[
-        "claude", "kiro", "kiro-acp", "gemini", "codex", "forge", "amp", "copilot", "opencode",
-        "pi", "roo", "omp",
+        "claude",
+        "kiro",
+        "kiro-acp",
+        "gemini",
+        "agy",
+        "antigravity",
+        "codex",
+        "forge",
+        "amp",
+        "copilot",
+        "opencode",
+        "pi",
+        "roo",
+        "omp",
     ];
 
     #[test]
@@ -201,23 +225,12 @@ mod tests {
     }
 
     #[test]
-    fn omp_is_present_and_last() {
-        // OMP is the newest named backend, appended after Roo so existing
-        // installations keep their detection order. Roo remains present.
+    fn newest_backends_are_appended_after_roo() {
+        // New named backends are appended after Roo so existing installations
+        // keep their detection order. Roo remains present. OMP is the tail;
+        // agy/antigravity were promoted to after gemini for detection priority.
         let ids: Vec<&str> = iter().map(|m| m.id).collect();
         assert!(ids.contains(&"roo"), "roo must remain in the catalog");
-        assert_eq!(
-            ids.last().copied(),
-            Some("omp"),
-            "omp must be appended last"
-        );
-    }
-
-    #[test]
-    fn tail_order_is_pi_then_roo_then_omp() {
-        // The three trailing entries are stable: pi, roo, omp. Guards against a
-        // future append that reorders the tail.
-        let ids: Vec<&str> = iter().map(|m| m.id).collect();
         let len = ids.len();
         assert_eq!(&ids[len - 3..], &["pi", "roo", "omp"]);
     }
@@ -239,12 +252,12 @@ mod tests {
     }
 
     #[test]
-    fn named_backends_use_own_command_except_kiro_family() {
+    fn named_backends_use_own_command_except_aliases() {
         for metadata in iter() {
-            let expected = if metadata.id == "kiro" || metadata.id == "kiro-acp" {
-                "kiro-cli"
-            } else {
-                metadata.id
+            let expected = match metadata.id {
+                "kiro" | "kiro-acp" => "kiro-cli",
+                "antigravity" => "agy",
+                id => id,
             };
             assert_eq!(
                 metadata.command, expected,

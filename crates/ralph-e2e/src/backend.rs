@@ -13,6 +13,8 @@ pub enum Backend {
     Claude,
     /// Kiro CLI backend
     Kiro,
+    /// Antigravity (agy) CLI backend
+    Agy,
     /// OpenCode CLI backend
     OpenCode,
 }
@@ -23,20 +25,26 @@ impl Backend {
         match self {
             Backend::Claude => "claude",
             Backend::Kiro => "kiro-cli",
+            Backend::Agy => "agy",
             Backend::OpenCode => "opencode",
         }
     }
 
     /// Returns all available backends.
     pub fn all() -> &'static [Backend] {
-        &[Backend::Claude, Backend::Kiro, Backend::OpenCode]
+        &[
+            Backend::Claude,
+            Backend::Kiro,
+            Backend::Agy,
+            Backend::OpenCode,
+        ]
     }
 
     /// Returns the default timeout for this backend.
     pub fn default_timeout(&self) -> Duration {
         match self {
             Backend::Claude => Duration::from_mins(10), // 10 minutes - Claude iterations can take 60-120s each
-            Backend::Kiro | Backend::OpenCode => Duration::from_mins(5), // 5 minutes
+            Backend::Kiro | Backend::Agy | Backend::OpenCode => Duration::from_mins(5), // 5 minutes
         }
     }
 
@@ -44,7 +52,7 @@ impl Backend {
     pub fn default_max_iterations(&self) -> u32 {
         match self {
             Backend::Claude => 5, // Extra buffer for LLM non-determinism
-            Backend::Kiro | Backend::OpenCode => 3,
+            Backend::Kiro | Backend::Agy | Backend::OpenCode => 3,
         }
     }
 
@@ -53,6 +61,7 @@ impl Backend {
         match self {
             Backend::Claude => "claude",
             Backend::Kiro => "kiro",
+            Backend::Agy => "agy",
             Backend::OpenCode => "opencode",
         }
     }
@@ -63,6 +72,7 @@ impl fmt::Display for Backend {
         match self {
             Backend::Claude => write!(f, "Claude"),
             Backend::Kiro => write!(f, "Kiro"),
+            Backend::Agy => write!(f, "Agy"),
             Backend::OpenCode => write!(f, "OpenCode"),
         }
     }

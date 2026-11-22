@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use ralph_adapters::{
-    AcpExecutor, ClaudeStreamEvent, ClaudeStreamParser, CliBackend, CliExecutor,
+    AcpExecutor, AgyStreamParser, ClaudeStreamEvent, ClaudeStreamParser, CliBackend, CliExecutor,
     ConsoleStreamHandler, ContentBlock, CopilotStreamParser, JsonRpcStreamHandler,
     OutputFormat as BackendOutputFormat, PiFamilyAssistantEvent, PiFamilyContentBlock,
     PiFamilyEvent, PiFamilyStreamParser, PrettyStreamHandler, PtyConfig, PtyExecutor,
@@ -4412,6 +4412,7 @@ fn normalize_cli_output_for_parsing(
 ) -> String {
     match output_format {
         BackendOutputFormat::StreamJson => extract_claude_stream_text(raw_output),
+        BackendOutputFormat::AgyStreamJson => AgyStreamParser::extract_all_text(raw_output),
         BackendOutputFormat::CopilotStreamJson => CopilotStreamParser::extract_all_text(raw_output),
         // Pi-family text now flows from the structured ExecutionResult (the
         // shared processor owns extraction), so no raw re-parse arm is needed.
@@ -4643,8 +4644,9 @@ async fn execute_pty(
         // Use streaming handler for non-interactive mode (respects verbosity)
         // Use PrettyStreamHandler for StreamJson backends (Claude) on TTY for markdown rendering
         // Use ConsoleStreamHandler for Text format backends (Kiro, Gemini, etc.) for immediate output
-        let use_pretty =
-            backend.output_format == BackendOutputFormat::StreamJson && stdout().is_terminal();
+        let use_pretty = (backend.output_format == BackendOutputFormat::StreamJson
+            || backend.output_format == BackendOutputFormat::AgyStreamJson)
+            && stdout().is_terminal();
 
         match verbosity {
             Verbosity::Quiet => {
@@ -6627,6 +6629,39 @@ fn extract_readable_delta(line: &str, output_format: BackendOutputFormat) -> Opt
                         Some(format!("✗ {}\n", truncate_wave_worker_preview(&output)))
                     } else {
                         Some(format!("→ {}\n", truncate_wave_worker_preview(&output)))
+                    }
+                }
+                _ => None,
+            }
+        }
+        BackendOutputFormat::AgyStreamJson => {
+            use ralph_adapters::AgyStreamEvent;
+            match AgyStreamParser::parse_line(line) {
+                Some(AgyStreamEvent::StepUpdate { step_update }) => {
+                    if step_update.step_type.as_deref() == Some("agent_response") {
+                        step_update.text_delta
+                    } else if step_update.step_type.as_deref() == Some("tool") {
+                        if let Some(tool_info) = step_update.tool_info {
+                            if step_update.state.as_deref() == Some("ACTIVE") {
+                                let name = tool_info
+                                    .name
+                                    .or(step_update.tool_name)
+                                    .unwrap_or_else(|| "tool".to_string());
+                                let params =
+                                    tool_info.parameters.unwrap_or(serde_json::Value::Null);
+                                Some(format!("⚙ {name}({params})\n"))
+                            } else if step_update.state.as_deref() == Some("DONE") {
+                                tool_info.output.map(|out| {
+                                    format!("→ {}\n", truncate_wave_worker_preview(&out))
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
                 }
                 _ => None,
@@ -10361,6 +10396,21 @@ hats:
     }
 
     #[test]
+    fn test_normalize_cli_output_for_parsing_extracts_agy_text() {
+        let raw = concat!(
+            "{\"event\":\"init\",\"conversation_id\":\"c1\"}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"First line\\n\"}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"LOOP_COMPLETE\\n\"}}\n",
+            "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"First line\\nLOOP_COMPLETE\\n\"}}\n"
+        );
+
+        assert_eq!(
+            normalize_cli_output_for_parsing(BackendOutputFormat::AgyStreamJson, raw),
+            "First line\nLOOP_COMPLETE\n"
+        );
+    }
+
+    #[test]
     fn test_wave_worker_execution_mode_supports_all_backend_formats() {
         assert_eq!(
             wave_worker_execution_mode(BackendOutputFormat::Text),
@@ -10380,6 +10430,10 @@ hats:
         );
         assert_eq!(
             wave_worker_execution_mode(BackendOutputFormat::CopilotStreamJson),
+            WaveWorkerExecutionMode::Pty
+        );
+        assert_eq!(
+            wave_worker_execution_mode(BackendOutputFormat::AgyStreamJson),
             WaveWorkerExecutionMode::Pty
         );
         assert_eq!(
@@ -10421,6 +10475,18 @@ hats:
                 BackendOutputFormat::Text,
                 WaveWorkerExecutionMode::Pty,
                 "execution-mode:named:kiro",
+            ),
+            (
+                "agy",
+                BackendOutputFormat::AgyStreamJson,
+                WaveWorkerExecutionMode::Pty,
+                "execution-mode:named:agy",
+            ),
+            (
+                "antigravity",
+                BackendOutputFormat::AgyStreamJson,
+                WaveWorkerExecutionMode::Pty,
+                "execution-mode:named:antigravity",
             ),
             (
                 "gemini",
@@ -11145,6 +11211,19 @@ EOF"#,
     }
 
     #[cfg(unix)]
+    fn agy_backend_body(payload: &str) -> String {
+        format!(
+            r#"printf '%s\n' \
+'{{"event":"init","conversation_id":"c1"}}' \
+'{{"event":"step_update","step_update":{{"step_type":"agent_response","text_delta":"hello from named agy"}}}}' \
+'{{"event":"result","result":{{"status":"SUCCESS","response":"hello from named agy"}}}}'
+cat <<'EOF' > "$RALPH_EVENTS_FILE"
+{{"topic":"review.done","payload":"{payload}","ts":"2026-01-01T00:00:00Z"}}
+EOF"#,
+        )
+    }
+
+    #[cfg(unix)]
     fn invocation_capture_backend_body(payload: &str) -> String {
         format!(
             r#"python3 -c '
@@ -11406,7 +11485,7 @@ EOF"#,
 
     #[cfg(unix)]
     fn body_with_post_event_sleep(body: String) -> String {
-        format!("{body}\npython3 - <<'PY'\nimport time\ntime.sleep(2)\nPY")
+        format!("{body}\nsleep 2")
     }
 
     #[cfg(unix)]
@@ -11618,6 +11697,18 @@ EOF"#,
         .await;
 
         assert_single_success_marked(&completed, "pi stream ok", "output-format:pi-stream-json");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_execute_wave_supports_agy_stream_json_backend() {
+        let completed = run_wave_for_backend(
+            BackendOutputFormat::AgyStreamJson,
+            &agy_backend_body("agy stream ok"),
+        )
+        .await;
+
+        assert_single_success_marked(&completed, "agy stream ok", "output-format:agy-stream-json");
     }
 
     #[cfg(unix)]
@@ -12024,6 +12115,27 @@ EOF"#,
             assert_eq!(result.events[0].topic.as_str(), "review.done");
         }
         emit_wave_validation_marker("omp-wave:aggregation:two-payloads", &["backend"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_execute_wave_supports_named_agy_backend() {
+        let completed =
+            run_wave_for_named_backend("agy", &agy_backend_body("agy backend ok")).await;
+        assert_single_success_marked(&completed, "agy backend ok", "named-backend:agy");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_execute_wave_supports_named_antigravity_backend() {
+        let completed =
+            run_wave_for_named_backend("antigravity", &agy_backend_body("antigravity backend ok"))
+                .await;
+        assert_single_success_marked(
+            &completed,
+            "antigravity backend ok",
+            "named-backend:antigravity",
+        );
     }
 
     #[cfg(unix)]
@@ -13837,24 +13949,30 @@ sleep 300
         process_pending_merges_with_command(repo_root, ralph_path.as_os_str());
 
         // Wait for subprocess to finish writing
-        std::thread::sleep(std::time::Duration::from_millis(500));
-
-        // Verify a log file was created under .ralph/diagnostics/logs/
         let logs_dir = repo_root.join(".ralph/diagnostics/logs");
+        let mut log_content = String::new();
+        for _ in 0..60 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if logs_dir.exists()
+                && let Ok(entries) = std::fs::read_dir(&logs_dir)
+            {
+                let log_files: Vec<_> = entries
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("ralph-merge-"))
+                    .collect();
+                if !log_files.is_empty()
+                    && let Ok(content) = std::fs::read_to_string(log_files[0].path())
+                {
+                    if content.contains("stdout output") && content.contains("stderr output") {
+                        log_content = content;
+                        break;
+                    }
+                    log_content = content;
+                }
+            }
+        }
+
         assert!(logs_dir.exists(), "diagnostics logs directory should exist");
-
-        let log_files: Vec<_> = std::fs::read_dir(&logs_dir)
-            .expect("read logs dir")
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with("ralph-merge-"))
-            .collect();
-        assert!(
-            !log_files.is_empty(),
-            "should have at least one merge subprocess log file"
-        );
-
-        // Verify the log file contains the subprocess output
-        let log_content = std::fs::read_to_string(log_files[0].path()).expect("read log file");
         assert!(
             log_content.contains("stdout output"),
             "log file should contain stdout, got: {log_content}"

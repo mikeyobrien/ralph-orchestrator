@@ -2230,7 +2230,15 @@ mod tests {
                 let resp = client.create_terminal(req).await.unwrap();
                 let tid = resp.terminal_id.clone();
 
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                for _ in 0..50 {
+                    let out_req = TerminalOutputRequest::new("test-session", tid.clone());
+                    if let Ok(out_resp) = client.terminal_output(out_req).await
+                        && out_resp.output.contains("ready")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
 
                 let kill_client = Rc::clone(&client);
                 let kill_tid = tid.clone();

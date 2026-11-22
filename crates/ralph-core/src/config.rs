@@ -1468,6 +1468,7 @@ pub fn resolve_context_window_for_backend(cfg: &RalphConfig, backend: &str) -> u
     }
     match backend {
         "claude" | "pi" => 200_000,
+        "agy" | "antigravity" => 1_000_000,
         _ => 0,
     }
 }
@@ -3141,6 +3142,14 @@ mod tests {
             resolve_context_window_for_backend(&config, "claude"),
             200_000
         );
+        assert_eq!(
+            resolve_context_window_for_backend(&config, "agy"),
+            1_000_000
+        );
+        assert_eq!(
+            resolve_context_window_for_backend(&config, "antigravity"),
+            1_000_000
+        );
         assert_eq!(resolve_context_window_for_backend(&config, "gemini"), 0);
 
         config.event_loop.context_window_tokens = Some(1_000_000);
@@ -3244,8 +3253,20 @@ agent_priority: [gemini, claude, codex]
         assert_eq!(
             priority,
             vec![
-                "claude", "kiro", "kiro-acp", "gemini", "codex", "forge", "amp", "copilot",
-                "opencode", "pi", "roo", "omp"
+                "claude",
+                "kiro",
+                "kiro-acp",
+                "gemini",
+                "agy",
+                "antigravity",
+                "codex",
+                "forge",
+                "amp",
+                "copilot",
+                "opencode",
+                "pi",
+                "roo",
+                "omp",
             ]
         );
     }
