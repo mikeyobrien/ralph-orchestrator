@@ -5,6 +5,8 @@
 #[cfg(test)]
 mod gate_tests;
 mod gating;
+#[cfg(test)]
+mod guidance_tests;
 mod loop_state;
 #[cfg(test)]
 mod script_hat_tests;
@@ -1490,6 +1492,41 @@ impl EventLoop {
         self.ralph.set_robot_guidance(self.robot_guidance.clone());
     }
 
+    /// An acknowledgment consumes control state; it is not another human request.
+    /// Keep durable scratchpad guidance, but retire its active acknowledgment prompt.
+    fn acknowledge_robot_guidance(&mut self, event: &Event, pending: &mut Vec<Event>) {
+        let (current, remaining): (Vec<_>, Vec<_>) = std::mem::take(pending)
+            .into_iter()
+            .partition(|event| event.topic.as_str() == "human.guidance");
+        *pending = remaining;
+        let mut acknowledged = self.bus.take_human_pending_topic("human.guidance");
+        acknowledged.extend(current);
+        let had_guidance = !self.state.unacknowledged_guidance.is_empty()
+            || !self.robot_guidance.is_empty()
+            || !acknowledged.is_empty();
+        // Messages not yet consumed by a prompt still need the normal durable
+        // handoff before their acknowledgment obligation is retired.
+        self.persist_guidance_to_scratchpad(&acknowledged);
+        info!(
+            payload = %event.payload,
+            guidance_count = self.state.unacknowledged_guidance.len(),
+            "human.guidance acknowledged"
+        );
+        self.state.unacknowledged_guidance.clear();
+        self.robot_guidance.clear();
+        self.ralph.clear_robot_guidance();
+        self.state.record_event(event);
+
+        // Guidance can be acknowledged in the same read, including during a robot
+        // wait. Do not re-inject those older messages; later guidance stays pending.
+        if had_guidance {
+            pending.push(Event::new(
+                "task.resume",
+                "Human guidance acknowledged. Continue the unfinished objective and existing tasks; do not acknowledge the acknowledgment.",
+            ));
+        }
+    }
+
     /// Prepends auto-injected skill content to the prompt.
     ///
     /// This generalizes the former `prepend_memories()` into a skill auto-injection
@@ -2671,13 +2708,10 @@ impl EventLoop {
             }
 
             if event.topic.as_str() == "human.guidance.ack" {
-                info!(
-                    payload = %payload,
-                    guidance_count = self.state.unacknowledged_guidance.len(),
-                    "human.guidance acknowledged"
+                self.acknowledge_robot_guidance(
+                    &Event::new(event.topic.as_str(), &payload),
+                    &mut validated_events,
                 );
-                self.state.unacknowledged_guidance.clear();
-                validated_events.push(Event::new(event.topic.as_str(), &payload));
                 continue;
             }
 
@@ -3162,13 +3196,7 @@ impl EventLoop {
             }
 
             if event.topic.as_str() == "human.guidance.ack" {
-                info!(
-                    payload = %payload,
-                    guidance_count = self.state.unacknowledged_guidance.len(),
-                    "human.guidance acknowledged during robot wait"
-                );
-                self.state.unacknowledged_guidance.clear();
-                validated_events.push(event);
+                self.acknowledge_robot_guidance(&event, &mut validated_events);
                 continue;
             }
 

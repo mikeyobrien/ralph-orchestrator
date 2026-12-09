@@ -147,6 +147,16 @@ impl EventBus {
         std::mem::take(&mut self.human_pending)
     }
 
+    /// Consumes one human control topic without re-publishing unrelated replies.
+    pub fn take_human_pending_topic(&mut self, topic: &str) -> Vec<Event> {
+        let (selected, remaining) = self
+            .take_human_pending()
+            .into_iter()
+            .partition(|event| event.topic.as_str() == topic);
+        self.human_pending = remaining;
+        selected
+    }
+
     /// Returns a reference to pending events for a hat without consuming them.
     pub fn peek_pending(&self, hat_id: &HatId) -> Option<&Vec<Event>> {
         self.pending.get(hat_id)
