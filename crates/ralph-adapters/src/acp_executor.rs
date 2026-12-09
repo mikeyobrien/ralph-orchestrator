@@ -238,6 +238,7 @@ fn terminal_exit_status(status: std::process::ExitStatus) -> TerminalExitStatus 
 struct RalphAcpClient {
     tx: mpsc::UnboundedSender<AcpEvent>,
     terminals: Terminals,
+    launch: Option<(CliBackend, PathBuf)>,
 }
 
 impl RalphAcpClient {
@@ -368,11 +369,27 @@ impl agent_client_protocol::Client for RalphAcpClient {
         #[cfg(unix)]
         cmd.process_group(0);
 
+        if let Some((backend, workspace)) = &self.launch {
+            cmd.current_dir(workspace);
+            crate::cli_executor::inject_ralph_runtime_env(&mut cmd, workspace);
+            cmd.envs(backend.env_vars.iter().map(|(key, value)| (key, value)));
+        }
         if let Some(cwd) = &args.cwd {
             cmd.current_dir(cwd);
         }
         for env_var in &args.env {
             cmd.env(&env_var.name, &env_var.value);
+        }
+        // A terminal may change cwd, but event routing still belongs to this loop.
+        if let Some((backend, _)) = &self.launch {
+            for (key, value) in &backend.env_vars {
+                if key == "RALPH_EVENTS_FILE" || key == "RALPH_WORKSPACE_ROOT" {
+                    cmd.env(key, value);
+                }
+            }
+        }
+        if let Some(cwd) = &args.cwd {
+            cmd.env("PWD", cwd);
         }
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -913,6 +930,7 @@ pub struct AcpExecutor {
 
 impl AcpExecutor {
     pub fn new(backend: CliBackend, workspace_root: PathBuf) -> Self {
+        let workspace_root = backend.launch_workspace().unwrap_or(workspace_root);
         Self {
             backend,
             workspace_root,
@@ -1079,6 +1097,9 @@ async fn run_acp_lifecycle_inner(
     // Spawn child process in its own process group so we can kill the
     // entire tree (including MCP servers) with a single group signal.
     let mut cmd = tokio::process::Command::new(&backend.command);
+    cmd.current_dir(workspace_root);
+    crate::cli_executor::inject_ralph_runtime_env(&mut cmd, workspace_root);
+    cmd.envs(backend.env_vars.iter().map(|(key, value)| (key, value)));
     cmd.args(&backend.args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1117,6 +1138,7 @@ async fn run_acp_lifecycle_inner(
     let client = RalphAcpClient {
         tx: tx.clone(),
         terminals: Rc::clone(&terminals),
+        launch: Some((backend.clone(), workspace_root.clone())),
     };
 
     let (conn, io_task) = ClientSideConnection::new(
@@ -1279,10 +1301,40 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let terminals: Terminals = Rc::new(RefCell::new(HashMap::new()));
         let client = RalphAcpClient {
+            launch: None,
             tx,
             terminals: Rc::clone(&terminals),
         };
         (client, rx, terminals)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_launch_uses_loop_workspace_and_exact_journal() {
+        use agent_client_protocol::Client;
+        tokio::task::LocalSet::new().run_until(async {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            let journal = temp.path().join("exact.jsonl");
+            let mut backend = CliBackend::kiro_acp();
+            backend.set_launch_context(&workspace, &journal);
+            let (mut client, _rx, _) = test_client();
+            client.launch = Some((backend, workspace.clone()));
+            let request = CreateTerminalRequest::new("session", "/bin/sh").args(vec![
+                "-c".into(),
+                "pwd -P > capture; printf '%s\\n' \"$RALPH_WORKSPACE_ROOT\" \"$RALPH_EVENTS_FILE\" >> capture; printf owned > \"$RALPH_EVENTS_FILE\"".into(),
+            ]);
+            let response = client.create_terminal(request).await.unwrap();
+            let exit = client.wait_for_terminal_exit(WaitForTerminalExitRequest::new("session", response.terminal_id)).await.unwrap();
+            assert_eq!(exit.exit_status.exit_code, Some(0));
+            let capture = std::fs::read_to_string(workspace.join("capture")).unwrap();
+            let lines: Vec<_> = capture.lines().collect();
+            assert_eq!(PathBuf::from(lines[0]), workspace.canonicalize().unwrap());
+            assert_eq!(PathBuf::from(lines[1]), workspace);
+            assert_eq!(PathBuf::from(lines[2]), journal);
+            assert_eq!(std::fs::read_to_string(journal).unwrap(), "owned");
+        }).await;
     }
 
     #[cfg(unix)]

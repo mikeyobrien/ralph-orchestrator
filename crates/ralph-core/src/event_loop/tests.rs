@@ -4859,6 +4859,150 @@ impl ralph_proto::RobotService for DurableResponseRobotService {
     fn stop(self: Box<Self>) {}
 }
 
+/// Replace discovery at both handoffs, while the transport remains pinned to
+/// the journal selected when the loop started.
+struct MarkerReplacingRobotService {
+    marker: PathBuf,
+    journal: PathBuf,
+    replacement_before_wait: PathBuf,
+    replacement_during_wait: PathBuf,
+    durable: bool,
+}
+
+impl ralph_proto::RobotService for MarkerReplacingRobotService {
+    fn send_question(&self, _: &str) -> anyhow::Result<i32> {
+        std::fs::write(&self.marker, self.replacement_before_wait.to_str().unwrap())?;
+        Ok(1)
+    }
+
+    fn wait_for_response(&self, events_path: &Path) -> anyhow::Result<Option<String>> {
+        assert_eq!(
+            events_path, self.journal,
+            "robot wait must use the reader's journal"
+        );
+        let mut reader = crate::event_reader::EventReader::new(events_path);
+        assert!(
+            reader
+                .read_new_events()?
+                .events
+                .iter()
+                .any(|event| event.topic == "human.interact")
+        );
+        std::fs::write(&self.marker, self.replacement_during_wait.to_str().unwrap())?;
+        if self.durable {
+            write_event_to_jsonl(&self.journal, "human.response", "approved");
+        }
+        write_event_to_jsonl(&self.journal, "human.guidance", "guidance during wait");
+        Ok(Some("approved".into()))
+    }
+
+    fn response_events_are_durable(&self) -> bool {
+        self.durable
+    }
+    fn send_checkin(
+        &self,
+        _: u32,
+        _: Duration,
+        _: Option<&ralph_proto::CheckinContext>,
+    ) -> anyhow::Result<i32> {
+        Ok(0)
+    }
+    fn timeout_secs(&self) -> u64 {
+        5
+    }
+    fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(false))
+    }
+    fn stop(self: Box<Self>) {}
+}
+
+fn assert_robot_journal_survives_marker_replacement(durable: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = crate::LoopContext::primary(temp.path().to_path_buf());
+    ctx.ensure_directories().unwrap();
+    let journal = temp.path().join(".ralph/original-run.jsonl");
+    let before_wait = temp.path().join(".ralph/other-run.jsonl");
+    let during_wait = temp.path().join(".ralph/newest-run.jsonl");
+    for decoy in [&before_wait, &during_wait] {
+        std::fs::write(decoy, "unrelated journal must remain untouched\n").unwrap();
+    }
+    std::fs::write(ctx.current_events_marker(), ".ralph/original-run.jsonl").unwrap();
+    let mut config = RalphConfig::default();
+    config.core.workspace_root = temp.path().to_path_buf();
+    let mut event_loop = EventLoop::with_context(config, ctx.clone());
+    event_loop.initialize("Test pinned robot journal");
+    event_loop.set_robot_service(Box::new(MarkerReplacingRobotService {
+        marker: ctx.current_events_marker(),
+        journal: journal.clone(),
+        replacement_before_wait: before_wait.clone(),
+        replacement_during_wait: during_wait.clone(),
+        durable,
+    }));
+    write_event_to_jsonl(&journal, "human.interact", "Please review this plan");
+    event_loop.process_events_from_jsonl().unwrap();
+    let mut delivered = event_loop.bus().take_human_pending();
+    event_loop.process_events_from_jsonl().unwrap();
+    delivered.extend(event_loop.bus().take_human_pending());
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|event| event.topic.as_str() == "human.response" && event.payload == "approved")
+            .count(),
+        1
+    );
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|event| event.topic.as_str() == "human.guidance"
+                && event.payload == "guidance during wait")
+            .count(),
+        1
+    );
+
+    // Independently read persisted state, not just the transport's return value.
+    let mut reader = crate::event_reader::EventReader::new(&journal);
+    let persisted = reader.read_new_events().unwrap().events;
+    assert_eq!(
+        persisted
+            .iter()
+            .filter(|event| event.topic == "human.response"
+                && event.payload.as_deref() == Some("approved"))
+            .count(),
+        1
+    );
+    assert_eq!(event_loop.events_path(), journal);
+    event_loop.process_events_from_jsonl().unwrap();
+    assert!(
+        event_loop.bus().take_human_pending().is_empty(),
+        "persisted response and guidance must not replay"
+    );
+    write_event_to_jsonl(&journal, "human.guidance", "later original-journal event");
+    event_loop.process_events_from_jsonl().unwrap();
+    let later = event_loop.bus().take_human_pending();
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].payload, "later original-journal event");
+    for decoy in [&before_wait, &during_wait] {
+        assert_eq!(
+            std::fs::read_to_string(decoy).unwrap(),
+            "unrelated journal must remain untouched\n"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(ctx.current_events_marker()).unwrap(),
+        during_wait.to_str().unwrap()
+    );
+}
+
+#[test]
+fn test_non_durable_robot_journal_survives_marker_replacement() {
+    assert_robot_journal_survives_marker_replacement(false);
+}
+
+#[test]
+fn test_durable_robot_journal_survives_marker_replacement() {
+    assert_robot_journal_survives_marker_replacement(true);
+}
+
 struct NonDurableResponseWithGuidanceRobotService;
 
 impl ralph_proto::RobotService for NonDurableResponseWithGuidanceRobotService {
