@@ -500,7 +500,7 @@ impl EventLoop {
         let active_path = &self.ralph.active_scratchpad().path;
 
         match self.loop_context.as_ref() {
-            Some(ctx) => ctx.workspace().join(active_path),
+            Some(ctx) => ctx.resolve_scratchpad_path(active_path),
             None => PathBuf::from(active_path),
         }
     }
@@ -508,10 +508,11 @@ impl EventLoop {
     /// Returns the global scratchpad path (ignoring per-hat overrides).
     /// Used for guidance persistence which is cross-hat state.
     fn global_scratchpad_path(&self) -> PathBuf {
-        self.loop_context
-            .as_ref()
-            .map(|ctx| ctx.scratchpad_path())
-            .unwrap_or_else(|| PathBuf::from(&self.config.core.scratchpad.path))
+        let configured = &self.config.core.scratchpad.path;
+        match self.loop_context.as_ref() {
+            Some(ctx) => ctx.resolve_scratchpad_path(configured),
+            None => PathBuf::from(configured),
+        }
     }
 
     /// Returns the current loop state.

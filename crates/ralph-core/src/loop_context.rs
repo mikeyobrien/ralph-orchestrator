@@ -190,11 +190,14 @@ impl LoopContext {
         self.agent_dir().join("tasks.jsonl")
     }
 
-    /// Path to the scratchpad markdown file.
+    /// Resolves a configured scratchpad path (e.g. `core.scratchpad.path` or a
+    /// per-hat override) relative to this loop's workspace.
     ///
-    /// Each loop has its own isolated scratchpad.
-    pub fn scratchpad_path(&self) -> PathBuf {
-        self.agent_dir().join("scratchpad.md")
+    /// Relative paths join onto `self.workspace()`; absolute paths are returned
+    /// unchanged. Requiring the configured path prevents callers from silently
+    /// falling back to `.ralph/agent/scratchpad.md` when a custom path is set.
+    pub fn resolve_scratchpad_path(&self, configured_path: impl AsRef<Path>) -> PathBuf {
+        self.workspace.join(configured_path)
     }
 
     /// Path to the memories markdown file.
@@ -629,8 +632,16 @@ mod tests {
             PathBuf::from("/project/.ralph/agent/tasks.jsonl")
         );
         assert_eq!(
-            ctx.scratchpad_path(),
+            ctx.resolve_scratchpad_path(".ralph/agent/scratchpad.md"),
             PathBuf::from("/project/.ralph/agent/scratchpad.md")
+        );
+        assert_eq!(
+            ctx.resolve_scratchpad_path(".ralph/debug/global.md"),
+            PathBuf::from("/project/.ralph/debug/global.md")
+        );
+        assert_eq!(
+            ctx.resolve_scratchpad_path("/tmp/custom-scratchpad.md"),
+            PathBuf::from("/tmp/custom-scratchpad.md")
         );
         assert_eq!(
             ctx.memories_path(),
@@ -682,8 +693,12 @@ mod tests {
             PathBuf::from("/project/.worktrees/loop-1234-abcd/.ralph/agent/tasks.jsonl")
         );
         assert_eq!(
-            ctx.scratchpad_path(),
+            ctx.resolve_scratchpad_path(".ralph/agent/scratchpad.md"),
             PathBuf::from("/project/.worktrees/loop-1234-abcd/.ralph/agent/scratchpad.md")
+        );
+        assert_eq!(
+            ctx.resolve_scratchpad_path(".ralph/debug/global.md"),
+            PathBuf::from("/project/.worktrees/loop-1234-abcd/.ralph/debug/global.md")
         );
 
         // Memories path is in worktree (symlink to main repo)

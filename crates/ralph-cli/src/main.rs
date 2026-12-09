@@ -1781,8 +1781,10 @@ async fn run_command(
     // Update workspace_root in config if running in worktree
     if !loop_context.is_primary() {
         config.core.workspace_root = loop_context.workspace().to_path_buf();
-        // Also update scratchpad path to use worktree location
-        config.core.scratchpad.path = loop_context.scratchpad_path().to_string_lossy().to_string();
+        config.core.scratchpad.path = loop_context
+            .resolve_scratchpad_path(&config.core.scratchpad.path)
+            .to_string_lossy()
+            .to_string();
         debug!(
             "Running in worktree: workspace={}, scratchpad={}",
             config.core.workspace_root.display(),
