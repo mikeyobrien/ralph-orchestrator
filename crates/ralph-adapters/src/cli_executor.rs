@@ -111,7 +111,9 @@ impl CliExecutor {
 
         // Set working directory to current directory (mirrors PTY executor behavior)
         // Use fallback to "." if current_dir fails (e.g., E2E test workspaces)
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let cwd = self.backend.launch_workspace().unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        });
         command.current_dir(&cwd);
         inject_ralph_runtime_env(&mut command, &cwd);
 
@@ -457,7 +459,7 @@ fn join_error_to_io(error: tokio::task::JoinError) -> std::io::Error {
     std::io::Error::other(error.to_string())
 }
 
-fn inject_ralph_runtime_env(command: &mut Command, workspace_root: &std::path::Path) {
+pub(crate) fn inject_ralph_runtime_env(command: &mut Command, workspace_root: &std::path::Path) {
     let Ok(current_exe) = env::current_exe() else {
         return;
     };

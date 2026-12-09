@@ -1081,6 +1081,11 @@ impl EventLoop {
         }
     }
 
+    /// The exact journal selected when this loop was constructed, including resume.
+    pub fn events_path(&self) -> &Path {
+        self.event_reader.path()
+    }
+
     /// Checks if any hats have pending events.
     ///
     /// Use this after `process_output` to detect if the LLM failed to publish an event.
@@ -3022,27 +3027,10 @@ impl EventLoop {
                 // Block: poll events file for human.response
                 // Per spec, even on send failure we treat as timeout (continue without blocking)
                 if send_ok {
-                    // Read the active events path from the current-events marker,
-                    // falling back to the default events.jsonl if not available.
-                    let events_path = self
-                        .loop_context
-                        .as_ref()
-                        .and_then(|ctx| {
-                            std::fs::read_to_string(ctx.current_events_marker())
-                                .ok()
-                                .map(|s| ctx.workspace().join(s.trim()))
-                        })
-                        .or_else(|| {
-                            std::fs::read_to_string(".ralph/current-events")
-                                .ok()
-                                .map(|s| PathBuf::from(s.trim()))
-                        })
-                        .unwrap_or_else(|| {
-                            self.loop_context
-                                .as_ref()
-                                .map(|ctx| ctx.events_path())
-                                .unwrap_or_else(|| self.event_reader.path().to_path_buf())
-                        });
+                    // Discovery may now name another run. Waiting, persistence,
+                    // and consumed-response tracking must stay on our reader's
+                    // exact journal, including across the blocking handoff.
+                    let events_path = self.event_reader.path().to_path_buf();
 
                     match robot_service.wait_for_response(&events_path) {
                         Ok(Some(response)) => {

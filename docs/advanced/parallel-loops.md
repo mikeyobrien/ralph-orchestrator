@@ -12,6 +12,11 @@ When you start a Ralph loop:
 4. **Memories are shared** — symlinked back to the main repo's `.agent/memories.md`
 5. **On completion**, worktree loops are preserved for manual handling by default, or queued for merge-ralph when auto-merge is enabled
 
+Backends run with their loop's workspace as both the working directory and `PWD`.
+`RALPH_WORKSPACE_ROOT` identifies that workspace, and `RALPH_EVENTS_FILE` points to
+the exact journal consumed by the loop, including after resume. These values are
+set per child process; they do not change the launching shell's environment.
+
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
 │  Terminal 1                    │  Terminal 2                       │
@@ -47,6 +52,17 @@ ralph run --exclusive -p "Task that needs main workspace"
 ralph run --no-auto-merge -p "Experimental feature"
 ```
 
+To continue an existing worktree loop from the primary checkout:
+
+```bash
+ralph run --continue --loop-id <loop-id> --no-auto-merge
+```
+
+Named resume selects the existing worktree before loading its relative config
+and prompt paths, reuses its event journal, and locks that workspace independently
+of the primary loop. Explicit absolute config paths still select the specified
+file. A busy or unknown target is rejected rather than starting another worktree.
+
 ## Loop States
 
 | State | Description |
@@ -59,6 +75,10 @@ ralph run --no-auto-merge -p "Experimental feature"
 | `crashed` | Process died unexpectedly |
 | `orphan` | Worktree exists but not tracked |
 | `discarded` | Explicitly abandoned by user |
+
+A successfully completed loop retained with `--no-auto-merge` can appear as
+`orphan`: its process has deregistered, but its unqueued worktree remains. This
+state alone does not indicate that execution failed.
 
 ## File Structure
 

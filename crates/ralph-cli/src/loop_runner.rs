@@ -182,13 +182,20 @@ pub async fn run_loop_impl(
     // 3. Config prompt (inline text)
     // 4. Config prompt_file (file path)
     // 5. Default PROMPT.md
-    let prompt_content = resolve_prompt_content(&config.event_loop)?;
-
     // Create or use provided loop context for path resolution
     // This ensures events are written to the correct location for worktree loops
     let ctx = loop_context
         .clone()
         .unwrap_or_else(|| LoopContext::primary(config.core.workspace_root.clone()));
+    let mut prompt_config = config.event_loop.clone();
+    if !prompt_config.prompt_file.is_empty() {
+        prompt_config.prompt_file = ctx
+            .workspace()
+            .join(&prompt_config.prompt_file)
+            .display()
+            .to_string();
+    }
+    let prompt_content = resolve_prompt_content(&prompt_config)?;
     let urgent_steer_path = ctx.urgent_steer_path();
     let urgent_steer_store = UrgentSteerStore::new(urgent_steer_path.clone());
     urgent_steer_store
@@ -368,7 +375,8 @@ pub async fn run_loop_impl(
         };
 
     // Initialize event logger for debugging (uses context for path resolution)
-    let mut event_logger = EventLogger::from_context(&ctx);
+    let events_path = event_loop.events_path().to_path_buf();
+    let mut event_logger = EventLogger::new(&events_path);
 
     // On --continue, hydrate runtime state from the existing events file before
     // appending this process's task.resume record. This preserves historical
@@ -400,6 +408,7 @@ pub async fn run_loop_impl(
     // Create backend from config - TUI mode uses the same backend as non-TUI
     // The TUI is an observation layer that displays output, not a different mode
     let mut backend = CliBackend::from_config(&config.cli).map_err(|e| anyhow::Error::new(e))?;
+    backend.set_launch_context(ctx.workspace(), &events_path);
 
     // Append custom args from CLI if provided (e.g., `ralph run -b opencode -- --model="some-model"`)
     if !custom_args.is_empty() {
@@ -563,7 +572,7 @@ pub async fn run_loop_impl(
             .with_hat_map(hat_map)
             .with_termination_signal(terminated_rx)
             .with_export_workspace_root(ctx.workspace().to_path_buf())
-            .with_events_path(resolve_current_events_path(&ctx))
+            .with_events_path(events_path.clone())
             .with_urgent_steer_path(urgent_steer_path.clone());
 
         // Get shared state and guidance queue before spawning (for content streaming)
@@ -1028,7 +1037,7 @@ pub async fn run_loop_impl(
     // the stream the loop-id, key state files, and tail/resume commands up
     // front so they don't have to reverse-engineer them from scrollback.
     if !enable_tui && !enable_rpc {
-        let events_path = resolve_current_events_path(&ctx);
+        let events_path = event_loop.events_path().to_path_buf();
         let scratchpad_path = ctx.workspace().join(&config.core.scratchpad.path);
         print_loop_banner(
             &loop_id,
@@ -1137,7 +1146,7 @@ pub async fn run_loop_impl(
         }
 
         if !guidance_messages.is_empty() {
-            let events_path = resolve_current_events_path(&ctx);
+            let events_path = event_loop.events_path().to_path_buf();
 
             use std::io::Write;
             let file = std::fs::OpenOptions::new()
@@ -1789,6 +1798,8 @@ pub async fn run_loop_impl(
                 }
             };
 
+        effective_backend.set_launch_context(ctx.workspace(), &events_path);
+
         // Step 2.5: Apply custom hat backend args if configured
         if let Some(args) = hat_backend_args {
             effective_backend.args.extend(args);
@@ -1856,7 +1867,7 @@ pub async fn run_loop_impl(
                     iteration,
                     loop_id: &loop_id,
                     workspace_root: &config.core.workspace_root,
-                    events_file: &resolve_current_events_path(&ctx),
+                    events_file: &events_path,
                     timeout_secs,
                     max_output_bytes: config.hooks.defaults.max_output_bytes,
                 })
@@ -4489,26 +4500,6 @@ fn extract_claude_stream_text(raw_output: &str) -> String {
     }
 }
 
-/// Resolves the active timestamped events JSONL file path for this run.
-///
-/// The authoritative source is `.ralph/current-events`, which contains a
-/// relative path like `.ralph/events-YYYYMMDD-HHMMSS.jsonl`.
-///
-/// Falls back to `ctx.events_path()` if the marker is missing/unreadable.
-fn resolve_current_events_path(ctx: &LoopContext) -> PathBuf {
-    fs::read_to_string(ctx.current_events_marker())
-        .ok()
-        .map(|relative| {
-            let relative = relative.trim().to_string();
-            if std::path::Path::new(&relative).is_relative() {
-                ctx.workspace().join(relative)
-            } else {
-                PathBuf::from(relative)
-            }
-        })
-        .unwrap_or_else(|| ctx.events_path())
-}
-
 fn prepare_tui_iteration(
     tui_state: &Arc<std::sync::Mutex<ralph_tui::TuiState>>,
     hat_display: String,
@@ -5549,10 +5540,12 @@ async fn handle_wave_events(
         push_to_tui_iteration(state, header_line);
     }
 
-    let main_events_file = resolve_current_events_path(ctx);
+    let main_events_file = event_loop.events_path().to_path_buf();
+    let mut backend = backend.clone();
+    backend.set_launch_context(ctx.workspace(), &main_events_file);
     let wave_result = execute_wave(
         &detected,
-        backend,
+        &backend,
         wave_timeout_secs,
         aggregate_wait,
         &main_events_file,
@@ -5741,6 +5734,10 @@ async fn execute_wave(
                     worker_backend.env_vars.push((key.clone(), value.clone()));
                 }
             }
+        }
+
+        if let Some(workspace) = global_backend.launch_workspace() {
+            worker_backend.set_launch_context(&workspace, &worker_events_file);
         }
 
         // Inject wave env vars
@@ -6153,7 +6150,9 @@ async fn execute_wave_worker_acp_prompt(
         }
     }
 
-    let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let workspace_root = worker_backend
+        .launch_workspace()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let executor = AcpExecutor::new(worker_backend.clone(), workspace_root);
     let mut handler = WaveWorkerStreamHandler::new(index, worker_rpc_tx, worker_tui_state);
 
@@ -6287,7 +6286,9 @@ async fn run_wave_worker_pty(
     let (cmd, args, stdin_input, _temp_file_guard) = worker_backend.build_command(prompt, false);
     let mut stdin_prompt_file = None;
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = worker_backend
+        .launch_workspace()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let output_format = worker_backend.output_format;
 
     #[cfg(test)]
@@ -10690,6 +10691,163 @@ hats:
         body: &str,
     ) -> ralph_core::CompletedWave {
         run_wave_for_backend_with_timeout(output_format, body, 30).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wave_launch_context_isolated_across_workspaces_and_hat_overrides() {
+        async fn run_one(root: &Path, name: &str) {
+            let workspace = root.join(name);
+            fs::create_dir_all(workspace.join(".ralph")).unwrap();
+            let main_events = workspace.join(".ralph/resumed-journal.jsonl");
+            let script = r#"
+pwd -P > capture
+printf '%s\n' "$RALPH_WORKSPACE_ROOT" "$RALPH_EVENTS_FILE" "$RALPH_WAVE_WORKER" >> capture
+printf '%s\n' '{"topic":"review.done","payload":"owned","ts":"2026-01-01T00:00:00Z"}' > "$RALPH_EVENTS_FILE"
+"#;
+            let mut backend = CliBackend::claude();
+            backend.set_launch_context(&workspace, &main_events);
+            let mut wave = make_test_wave_with_timeout(vec!["review.done".into()], 5);
+            // Resolve a fresh hat backend: routing must survive this replacement.
+            wave.hat_config.backend = Some(ralph_core::HatBackend::Custom {
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+            });
+            let result = execute_wave(
+                &wave,
+                &backend,
+                5,
+                None,
+                &main_events,
+                false,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.results.len(), 1);
+            let capture = fs::read_to_string(workspace.join("capture")).unwrap();
+            let lines: Vec<_> = capture.lines().collect();
+            assert_eq!(Path::new(lines[0]), workspace.canonicalize().unwrap());
+            assert_eq!(Path::new(lines[1]), workspace);
+            assert_eq!(
+                Path::new(lines[2]),
+                workspace.join(".ralph/wave-w-test-0.jsonl")
+            );
+            assert_eq!(lines[3], "1");
+            assert!(
+                !main_events.exists(),
+                "workers must not write the main journal"
+            );
+        }
+        let root = tempfile::tempdir().unwrap();
+        tokio::join!(
+            run_one(root.path(), "primary"),
+            run_one(root.path(), "worktree")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loop_launch_context_fresh_and_resume() {
+        let host = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "loop_runner::tests::child_loop_launch_context_probe",
+                "--nocapture",
+            ])
+            .current_dir(host.path())
+            .env("RALPH_LOOP_LAUNCH_PROBE", "1")
+            .env("RALPH_WORKSPACE_ROOT", "/stale/inherited/workspace")
+            .env("RALPH_EVENTS_FILE", "/stale/inherited/events.jsonl")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_loop_launch_context_probe() {
+        if std::env::var("RALPH_LOOP_LAUNCH_PROBE").is_err() {
+            return;
+        }
+        let host_cwd = std::env::current_dir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for resume in [false, true] {
+            for rpc in [false, true] {
+                let name = format!("loop-{resume}-{rpc}");
+                let workspace = root.path().join(&name);
+                let ctx = LoopContext::worktree(&name, workspace.clone(), root.path().into());
+                ctx.ensure_directories().unwrap();
+                let resumed_journal = root.path().join(format!("{name}-exact-resume.jsonl"));
+                if resume {
+                    fs::write(
+                        ctx.current_events_marker(),
+                        resumed_journal.display().to_string(),
+                    )
+                    .unwrap();
+                }
+                let script = r#"
+pwd -P > capture
+printf '%s\n' "$RALPH_WORKSPACE_ROOT" "$RALPH_EVENTS_FILE" >> capture
+# Changing discovery after launch must not redirect this run's selected journal.
+printf '%s\n' '.ralph/wrong.jsonl' > .ralph/current-events
+printf '%s\n' '{"topic":"LOOP_COMPLETE","payload":"done","ts":"2026-01-01T00:00:00Z"}' >> "$RALPH_EVENTS_FILE"
+"#;
+                let mut config = RalphConfig::default();
+                config.core.workspace_root = workspace.clone();
+                config.event_loop.prompt = Some("complete the isolated probe".into());
+                config.event_loop.max_iterations = 1;
+                config.cli.backend = "custom".into();
+                config.cli.command = Some("/bin/sh".into());
+                config.cli.args = vec!["-c".into(), script.into()];
+                config.cli.prompt_mode = "arg".into();
+                let reason = run_loop_impl(
+                    config,
+                    ColorMode::Never,
+                    resume,
+                    false,
+                    rpc,
+                    Verbosity::Quiet,
+                    None,
+                    Some(ctx),
+                    vec![],
+                    Some(false),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(matches!(reason, TerminationReason::CompletionPromise));
+                let capture = fs::read_to_string(workspace.join("capture")).unwrap();
+                let lines: Vec<_> = capture.lines().collect();
+                assert_eq!(Path::new(lines[0]), workspace.canonicalize().unwrap());
+                assert_eq!(Path::new(lines[1]), workspace);
+                let journal = Path::new(lines[2]);
+                if resume {
+                    assert_eq!(journal, resumed_journal);
+                } else {
+                    assert_eq!(journal.parent().unwrap(), workspace.join(".ralph"));
+                }
+                assert!(
+                    fs::read_to_string(journal)
+                        .unwrap()
+                        .contains("LOOP_COMPLETE")
+                );
+                assert!(!workspace.join(".ralph/wrong.jsonl").exists());
+            }
+        }
+        assert_eq!(std::env::current_dir().unwrap(), host_cwd);
+        assert_eq!(
+            std::env::var("RALPH_EVENTS_FILE").unwrap(),
+            "/stale/inherited/events.jsonl"
+        );
     }
 
     #[cfg(unix)]

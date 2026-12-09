@@ -762,14 +762,14 @@ struct RunArgs {
     #[arg(long)]
     dry_run: bool,
 
-    /// Continue from existing scratchpad (resume interrupted loop).
+    /// Continue from existing scratchpad or event journal (resume interrupted loop).
     /// Use this when a previous run was interrupted and you want to
     /// continue from where it left off.
     #[arg(long = "continue")]
     continue_mode: bool,
 
     /// Explicit loop ID to use with --continue.
-    /// Reuses tasks from the specified loop instead of generating a new ID.
+    /// Resumes the specified loop's workspace, config, tasks and journal.
     /// If omitted with --continue, reuses the existing current-loop-id marker.
     #[arg(long, requires = "continue_mode")]
     loop_id: Option<String>,
@@ -1473,6 +1473,39 @@ fn print_preflight_summary(
     }
 }
 
+/// Resolve identity before config, scratchpad validation or lock acquisition.
+/// A named resume must never fall through to creating a new parallel loop.
+fn resolve_resume_context(cwd: &Path, loop_id: Option<&str>) -> Result<LoopContext> {
+    let worktrees = ralph_core::list_worktrees(cwd).unwrap_or_default();
+    let repo_root = worktrees
+        .iter()
+        .find(|wt| wt.is_main)
+        .map(|wt| wt.path.clone())
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let current = worktrees.iter().find(|wt| wt.path == cwd);
+    let current_id = std::fs::read_to_string(cwd.join(".ralph/current-loop-id")).ok();
+    let requested = loop_id.or_else(|| current_id.as_deref().map(str::trim));
+    if let Some(id) = requested {
+        if let Some(wt) = worktrees
+            .iter()
+            .find(|wt| !wt.is_main && wt.branch == format!("ralph/{id}"))
+        {
+            return Ok(LoopContext::worktree(id, wt.path.clone(), repo_root));
+        }
+        if loop_id.is_some() && current_id.as_deref().map(str::trim) != Some(id) {
+            anyhow::bail!("Cannot continue: loop '{id}' has no matching workspace");
+        }
+    }
+    if let Some(wt) = current.filter(|wt| !wt.is_main) {
+        let id = wt
+            .branch
+            .strip_prefix("ralph/")
+            .context("Cannot continue: current worktree is not a Ralph loop")?;
+        return Ok(LoopContext::worktree(id, wt.path.clone(), repo_root));
+    }
+    Ok(LoopContext::primary(cwd.to_path_buf()))
+}
+
 async fn run_command(
     config_sources: &[ConfigSource],
     hats_source: Option<&HatsSource>,
@@ -1480,27 +1513,94 @@ async fn run_command(
     color_mode: ColorMode,
     args: RunArgs,
 ) -> Result<()> {
+    let resume_context = if args.continue_mode {
+        Some(resolve_resume_context(
+            &std::env::current_dir()?,
+            args.loop_id.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    // Relative sources belong to the resumed workspace, not the caller's primary
+    // checkout. Absolute sources remain explicit caller overrides.
+    let resumed_sources;
+    let resumed_hats;
+    let (config_sources, hats_source) = if let Some(ctx) = &resume_context {
+        resumed_sources = {
+            let mut sources: Vec<_> = config_sources
+                .iter()
+                .map(|source| match source {
+                    ConfigSource::File(path) => ConfigSource::File(ctx.workspace().join(path)),
+                    other => other.clone(),
+                })
+                .collect();
+            if !sources
+                .iter()
+                .any(|s| !matches!(s, ConfigSource::Override { .. }))
+            {
+                sources.insert(
+                    0,
+                    ConfigSource::File(ctx.workspace().join(default_config_path())),
+                );
+            }
+            sources
+        };
+        resumed_hats = hats_source.map(|source| match source {
+            HatsSource::File(path) => HatsSource::File(ctx.workspace().join(path)),
+            HatsSource::PresetDir(path) => HatsSource::PresetDir(ctx.workspace().join(path)),
+            other => other.clone(),
+        });
+        (resumed_sources.as_slice(), resumed_hats.as_ref())
+    } else {
+        (config_sources, hats_source)
+    };
     let mut config = preflight::load_config_for_preflight(config_sources, hats_source).await?;
+    if let Some(ctx) = &resume_context {
+        config.core.workspace_root = ctx.workspace().to_path_buf();
+        config.core.scratchpad.path = ctx
+            .workspace()
+            .join(&config.core.scratchpad.path)
+            .display()
+            .to_string();
+        if !config.event_loop.prompt_file.is_empty() {
+            config.event_loop.prompt_file = ctx
+                .workspace()
+                .join(&config.event_loop.prompt_file)
+                .display()
+                .to_string();
+        }
+    }
 
     // Checks in the background, at most once a day, for a later major version. The
     // notice is printed after the run, and only when a person is watching.
     let upgrade_notice = upgrade_notice::begin(args.rpc);
 
-    // Handle --continue mode: check scratchpad exists before proceeding
+    // Validate existing state in the selected resume workspace before proceeding.
     let resume = args.continue_mode;
     if resume {
         let scratchpad_path = std::path::Path::new(&config.core.scratchpad.path);
-        if !scratchpad_path.exists() {
+        let ctx = resume_context.as_ref().expect("resume context resolved");
+        let journal = std::fs::read_to_string(ctx.current_events_marker())
+            .map(|value| ctx.workspace().join(value.trim()))
+            .unwrap_or_else(|_| ctx.events_path());
+        if !scratchpad_path.exists() && !journal.is_file() {
             anyhow::bail!(
                 "Cannot continue: scratchpad not found at '{}'. \
                  Start a fresh run with `ralph run`.",
                 config.core.scratchpad.path
             );
         }
-        info!(
-            "Found existing scratchpad at '{}', continuing from previous state",
-            config.core.scratchpad.path
-        );
+        if scratchpad_path.exists() {
+            info!(
+                "Found existing scratchpad at '{}', continuing from previous state",
+                config.core.scratchpad.path
+            );
+        } else {
+            info!(
+                "Found existing event journal at '{}', continuing from previous state",
+                journal.display()
+            );
+        }
     }
 
     // Capture args for subprocess TUI mode BEFORE fields are consumed below
@@ -1512,7 +1612,11 @@ async fn run_command(
         config.event_loop.prompt = Some(text);
         config.event_loop.prompt_file = String::new(); // Clear file path
     } else if let Some(path) = args.prompt_file {
-        config.event_loop.prompt_file = path.to_string_lossy().to_string();
+        config.event_loop.prompt_file = if resume {
+            config.core.workspace_root.join(path).display().to_string()
+        } else {
+            path.to_string_lossy().to_string()
+        };
         config.event_loop.prompt = None; // Clear inline
     }
     if let Some(max_iter) = args.max_iterations {
@@ -1668,8 +1772,30 @@ async fn run_command(
         // This avoids the self-lock contention where parent holds lock and child sees it,
         // then incorrectly spawns a worktree thinking there's another concurrent loop
         debug!("Skipping lock acquisition in subprocess TUI mode (child will acquire)");
-        let context = LoopContext::primary(workspace_root.clone());
+        let context = resume_context
+            .clone()
+            .unwrap_or_else(|| LoopContext::primary(workspace_root.clone()));
         (context, None)
+    } else if let Some(context) = resume_context {
+        let guard = LoopLock::try_acquire(context.workspace(), &prompt_summary)
+            .context("Cannot continue: selected loop workspace is already locked")?;
+        if let Some(id) = context.loop_id() {
+            let registry = LoopRegistry::new(context.repo_root());
+            if registry
+                .list()?
+                .iter()
+                .any(|entry| entry.id == id && entry.is_alive())
+            {
+                anyhow::bail!("Cannot continue: loop '{id}' is still running");
+            }
+            pending_worktree_registration = Some(LoopEntry::with_id(
+                id,
+                &prompt_summary,
+                Some(context.workspace().display().to_string()),
+                context.workspace().display().to_string(),
+            ));
+        }
+        (context, Some(guard))
     } else {
         match LoopLock::try_acquire(workspace_root, &prompt_summary) {
             Ok(guard) => {
@@ -1761,9 +1887,11 @@ async fn run_command(
 
                     // Update config to use worktree paths
                     // The scratchpad and other paths should resolve to the worktree
-                    // Note: We keep the lock guard as None since worktree loops don't hold the primary lock
+                    // Hold this worktree's lock, independently of the primary lock.
 
-                    (context, None)
+                    let guard = LoopLock::try_acquire(context.workspace(), &prompt_summary)
+                        .context("Failed to lock parallel loop workspace")?;
+                    (context, Some(guard))
                 }
             }
             Err(LockError::UnsupportedPlatform) => {
@@ -1782,7 +1910,11 @@ async fn run_command(
     if !loop_context.is_primary() {
         config.core.workspace_root = loop_context.workspace().to_path_buf();
         // Also update scratchpad path to use worktree location
-        config.core.scratchpad.path = loop_context.scratchpad_path().to_string_lossy().to_string();
+        config.core.scratchpad.path = loop_context
+            .workspace()
+            .join(&config.core.scratchpad.path)
+            .display()
+            .to_string();
         debug!(
             "Running in worktree: workspace={}, scratchpad={}",
             config.core.workspace_root.display(),
@@ -1803,7 +1935,8 @@ async fn run_command(
     )
     .await
     {
-        if !loop_context.is_primary()
+        if !resume
+            && !loop_context.is_primary()
             && let Err(clean_err) =
                 remove_worktree(loop_context.repo_root(), loop_context.workspace())
         {

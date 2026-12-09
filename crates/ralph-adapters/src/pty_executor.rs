@@ -341,11 +341,15 @@ impl PtyExecutor {
 
         // Set explicit working directory from config (captured at startup to avoid
         // current_dir() failures when workspace no longer exists)
-        cmd_builder.cwd(&self.config.workspace_root);
+        let workspace = self
+            .backend
+            .launch_workspace()
+            .unwrap_or_else(|| self.config.workspace_root.clone());
+        cmd_builder.cwd(&workspace);
 
         // Set up environment for PTY
         cmd_builder.env("TERM", "xterm-256color");
-        inject_ralph_runtime_env(&mut cmd_builder, &self.config.workspace_root);
+        inject_ralph_runtime_env(&mut cmd_builder, &workspace);
 
         // Apply backend-specific environment variables (e.g., Agent Teams env var)
         for (key, value) in &self.backend.env_vars {

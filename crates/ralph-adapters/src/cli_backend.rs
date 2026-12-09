@@ -108,6 +108,35 @@ pub struct CliBackend {
 }
 
 impl CliBackend {
+    /// Pin loop routing on this launch, overriding inherited or configured routing.
+    /// These values travel with backend clones; they never mutate the host process.
+    pub fn set_launch_context(&mut self, workspace: &std::path::Path, journal: &std::path::Path) {
+        assert!(workspace.is_absolute(), "launch workspace must be absolute");
+        let journal = workspace.join(journal);
+        self.env_vars.retain(|(key, _)| {
+            key != "RALPH_WORKSPACE_ROOT" && key != "RALPH_EVENTS_FILE" && key != "PWD"
+        });
+        self.env_vars.extend([
+            // OpenCode run uses PWD to select its session directory, even when
+            // the OS cwd is correct. Command::current_dir does not update PWD.
+            ("PWD".into(), workspace.display().to_string()),
+            (
+                "RALPH_WORKSPACE_ROOT".into(),
+                workspace.display().to_string(),
+            ),
+            ("RALPH_EVENTS_FILE".into(), journal.display().to_string()),
+        ]);
+    }
+
+    /// Explicit launch workspace, never the potentially stale inherited environment.
+    pub fn launch_workspace(&self) -> Option<std::path::PathBuf> {
+        self.env_vars
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "RALPH_WORKSPACE_ROOT")
+            .map(|(_, value)| std::path::PathBuf::from(value))
+    }
+
     /// Creates a backend from configuration.
     ///
     /// # Errors
