@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::bot::escape_html;
 use crate::loop_lock::{LockState, lock_path, lock_state};
 
 /// Check if a message is a bot command (starts with `/`).
@@ -55,7 +54,7 @@ fn truncate_with_ellipsis(input: &str, max_chars: usize) -> String {
 /// `/help` — List available commands.
 fn cmd_help() -> String {
     [
-        "<b>Ralph Bot Commands</b>",
+        "Ralph Bot Commands",
         "",
         "/status — Current loop status",
         "/tasks — Open tasks",
@@ -85,36 +84,30 @@ fn cmd_model(workspace_root: &Path, args: &str) -> String {
     let requested = args.trim();
     if !requested.is_empty() {
         return [
-            "<b>/model is read-only right now.</b>".to_string(),
-            format!("Requested: <code>{}</code>", escape_html(requested)),
+            "/model is read-only right now.".to_string(),
+            format!("Requested: {requested}"),
             "Change the model via config/CLI args, then restart Ralph.".to_string(),
-            "Example: <code>ralph run -b pi -- --model gpt-5.3-codex</code>".to_string(),
+            "Example: ralph run -b pi -- --model gpt-5.3-codex".to_string(),
         ]
         .join("\n");
     }
 
     let Some(info) = detect_backend_model_info(workspace_root) else {
         return [
-            "<b>Model</b>".to_string(),
+            "Model".to_string(),
             String::new(),
             "No backend/model detected from runtime or config.".to_string(),
-            "Use <code>/models</code> for config hints.".to_string(),
+            "Use /models for config hints.".to_string(),
         ]
         .join("\n");
     };
 
     [
-        "<b>Model</b>".to_string(),
+        "Model".to_string(),
         String::new(),
-        format!(
-            "Backend: <code>{}</code>",
-            escape_html(info.backend.as_deref().unwrap_or("unknown"))
-        ),
-        format!(
-            "Model: <code>{}</code>",
-            escape_html(info.model.as_deref().unwrap_or("not set"))
-        ),
-        format!("Source: <code>{}</code>", escape_html(&info.source)),
+        format!("Backend: {}", info.backend.as_deref().unwrap_or("unknown")),
+        format!("Model: {}", info.model.as_deref().unwrap_or("not set")),
+        format!("Source: {}", info.source),
     ]
     .join("\n")
 }
@@ -130,21 +123,18 @@ fn cmd_models(workspace_root: &Path) -> String {
         }
     }
 
-    let mut lines = vec!["<b>Configured Models</b>".to_string(), String::new()];
+    let mut lines = vec!["Configured Models".to_string(), String::new()];
 
     if let Some(current) = detect_backend_model_info(workspace_root) {
         lines.push(format!(
-            "Current backend: <code>{}</code>",
-            escape_html(current.backend.as_deref().unwrap_or("unknown"))
+            "Current backend: {}",
+            current.backend.as_deref().unwrap_or("unknown")
         ));
         lines.push(format!(
-            "Current model: <code>{}</code>",
-            escape_html(current.model.as_deref().unwrap_or("not set"))
+            "Current model: {}",
+            current.model.as_deref().unwrap_or("not set")
         ));
-        lines.push(format!(
-            "Source: <code>{}</code>",
-            escape_html(&current.source)
-        ));
+        lines.push(format!("Source: {}", current.source));
         lines.push(String::new());
     }
 
@@ -154,13 +144,13 @@ fn cmd_models(workspace_root: &Path) -> String {
         let plural = if models.len() == 1 { "" } else { "s" };
         lines.push(format!("Found {} model{} in config:", models.len(), plural));
         for model in models {
-            lines.push(format!("• <code>{}</code>", escape_html(&model)));
+            lines.push(format!("• {model}"));
         }
     }
 
     lines.push(String::new());
     lines.push(
-        "Tip: set a model with CLI args (e.g., <code>ralph run -b pi -- --model gpt-5.3-codex</code>)."
+        "Tip: set a model with CLI args (e.g., ralph run -b pi -- --model gpt-5.3-codex)."
             .to_string(),
     );
     lines.join("\n")
@@ -332,10 +322,7 @@ fn cmd_status(workspace_root: &Path) -> String {
     let state = match lock_state(workspace_root) {
         Ok(state) => state,
         Err(e) => {
-            return format!(
-                "Failed to check lock state: {}",
-                escape_html(&e.to_string())
-            );
+            return format!("Failed to check lock state: {}", e);
         }
     };
 
@@ -350,13 +337,13 @@ fn cmd_status(workspace_root: &Path) -> String {
     let lock_path = lock_path(workspace_root);
     let lock_content = match std::fs::read_to_string(&lock_path) {
         Ok(c) => c,
-        Err(e) => return format!("Failed to read lock file: {}", escape_html(&e.to_string())),
+        Err(e) => return format!("Failed to read lock file: {e}"),
     };
 
     let lock: serde_json::Value = match serde_json::from_str(&lock_content) {
         Ok(v) => v,
         Err(e) => {
-            return format!("Failed to parse lock file: {}", escape_html(&e.to_string()));
+            return format!("Failed to parse lock file: {e}");
         }
     };
 
@@ -396,16 +383,16 @@ fn cmd_status(workspace_root: &Path) -> String {
         .unwrap_or_else(|| "none".to_string());
 
     let mut lines = vec![
-        "<b>Loop Status</b>".to_string(),
+        "Loop Status".to_string(),
         String::new(),
-        format!("PID: <code>{}</code>", pid),
-        format!("Elapsed: <code>{}</code>", elapsed_str),
-        format!("Iterations: <code>{}</code>", iteration_count),
-        format!("Started: <code>{}</code>", escape_html(started)),
+        format!("PID: {pid}"),
+        format!("Elapsed: {elapsed_str}"),
+        format!("Iterations: {iteration_count}"),
+        format!("Started: {started}"),
     ];
 
     lines.push(String::new());
-    lines.push(format!("Prompt: {}", escape_html(&prompt_preview)));
+    lines.push(format!("Prompt: {prompt_preview}"));
 
     lines.join("\n")
 }
@@ -457,7 +444,7 @@ fn cmd_tasks(workspace_root: &Path) -> String {
 
     let content = match std::fs::read_to_string(&tasks_path) {
         Ok(c) => c,
-        Err(e) => return format!("Failed to read tasks: {}", escape_html(&e.to_string())),
+        Err(e) => return format!("Failed to read tasks: {e}"),
     };
 
     let mut open_tasks: Vec<(String, String, u64)> = Vec::new(); // (id, title, priority)
@@ -496,7 +483,7 @@ fn cmd_tasks(workspace_root: &Path) -> String {
     }
 
     let mut lines = vec![format!(
-        "<b>Open Tasks</b> ({} open, {} closed)",
+        "Open Tasks ({} open, {} closed)",
         open_tasks.len(),
         closed_count
     )];
@@ -508,12 +495,7 @@ fn cmd_tasks(workspace_root: &Path) -> String {
             2 => "P2",
             _ => "P3",
         };
-        lines.push(format!(
-            "{}  <code>{}</code>\n    {}",
-            priority_label,
-            escape_html(id),
-            escape_html(title)
-        ));
+        lines.push(format!("{}  {}\n    {}", priority_label, id, title));
     }
 
     lines.join("\n")
@@ -529,7 +511,7 @@ fn cmd_memories(workspace_root: &Path) -> String {
 
     let content = match std::fs::read_to_string(&memories_path) {
         Ok(c) => c,
-        Err(e) => return format!("Failed to read memories: {}", escape_html(&e.to_string())),
+        Err(e) => return format!("Failed to read memories: {e}"),
     };
 
     // Extract memory blocks (### mem-... sections)
@@ -567,7 +549,7 @@ fn cmd_memories(workspace_root: &Path) -> String {
     let shown = &memories[start..];
 
     let mut lines = vec![format!(
-        "<b>Recent Memories</b> (showing {}/{})",
+        "Recent Memories (showing {}/{})",
         shown.len(),
         memories.len()
     )];
@@ -587,11 +569,7 @@ fn cmd_memories(workspace_root: &Path) -> String {
 
         let preview = truncate_with_ellipsis(&preview, 120);
 
-        lines.push(format!(
-            "<code>{}</code>\n  {}",
-            escape_html(id),
-            escape_html(&preview)
-        ));
+        lines.push(format!("{}\n  {}", id, preview));
     }
 
     lines.join("\n")
@@ -609,10 +587,7 @@ fn cmd_restart(workspace_root: &Path) -> String {
     let state = match lock_state(workspace_root) {
         Ok(state) => state,
         Err(e) => {
-            return format!(
-                "Failed to check lock state: {}",
-                escape_html(&e.to_string())
-            );
+            return format!("Failed to check lock state: {}", e);
         }
     };
     if state != LockState::Active {
@@ -623,10 +598,7 @@ fn cmd_restart(workspace_root: &Path) -> String {
         Ok(()) => {
             "Restart requested. The loop will restart at the next iteration boundary.".to_string()
         }
-        Err(e) => format!(
-            "Failed to write restart signal: {}",
-            escape_html(&e.to_string())
-        ),
+        Err(e) => format!("Failed to write restart signal: {}", e),
     }
 }
 
@@ -642,10 +614,7 @@ fn cmd_stop(workspace_root: &Path) -> String {
     let state = match lock_state(workspace_root) {
         Ok(state) => state,
         Err(e) => {
-            return format!(
-                "Failed to check lock state: {}",
-                escape_html(&e.to_string())
-            );
+            return format!("Failed to check lock state: {}", e);
         }
     };
     if state != LockState::Active {
@@ -654,10 +623,7 @@ fn cmd_stop(workspace_root: &Path) -> String {
 
     match std::fs::write(&stop_path, "") {
         Ok(()) => "Stop requested. The loop will stop at the next iteration boundary.".to_string(),
-        Err(e) => format!(
-            "Failed to write stop signal: {}",
-            escape_html(&e.to_string())
-        ),
+        Err(e) => format!("Failed to write stop signal: {}", e),
     }
 }
 
@@ -669,10 +635,7 @@ fn cmd_tail(workspace_root: &Path) -> String {
         match std::fs::read_to_string(&pointer_path) {
             Ok(p) => workspace_root.join(p.trim()),
             Err(e) => {
-                return format!(
-                    "Failed to read current-events pointer: {}",
-                    escape_html(&e.to_string())
-                );
+                return format!("Failed to read current-events pointer: {}", e);
             }
         }
     } else {
@@ -685,7 +648,7 @@ fn cmd_tail(workspace_root: &Path) -> String {
 
     let content = match std::fs::read_to_string(&events_path) {
         Ok(c) => c,
-        Err(e) => return format!("Failed to read events: {}", escape_html(&e.to_string())),
+        Err(e) => return format!("Failed to read events: {e}"),
     };
 
     let all_lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -699,7 +662,7 @@ fn cmd_tail(workspace_root: &Path) -> String {
     let tail = &all_lines[start..];
 
     let mut lines = vec![format!(
-        "<b>Last {} Events</b> ({} total)",
+        "Last {} Events ({} total)",
         tail.len(),
         all_lines.len()
     )];
@@ -725,20 +688,20 @@ fn cmd_tail(workspace_root: &Path) -> String {
             };
 
             lines.push(format!(
-                "<code>{}{}</code> {}{}",
-                escape_html(topic),
+                "{}{} {}{}",
+                topic,
                 iteration,
                 hat_str,
                 if payload_preview.is_empty() {
                     String::new()
                 } else {
-                    format!("\n  {}", escape_html(&payload_preview))
+                    format!("\n  {payload_preview}")
                 }
             ));
         } else {
             // Non-JSON line, show raw (truncated)
             let preview = truncate_with_ellipsis(event_line, 80);
-            lines.push(escape_html(&preview));
+            lines.push(preview);
         }
     }
 
@@ -795,11 +758,21 @@ mod tests {
     #[test]
     fn cmd_help_lists_commands() {
         let result = cmd_help();
+        assert!(result.starts_with("Ralph Bot Commands\n"));
         assert!(result.contains("/status"));
         assert!(result.contains("/tasks"));
         assert!(result.contains("/memories"));
         assert!(result.contains("/tail"));
         assert!(result.contains("/help"));
+    }
+
+    #[test]
+    fn model_reply_preserves_literal_technical_text() {
+        let dir = TempDir::new().unwrap();
+        let result = cmd_model(dir.path(), "<model> & experimental");
+        assert!(result.contains("Requested: <model> & experimental\n"));
+        assert!(!result.contains("<code>"));
+        assert!(!result.contains("&lt;"));
     }
 
     #[test]

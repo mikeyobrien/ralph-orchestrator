@@ -37,7 +37,7 @@ pub trait BotApi: Send + Sync {
     ) -> TelegramResult<i32>;
 }
 
-/// Wraps a `teloxide::Bot` and provides formatted messaging for Ralph.
+/// Wraps a `teloxide::Bot` and sends literal text for Ralph.
 pub struct TelegramBot {
     bot: teloxide::Bot,
 }
@@ -64,30 +64,22 @@ impl TelegramBot {
         Self { bot }
     }
 
-    /// Format an outgoing question message using Telegram HTML.
+    /// Format an outgoing question as literal text.
     ///
     /// Includes emoji, hat name, iteration number, and the question text.
-    /// The question body is converted from markdown to Telegram HTML for
-    /// rich rendering. The hat and loop ID are HTML-escaped for safety.
+    /// Preserve technical strings verbatim; Telegram must not interpret markup.
     pub fn format_question(hat: &str, iteration: u32, loop_id: &str, question: &str) -> String {
-        let escaped_hat = escape_html(hat);
-        let escaped_loop = escape_html(loop_id);
-        let formatted_question = markdown_to_telegram_html(question);
-        format!(
-            "❓ <b>{escaped_hat}</b> (iteration {iteration}, loop <code>{escaped_loop}</code>)\n\n{formatted_question}",
-        )
+        format!("❓ {hat} (iteration {iteration}, loop {loop_id})\n\n{question}")
     }
 
     /// Format a greeting message sent when the bot starts.
     pub fn format_greeting(loop_id: &str) -> String {
-        let escaped = escape_html(loop_id);
-        format!("🤖 Ralph bot online — monitoring loop <code>{escaped}</code>")
+        format!("🤖 Ralph bot online — monitoring loop {loop_id}")
     }
 
     /// Format a farewell message sent when the bot shuts down.
     pub fn format_farewell(loop_id: &str) -> String {
-        let escaped = escape_html(loop_id);
-        format!("👋 Ralph bot shutting down — loop <code>{escaped}</code> complete")
+        format!("👋 Ralph bot shutting down — loop {loop_id} complete")
     }
 }
 
@@ -278,14 +270,11 @@ fn find_closing_double_star(chars: &[char], start: usize) -> Option<usize> {
 #[async_trait]
 impl BotApi for TelegramBot {
     async fn send_message(&self, chat_id: i64, text: &str) -> TelegramResult<i32> {
-        use teloxide::payloads::SendMessageSetters;
         use teloxide::prelude::*;
-        use teloxide::types::ParseMode;
 
         let result = self
             .bot
             .send_message(teloxide::types::ChatId(chat_id), text)
-            .parse_mode(ParseMode::Html)
             .await
             .map_err(|e| TelegramError::Send {
                 attempts: 1,
@@ -303,7 +292,7 @@ impl BotApi for TelegramBot {
     ) -> TelegramResult<i32> {
         use teloxide::payloads::SendDocumentSetters;
         use teloxide::prelude::*;
-        use teloxide::types::{InputFile, ParseMode};
+        use teloxide::types::InputFile;
 
         let input_file = InputFile::file(file_path);
         let mut request = self
@@ -311,7 +300,7 @@ impl BotApi for TelegramBot {
             .send_document(teloxide::types::ChatId(chat_id), input_file);
 
         if let Some(cap) = caption {
-            request = request.caption(cap).parse_mode(ParseMode::Html);
+            request = request.caption(cap);
         }
 
         let result = request.await.map_err(|e| TelegramError::Send {
@@ -330,7 +319,7 @@ impl BotApi for TelegramBot {
     ) -> TelegramResult<i32> {
         use teloxide::payloads::SendPhotoSetters;
         use teloxide::prelude::*;
-        use teloxide::types::{InputFile, ParseMode};
+        use teloxide::types::InputFile;
 
         let input_file = InputFile::file(file_path);
         let mut request = self
@@ -338,7 +327,7 @@ impl BotApi for TelegramBot {
             .send_photo(teloxide::types::ChatId(chat_id), input_file);
 
         if let Some(cap) = caption {
-            request = request.caption(cap).parse_mode(ParseMode::Html);
+            request = request.caption(cap);
         }
 
         let result = request.await.map_err(|e| TelegramError::Send {
@@ -354,6 +343,55 @@ impl BotApi for TelegramBot {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn sends_technical_text_without_parse_mode() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut received = Vec::new();
+            let mut buffer = [0; 4096];
+            let payload = loop {
+                let size = stream.read(&mut buffer).unwrap();
+                assert!(size > 0, "request ended before its body");
+                received.extend_from_slice(&buffer[..size]);
+                if let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&received[..end]);
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    if received.len() >= end + 4 + length {
+                        break serde_json::from_slice::<serde_json::Value>(
+                            &received[end + 4..end + 4 + length],
+                        )
+                        .unwrap();
+                    }
+                }
+            };
+            let body = r#"{"ok":true,"result":{"message_id":42,"date":0,"chat":{"id":123,"type":"private"},"text":"ok"}}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            payload
+        });
+        let text = "Cooling <=75; <deviceId> & **literal** `code`";
+        let bot = TelegramBot::new("123:test", Some(&format!("http://{address}")));
+        assert_eq!(bot.send_message(123, text).await.unwrap(), 42);
+        let payload = server.join().unwrap();
+        assert_eq!(payload["text"], text);
+        assert!(payload.get("parse_mode").is_none());
+        assert!(payload.get("entities").is_none());
+    }
 
     /// A mock BotApi for testing that records sent messages.
     struct MockBot {
@@ -452,42 +490,42 @@ mod tests {
     #[test]
     fn format_question_includes_hat_and_loop() {
         let msg = TelegramBot::format_question("Builder", 3, "main", "Which DB should I use?");
-        assert!(msg.contains("<b>Builder</b>"));
+        assert!(msg.contains("Builder"));
         assert!(msg.contains("iteration 3"));
-        assert!(msg.contains("<code>main</code>"));
+        assert!(msg.contains("loop main"));
         assert!(msg.contains("Which DB should I use?"));
     }
 
     #[test]
-    fn format_question_escapes_html_in_content() {
-        let msg = TelegramBot::format_question("Hat", 1, "loop-1", "Use <b>this</b> & that?");
-        assert!(msg.contains("&lt;b&gt;this&lt;/b&gt;"));
-        assert!(msg.contains("&amp; that?"));
+    fn format_question_preserves_technical_strings() {
+        let question = "Cooling <=75; hot >=80; <deviceId> & **literal** `code`";
+        let msg = TelegramBot::format_question("Hat", 1, "loop-1", question);
+        assert!(msg.ends_with(question));
     }
 
     #[test]
-    fn format_question_renders_markdown() {
+    fn format_question_preserves_markdown() {
         let msg = TelegramBot::format_question(
             "Builder",
             5,
             "main",
             "Should I use **async** or `sync` here?",
         );
-        assert!(msg.contains("<b>async</b>"));
-        assert!(msg.contains("<code>sync</code>"));
+        assert!(msg.contains("**async**"));
+        assert!(msg.contains("`sync`"));
     }
 
     #[test]
     fn format_greeting_includes_loop_id() {
         let msg = TelegramBot::format_greeting("feature-auth");
-        assert!(msg.contains("<code>feature-auth</code>"));
+        assert!(msg.contains("loop feature-auth"));
         assert!(msg.contains("online"));
     }
 
     #[test]
     fn format_farewell_includes_loop_id() {
         let msg = TelegramBot::format_farewell("main");
-        assert!(msg.contains("<code>main</code>"));
+        assert!(msg.contains("loop main"));
         assert!(msg.contains("shutting down"));
     }
 

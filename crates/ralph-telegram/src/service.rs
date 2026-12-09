@@ -290,10 +290,8 @@ impl TelegramService {
                                         .to_string()
                                 });
 
-                            use teloxide::payloads::SendMessageSetters;
                             let send_result = bot
                                 .send_message(teloxide::types::ChatId(chat_id), &response)
-                                .parse_mode(teloxide::types::ParseMode::Html)
                                 .await;
                             if let Err(e) = send_result {
                                 warn!(error = %e, "Failed to send command response");
@@ -331,7 +329,7 @@ impl TelegramService {
                                     let _ = bot
                                         .send_message(
                                             teloxide::types::ChatId(chat_id),
-                                            "📝 <b>Guidance received</b> — will apply next iteration.",
+                                            "📝 Guidance received — will apply next iteration.",
                                         )
                                         .await;
                                 }
@@ -481,32 +479,29 @@ impl TelegramService {
         let msg = match context {
             Some(ctx) => {
                 let mut lines = vec![format!(
-                    "Still working — iteration <b>{}</b>, <code>{}</code> elapsed.",
+                    "Still working — iteration {}, {} elapsed.",
                     iteration, elapsed_str
                 )];
 
                 if let Some(hat) = &ctx.current_hat {
-                    lines.push(format!(
-                        "Hat: <code>{}</code>",
-                        crate::bot::escape_html(hat)
-                    ));
+                    lines.push(format!("Hat: {}", hat));
                 }
 
                 if ctx.open_tasks > 0 || ctx.closed_tasks > 0 {
                     lines.push(format!(
-                        "Tasks: <b>{}</b> open, {} closed",
+                        "Tasks: {} open, {} closed",
                         ctx.open_tasks, ctx.closed_tasks
                     ));
                 }
 
                 if ctx.cumulative_cost > 0.0 {
-                    lines.push(format!("Cost: <code>${:.4}</code>", ctx.cumulative_cost));
+                    lines.push(format!("Cost: ${:.4}", ctx.cumulative_cost));
                 }
 
                 lines.join("\n")
             }
             None => format!(
-                "Still working — iteration <b>{}</b>, <code>{}</code> elapsed.",
+                "Still working — iteration {}, {} elapsed.",
                 iteration, elapsed_str
             ),
         };
