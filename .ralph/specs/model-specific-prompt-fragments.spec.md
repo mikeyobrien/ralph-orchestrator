@@ -48,7 +48,7 @@ Map the model to the backend's own flag at the same point where effort is applie
 | kiro / kiro-acp | `--model <id>` (already supported by `kiro_acp_with_options`) |
 | others | not applied; log at debug, as for effort |
 
-An explicit model flag already present in `backend.args` wins over `model:`, as `--effort` does today. For model matching (section 2), ralph uses `model:` when set, else a `--model`/`-m` value found in the hat's resolved backend args. So existing configs that pin the model through `args` still match fragments.
+An explicit model flag in the resolved backend args wins over `model:`, as `--effort` does today. Fragment matching uses the same precedence: the pinned model, then `hat.model`, then `cli.model`. This keeps fragments aligned with the model that actually runs and supports existing configs that pin a model through args.
 
 Migrate `presets/code-assist-multimodel.yml` from `args: ["--model", …]` to `model:`.
 
@@ -101,7 +101,7 @@ Skills already support `hats:` and `backends:` filters (`SkillOverride`, `crates
 1. An embedded preset is one YAML file and cannot ship a skill directory.
 2. The existing skill filters do not work per hat at runtime. The skill index is built once with `hat_id = None` (`event_loop/mod.rs` around line 314). Auto-inject skills are also selected with `None` (around line 1659). The backend filter compares against the global `cli.backend`, not the hat's own backend. A `models:` filter would inherit the same problem.
 
-The second point is a separate defect. It is tracked as its own task (below) and is not a dependency of this design.
+The second point is a separate defect (see the follow-up below) and is not a dependency of this design.
 
 ## Acceptance criteria
 
@@ -118,7 +118,7 @@ The second point is a separate defect. It is tracked as its own task (below) and
 
 ## Separate task: per-hat skill filtering
 
-File as `.ralph/tasks/skill-filters-per-hat.code-task.md`:
+This is a follow-up, outside the scope of this change:
 
 - Build the skill index per iteration for the active hat, not once with `None`.
 - Select auto-inject skills for the active hat.
