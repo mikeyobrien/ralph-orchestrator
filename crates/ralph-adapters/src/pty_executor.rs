@@ -32,7 +32,6 @@ use nix::sys::signal::{Signal, kill};
 #[cfg(unix)]
 use nix::unistd::Pid;
 use portable_pty::{CommandBuilder, PtyPair, PtySize, native_pty_system};
-use std::env;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -343,14 +342,12 @@ impl PtyExecutor {
         // current_dir() failures when workspace no longer exists)
         cmd_builder.cwd(&self.config.workspace_root);
 
-        // Set up environment for PTY
         cmd_builder.env("TERM", "xterm-256color");
-        inject_ralph_runtime_env(&mut cmd_builder, &self.config.workspace_root);
-
-        // Apply backend-specific environment variables (e.g., Agent Teams env var)
-        for (key, value) in &self.backend.env_vars {
-            cmd_builder.env(key, value);
-        }
+        crate::runtime_env::apply_child_env(
+            &mut cmd_builder,
+            &self.config.workspace_root,
+            &self.backend.env_vars,
+        );
         let child = pair
             .slave
             .spawn_command(cmd_builder)
@@ -1771,39 +1768,6 @@ fn handle_copilot_stream_line<H: StreamHandler>(
 ) -> Option<SessionResult> {
     let event = CopilotStreamParser::parse_line(line)?;
     dispatch_copilot_stream_event(event, handler, extracted_text, copilot_state)
-}
-
-fn inject_ralph_runtime_env(cmd_builder: &mut CommandBuilder, workspace_root: &std::path::Path) {
-    let Ok(current_exe) = env::current_exe() else {
-        return;
-    };
-    let Some(bin_dir) = current_exe.parent() else {
-        return;
-    };
-
-    let mut path_entries = vec![bin_dir.to_path_buf()];
-    if let Some(existing_path) = env::var_os("PATH") {
-        path_entries.extend(env::split_paths(&existing_path));
-    }
-
-    if let Ok(joined_path) = env::join_paths(path_entries) {
-        cmd_builder.env("PATH", joined_path);
-    }
-    cmd_builder.env("RALPH_BIN", current_exe);
-    cmd_builder.env("RALPH_WORKSPACE_ROOT", workspace_root);
-
-    // Propagate RALPH_EVENTS_FILE so `ralph emit` from any CWD writes to the correct events file
-    let marker = workspace_root.join(".ralph/current-events");
-    if let Ok(relative) = std::fs::read_to_string(&marker) {
-        let abs = workspace_root.join(relative.trim());
-        cmd_builder.env("RALPH_EVENTS_FILE", abs);
-    }
-
-    if std::path::Path::new("/var/tmp").is_dir() {
-        cmd_builder.env("TMPDIR", "/var/tmp");
-        cmd_builder.env("TMP", "/var/tmp");
-        cmd_builder.env("TEMP", "/var/tmp");
-    }
 }
 
 /// Input events from the user.

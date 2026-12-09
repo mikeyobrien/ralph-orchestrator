@@ -238,6 +238,7 @@ fn terminal_exit_status(status: std::process::ExitStatus) -> TerminalExitStatus 
 struct RalphAcpClient {
     tx: mpsc::UnboundedSender<AcpEvent>,
     terminals: Terminals,
+    workspace_root: PathBuf,
 }
 
 impl RalphAcpClient {
@@ -371,6 +372,7 @@ impl agent_client_protocol::Client for RalphAcpClient {
         if let Some(cwd) = &args.cwd {
             cmd.current_dir(cwd);
         }
+        crate::runtime_env::apply_child_env(&mut cmd, &self.workspace_root, &[]);
         for env_var in &args.env {
             cmd.env(&env_var.name, &env_var.value);
         }
@@ -1084,6 +1086,7 @@ async fn run_acp_lifecycle_inner(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    crate::runtime_env::apply_child_env(&mut cmd, workspace_root, &backend.env_vars);
 
     #[cfg(unix)]
     cmd.process_group(0);
@@ -1117,6 +1120,7 @@ async fn run_acp_lifecycle_inner(
     let client = RalphAcpClient {
         tx: tx.clone(),
         terminals: Rc::clone(&terminals),
+        workspace_root: workspace_root.clone(),
     };
 
     let (conn, io_task) = ClientSideConnection::new(
@@ -1276,11 +1280,18 @@ mod tests {
 
     /// Helper to create a RalphAcpClient with a terminals map for testing.
     fn test_client() -> (RalphAcpClient, mpsc::UnboundedReceiver<AcpEvent>, Terminals) {
+        test_client_with_workspace(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    }
+
+    fn test_client_with_workspace(
+        workspace_root: PathBuf,
+    ) -> (RalphAcpClient, mpsc::UnboundedReceiver<AcpEvent>, Terminals) {
         let (tx, rx) = mpsc::unbounded_channel();
         let terminals: Terminals = Rc::new(RefCell::new(HashMap::new()));
         let client = RalphAcpClient {
             tx,
             terminals: Rc::clone(&terminals),
+            workspace_root,
         };
         (client, rx, terminals)
     }
@@ -2328,6 +2339,48 @@ mod tests {
                     WaitForTerminalExitRequest::new("test-session", resp.terminal_id.clone());
                 let wait_resp = client.wait_for_terminal_exit(wait_req).await.unwrap();
                 assert_ne!(wait_resp.exit_status.exit_code, Some(0));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_create_terminal_propagates_ralph_runtime_env() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let workspace = tempfile::tempdir().unwrap();
+                let ralph_dir = workspace.path().join(".ralph");
+                std::fs::create_dir_all(&ralph_dir).unwrap();
+                std::fs::write(
+                    ralph_dir.join("current-events"),
+                    ".ralph/events-acp-term.jsonl\n",
+                )
+                .unwrap();
+
+                let (client, _rx, _terminals) =
+                    test_client_with_workspace(workspace.path().to_path_buf());
+
+                let req = CreateTerminalRequest::new("test-session", "sh").args(vec![
+                    "-c".to_string(),
+                    "printf '%s|%s' \"$RALPH_WORKSPACE_ROOT\" \"$RALPH_EVENTS_FILE\"".to_string(),
+                ]);
+                let resp = client.create_terminal(req).await.unwrap();
+                let wait_req =
+                    WaitForTerminalExitRequest::new("test-session", resp.terminal_id.clone());
+                let wait_resp = client.wait_for_terminal_exit(wait_req).await.unwrap();
+                assert_eq!(wait_resp.exit_status.exit_code, Some(0));
+
+                let out_req = TerminalOutputRequest::new("test-session", resp.terminal_id);
+                let out = client.terminal_output(out_req).await.unwrap();
+                let expected = format!(
+                    "{}|{}",
+                    workspace.path().display(),
+                    workspace
+                        .path()
+                        .join(".ralph/events-acp-term.jsonl")
+                        .display()
+                );
+                assert_eq!(out.output, expected);
             })
             .await;
     }

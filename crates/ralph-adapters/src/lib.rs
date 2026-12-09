@@ -43,6 +43,7 @@ mod json_rpc_handler;
 mod pi_family;
 mod pty_executor;
 pub mod pty_handle;
+mod runtime_env;
 mod stream_handler;
 pub mod tool_preview;
 
