@@ -12,7 +12,9 @@
 use crate::resolve_workspace_root;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use ralph_core::{MarkdownMemoryStore, Memory, MemoryType, truncate_with_ellipsis};
+use ralph_core::{
+    MarkdownMemoryStore, Memory, MemoryType, truncate_to_budget, truncate_with_ellipsis,
+};
 use std::path::PathBuf;
 
 /// ANSI color codes for terminal output.
@@ -742,38 +744,6 @@ fn format_memories_as_text(memories: &[Memory]) -> String {
     output
 }
 
-/// Truncate content to approximately fit within a token budget.
-///
-/// Uses a simple heuristic of ~4 characters per token.
-fn truncate_to_budget(content: &str, budget: usize) -> String {
-    // Rough estimate: 4 chars per token
-    let char_budget = budget * 4;
-
-    if content.len() <= char_budget {
-        return content.to_string();
-    }
-
-    // Find a good break point (end of a memory block)
-    let truncated = &content[..char_budget];
-
-    // Try to find the last complete memory block (ends with -->)
-    if let Some(last_complete) = truncated.rfind("-->") {
-        let end = last_complete + 3;
-        // Find the next newline after -->
-        let final_end = truncated[end..].find('\n').map_or(end, |n| end + n + 1);
-        format!(
-            "{}\n\n<!-- truncated: budget {} tokens exceeded -->",
-            &content[..final_end],
-            budget
-        )
-    } else {
-        format!(
-            "{}\n\n<!-- truncated: budget {} tokens exceeded -->",
-            truncated, budget
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,6 +834,18 @@ mod tests {
         let truncated = truncate_to_budget(content, 1);
         assert!(truncated.starts_with("abcd"));
         assert!(truncated.contains("truncated: budget 1 tokens exceeded"));
+    }
+
+    #[test]
+    fn memory_prime_does_not_keep_a_local_budget_truncator() {
+        // 43dcf75 fixed the core truncator after byte slicing panicked on
+        // multi-byte text. The CLI kept a second copy that still sliced at
+        // `budget * 4`. `ralph memory prime` must call the core function.
+        let source = include_str!("memory.rs");
+        assert!(
+            !source.contains(concat!("fn ", "truncate_to_budget(")),
+            "delete the local truncator and call ralph_core::truncate_to_budget"
+        );
     }
 
     #[test]

@@ -753,4 +753,15 @@ mod tests {
         assert!(result.len() < content.len());
         assert!(result.contains("<!-- truncated:"));
     }
+
+    #[test]
+    fn test_truncate_to_budget_cuts_on_a_char_boundary() {
+        // 43dcf75: `&content[..budget * 4]` panicked when that byte landed
+        // inside a multi-byte character. "€" is 3 bytes, so a 1-token budget
+        // (4 bytes) falls inside the second character.
+        let content = "€".repeat(20);
+        let result = truncate_to_budget(&content, 1);
+        assert!(result.starts_with('€'));
+        assert!(result.contains("truncated: budget 1 tokens exceeded"));
+    }
 }
