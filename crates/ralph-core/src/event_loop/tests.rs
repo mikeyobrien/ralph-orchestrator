@@ -4113,6 +4113,75 @@ fn test_custom_scratchpad_overrides_loop_context() {
         temp_dir.path().join(".ralph/debug/global.md"),
         "Custom scratchpad in config should be resolved relative to workspace"
     );
+    assert_eq!(
+        event_loop.global_scratchpad_path(),
+        temp_dir.path().join(".ralph/debug/global.md"),
+        "Global scratchpad path must honor custom config.core.scratchpad.path under LoopContext"
+    );
+}
+
+#[test]
+fn test_guidance_persists_to_custom_global_scratchpad_when_hat_scratchpad_disabled() {
+    use crate::config::{HatConfig, ScratchpadConfig};
+    use crate::loop_context::LoopContext;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let loop_context = LoopContext::primary(temp_dir.path().to_path_buf());
+    let mut config = RalphConfig::default();
+    config.core.workspace_root = temp_dir.path().to_path_buf();
+    config.core.scratchpad = ScratchpadConfig {
+        enabled: true,
+        path: ".ralph/debug/global.md".to_string(),
+    };
+    config.hats.insert(
+        "worker".to_string(),
+        HatConfig {
+            name: "Worker".to_string(),
+            description: Some("Worker hat".to_string()),
+            triggers: vec!["work.start".to_string()],
+            publishes: vec!["work.done".to_string()],
+            instructions: String::new(),
+            extra_instructions: vec![],
+            backend_args: None,
+            effort: None,
+            backend: None,
+            default_publishes: None,
+            max_activations: None,
+            scratchpad: Some(ScratchpadConfig {
+                enabled: false,
+                path: ".ralph/debug/worker.md".to_string(),
+            }),
+            disallowed_tools: vec![],
+            timeout: None,
+            concurrency: 1,
+            aggregate: None,
+            run: None,
+        },
+    );
+
+    let mut event_loop = EventLoop::with_context(config, loop_context);
+    event_loop.ralph.set_active_scratchpad(ScratchpadConfig {
+        enabled: false,
+        path: ".ralph/debug/worker.md".to_string(),
+    });
+    event_loop.persist_guidance_to_scratchpad(&[Event::new("human.guidance", "stay focused")]);
+
+    let custom_global = temp_dir.path().join(".ralph/debug/global.md");
+    let default_path = temp_dir.path().join(".ralph/agent/scratchpad.md");
+    assert!(
+        custom_global.exists(),
+        "guidance should persist to custom global scratchpad {}",
+        custom_global.display()
+    );
+    assert!(
+        std::fs::read_to_string(&custom_global)
+            .unwrap()
+            .contains("stay focused")
+    );
+    assert!(
+        !default_path.exists(),
+        "guidance must not leak into hardcoded .ralph/agent/scratchpad.md"
+    );
 }
 
 #[test]

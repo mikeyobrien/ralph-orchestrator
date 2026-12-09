@@ -229,12 +229,12 @@ pub async fn run_loop_impl(
         // Stale content from previous runs can confuse the agent about current task state
         // Clear global scratchpad and all per-hat scratchpad overrides
         let mut scratchpad_paths: Vec<PathBuf> =
-            vec![ctx.workspace().join(&config.core.scratchpad.path)];
+            vec![ctx.resolve_scratchpad_path(&config.core.scratchpad.path)];
         for hat in config.hats.values() {
             if let Some(ref sc) = hat.scratchpad
                 && sc.enabled
             {
-                let hat_path = ctx.workspace().join(&sc.path);
+                let hat_path = ctx.resolve_scratchpad_path(&sc.path);
                 if !scratchpad_paths.contains(&hat_path) {
                     scratchpad_paths.push(hat_path);
                 }
@@ -1029,7 +1029,7 @@ pub async fn run_loop_impl(
     // front so they don't have to reverse-engineer them from scrollback.
     if !enable_tui && !enable_rpc {
         let events_path = resolve_current_events_path(&ctx);
-        let scratchpad_path = ctx.workspace().join(&config.core.scratchpad.path);
+        let scratchpad_path = ctx.resolve_scratchpad_path(&config.core.scratchpad.path);
         print_loop_banner(
             &loop_id,
             &config.cli.backend,
