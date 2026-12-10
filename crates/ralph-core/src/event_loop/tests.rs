@@ -4149,6 +4149,7 @@ fn test_guidance_persists_to_custom_global_scratchpad_when_hat_scratchpad_disabl
             extra_instructions: vec![],
             backend_args: None,
             effort: None,
+            model: None,
             backend: None,
             default_publishes: None,
             max_activations: None,
