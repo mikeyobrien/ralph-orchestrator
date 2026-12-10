@@ -307,7 +307,7 @@ opencode --version
 ```
 
 **Auth & env vars:**
-- Set one of: `OPENCODE_API_KEY`, `ORCAROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`
+- Set one of: `OPENCODE_API_KEY`, `ORCAROUTER_API_KEY`, `NODECODE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`
 - OpenCode can proxy multiple providers; use the env var matching your provider
 
 **OrcaRouter (optional):**
@@ -322,6 +322,18 @@ hats:
       args: ["-m", "orcarouter/auto"]
 ```
 
+**Nodecode (optional):**
+
+[models.dev](https://models.dev) also includes [Nodecode](https://nodecode.ai/docs/cyber) as a first-class provider (`NODECODE_API_KEY`, base URL `https://api.nodecode.ai/v1`). Route `nodecode/nodecode-cyber-v1` through Nodecode:
+
+```yaml
+hats:
+  strategist:
+    backend:
+      type: "opencode"
+      args: ["-m", "nodecode/nodecode-cyber-v1"]
+```
+
 **Hat YAML:**
 ```yaml
 hats:
@@ -331,7 +343,7 @@ hats:
 
 **Doctor checks:**
 - `opencode --version` must succeed
-- Warns if none of `OPENCODE_API_KEY`, `ORCAROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` are set
+- Warns if none of `OPENCODE_API_KEY`, `ORCAROUTER_API_KEY`, `NODECODE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` are set
 
 ### Pi (`pi`)
 
@@ -346,7 +358,7 @@ pi --version
 ```
 
 **Auth & env vars:**
-- Set one of: `ORCAROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or any supported provider key
+- Set one of: `ORCAROUTER_API_KEY`, `NODECODE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or any supported provider key
 - Pi routes to the provider specified via `--provider` (default: google)
 - Pass API key explicitly with `--api-key` or rely on provider-specific env vars
 
@@ -360,6 +372,18 @@ hats:
     backend:
       type: "pi"
       args: ["--provider", "orcarouter", "--model", "orcarouter/auto"]
+```
+
+**Nodecode (optional):**
+
+Pi also supports [Nodecode](https://nodecode.ai/docs/cyber) from [models.dev](https://models.dev) (`NODECODE_API_KEY`). Route through Nodecode with `--provider nodecode`:
+
+```yaml
+hats:
+  coder:
+    backend:
+      type: "pi"
+      args: ["--provider", "nodecode", "--model", "nodecode-cyber-v1"]
 ```
 
 **Hat YAML:**
