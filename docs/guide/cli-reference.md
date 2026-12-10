@@ -340,7 +340,9 @@ that aren't topics anywhere in the config.
 
 ### ralph web
 
-Run the web dashboard.
+Run the web dashboard. Use Node.js 22.12 or a newer 22.x release with npm.
+When workspace dependencies are missing, the launcher runs `npm ci` if
+`package-lock.json` is present, or `npm install` otherwise.
 
 ```bash
 ralph web [OPTIONS]
