@@ -70,6 +70,11 @@ RObot:
 
 ## How It Works
 
+Outgoing messages and attachment captions are sent as plain text. Technical
+strings such as `<=75`, `<deviceId>`, and `A & B` are preserved literally rather
+than interpreted as HTML or Markdown. Telegram's message and caption length
+limits still apply; keep questions short and send longer proposals as documents.
+
 ### Agent Asks a Question (`human.interact`)
 
 When an agent emits a `human.interact` event during orchestration:

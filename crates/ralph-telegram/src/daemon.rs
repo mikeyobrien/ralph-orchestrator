@@ -17,7 +17,7 @@ use tracing::{error, info, warn};
 
 use ralph_proto::daemon::{DaemonAdapter, StartLoopFn};
 
-use crate::bot::{BotApi, TelegramBot, escape_html};
+use crate::bot::{BotApi, TelegramBot};
 use crate::loop_lock::{LockState, lock_path, lock_state};
 use crate::state::StateManager;
 
@@ -180,8 +180,7 @@ impl DaemonAdapter for TelegramDaemon {
                 }
 
                 // No loop running — start one with this message as prompt
-                let escaped = escape_html(text);
-                let ack = format!("Starting loop: <i>{}</i>", escaped);
+                let ack = format!("Starting loop: {text}");
                 let _ = bot.send_message(chat_id, &ack).await;
 
                 // ── Loop Running: hand off Telegram to the loop ──
@@ -201,16 +200,15 @@ impl DaemonAdapter for TelegramDaemon {
                 // Loop finished — daemon resumes polling.
                 match result {
                     Ok(Ok(description)) => {
-                        let notification =
-                            format!("Loop complete ({}).", escape_html(&description));
+                        let notification = format!("Loop complete ({description}).");
                         let _ = bot.send_message(chat_id, &notification).await;
                     }
                     Ok(Err(e)) => {
-                        let notification = format!("Loop failed: {}", escape_html(&e.to_string()));
+                        let notification = format!("Loop failed: {e}");
                         let _ = bot.send_message(chat_id, &notification).await;
                     }
                     Err(e) => {
-                        let notification = format!("Loop failed: {}", escape_html(&e.to_string()));
+                        let notification = format!("Loop failed: {e}");
                         let _ = bot.send_message(chat_id, &notification).await;
                     }
                 }
