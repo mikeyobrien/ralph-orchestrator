@@ -92,6 +92,13 @@ You can send messages at any time (not as replies to a question):
 
 This lets you steer the agent without waiting for it to ask.
 
+Guidance remains an active completion requirement until the agent emits
+`human.guidance.ack`. That acknowledgment clears the active guidance prompt and
+returns the loop to its unfinished objective and tasks; it is not routed back as
+another human request. Guidance already persisted in the scratchpad remains
+available as context. New guidance after the acknowledgment requires its own
+acknowledgment, while duplicate acknowledgments do not dispatch another task.
+
 ### Event Summary
 
 | Event | Direction | Behavior |
