@@ -2363,7 +2363,9 @@ fn events_command(color_mode: ColorMode, args: EventsArgs) -> Result<()> {
     }
 
     if !history.exists() {
-        if use_colors {
+        if args.format == OutputFormat::Json {
+            println!("[]");
+        } else if use_colors {
             println!(
                 "{}No event history found.{} Run `ralph` to generate events.",
                 colors::DIM,
@@ -2394,7 +2396,7 @@ fn events_command(color_mode: ColorMode, args: EventsArgs) -> Result<()> {
         records = records.into_iter().rev().take(n).rev().collect();
     }
 
-    if records.is_empty() {
+    if records.is_empty() && args.format == OutputFormat::Table {
         if use_colors {
             println!("{}No matching events found.{}", colors::DIM, colors::RESET);
         } else {

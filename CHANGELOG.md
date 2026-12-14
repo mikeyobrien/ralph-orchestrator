@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- `ralph events --format json` prints `[]` when there is no event history yet or when no event matches the filters. It used to print a plain-text message, which broke JSON parsers.
+
 ## [2.12.0] - 2026-11-13
 
 ### Added
