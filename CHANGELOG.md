@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- RPC `get_state` reports the task store's counts and the in-progress task instead of zeros and no active task.
+
 ## [2.12.0] - 2026-11-13
 
 ### Added

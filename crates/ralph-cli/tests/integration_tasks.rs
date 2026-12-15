@@ -248,3 +248,106 @@ fn test_task_start_and_reopen_update_lifecycle_fields() {
     assert!(task.started.is_some());
     assert!(task.closed.is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn test_rpc_get_state_matches_task_list() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let temp_dir = TempDir::new().expect("temp dir");
+    let temp_path = temp_dir.path();
+
+    let closed_id = ralph_task_ok(temp_path, &["add", "Closed task", "--format", "quiet"])
+        .trim()
+        .to_string();
+    let active_id = ralph_task_ok(temp_path, &["add", "Active task", "--format", "quiet"])
+        .trim()
+        .to_string();
+    ralph_task_ok(temp_path, &["add", "Open task"]);
+    ralph_task_ok(temp_path, &["close", &closed_id]);
+    ralph_task_ok(temp_path, &["start", &active_id]);
+
+    let tasks = list_tasks(temp_path, &["--all"]);
+    let ready: Vec<Task> = serde_json::from_str(&ralph_task_ok(
+        temp_path,
+        &["ready", "--all", "--format", "json"],
+    ))
+    .expect("parse ready JSON");
+    let active = tasks
+        .iter()
+        .find(|t| t.status == TaskStatus::InProgress)
+        .expect("in-progress task");
+
+    let backend_script = temp_path.join("idle-backend.sh");
+    std::fs::write(&backend_script, "#!/bin/sh\ncat >/dev/null\nsleep 10\n")
+        .expect("write backend script");
+    let mut permissions = std::fs::metadata(&backend_script)
+        .expect("metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&backend_script, permissions).expect("set executable permissions");
+    std::fs::write(
+        temp_path.join("ralph.yml"),
+        r#"
+cli:
+  backend: custom
+  command: "./idle-backend.sh"
+  prompt_mode: stdin
+event_loop:
+  completion_promise: "LOOP_COMPLETE"
+  max_iterations: 1
+  max_runtime_seconds: 15
+"#,
+    )
+    .expect("write config");
+
+    let mut child = common::ralph_command()
+        .args([
+            "run",
+            "--rpc",
+            "--skip-preflight",
+            "--prompt",
+            "rpc state test",
+        ])
+        .current_dir(temp_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ralph run --rpc");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(stdin, r#"{{"type":"get_state","id":"state-1"}}"#).expect("send get_state");
+    stdin.flush().expect("flush stdin");
+
+    let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let state = stdout
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .find(|v| v["type"] == "response" && v["id"] == "state-1")
+        .expect("get_state response");
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(stdin);
+
+    let counts = &state["data"]["task_counts"];
+    assert_eq!(counts["total"], tasks.len());
+    assert_eq!(
+        counts["closed"],
+        tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Closed)
+            .count()
+    );
+    assert_eq!(
+        counts["open"],
+        tasks.iter().filter(|t| !t.status.is_terminal()).count()
+    );
+    assert_eq!(counts["ready"], ready.len());
+    assert_eq!(state["data"]["active_task"]["id"], active.id.as_str());
+    assert_eq!(state["data"]["active_task"]["title"], active.title.as_str());
+    assert_eq!(state["data"]["active_task"]["status"], "in_progress");
+}

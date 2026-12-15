@@ -21,7 +21,9 @@ use ralph_core::{
     ScriptFailure, SessionRecorder, SummaryWriter, SuspendStateRecord, SuspendStateStore,
     TerminationReason, UrgentSteerStore, resolve_context_window_for_backend,
 };
-use ralph_proto::{Event, GuidanceTarget, HatId, RpcEvent, RpcState, RpcTaskCounts};
+use ralph_proto::{
+    Event, GuidanceTarget, HatId, RpcEvent, RpcState, RpcTaskCounts, RpcTaskSummary,
+};
 use ralph_tui::Tui;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -77,6 +79,32 @@ fn context_window_for_backend(config: &RalphConfig, backend_name: &str) -> u64 {
 /// backend default and an `event_loop.context_window_tokens` override.
 fn reported_or_configured_context_window(reported: u64, configured: u64) -> u64 {
     if reported > 0 { reported } else { configured }
+}
+
+/// Task counts and the in-progress task for RPC `get_state`, read from the task store.
+fn rpc_task_state(tasks_path: &Path) -> (RpcTaskCounts, Option<RpcTaskSummary>) {
+    let Ok(store) = ralph_core::TaskStore::load(tasks_path) else {
+        return (RpcTaskCounts::default(), None);
+    };
+    let tasks = store.all();
+    let counts = RpcTaskCounts {
+        total: tasks.len(),
+        open: store.open().len(),
+        closed: tasks
+            .iter()
+            .filter(|t| t.status == ralph_core::TaskStatus::Closed)
+            .count(),
+        ready: store.ready().len(),
+    };
+    let active_task = tasks
+        .iter()
+        .find(|t| t.status == ralph_core::TaskStatus::InProgress)
+        .map(|t| RpcTaskSummary {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            status: "in_progress".to_string(),
+        });
+    (counts, active_task)
 }
 
 /// Shared atomic state written by the main loop and read by the RPC `get_state` handler.
@@ -486,6 +514,7 @@ pub async fn run_loop_impl(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        let rpc_tasks_path = ctx.tasks_path();
 
         let state_fn = move || {
             let (hat, hat_display) = rpc_state_hat_clone
@@ -493,6 +522,7 @@ pub async fn run_loop_impl(
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| ("unknown".to_string(), "Unknown".to_string()));
             let total_cost_usd = rpc_state_total_cost_clone.lock().map(|g| *g).unwrap_or(0.0);
+            let (task_counts, active_task) = rpc_task_state(&rpc_tasks_path);
             RpcState {
                 iteration: rpc_state_iteration_clone.load(std::sync::atomic::Ordering::Relaxed),
                 max_iterations: Some(max_iters),
@@ -502,8 +532,8 @@ pub async fn run_loop_impl(
                 completed: rpc_state_completed_clone.load(std::sync::atomic::Ordering::Relaxed),
                 started_at: rpc_state_started_at,
                 iteration_started_at: None,
-                task_counts: RpcTaskCounts::default(),
-                active_task: None,
+                task_counts,
+                active_task,
                 total_cost_usd,
             }
         };
