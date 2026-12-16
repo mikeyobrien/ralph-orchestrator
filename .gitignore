@@ -57,6 +57,8 @@ crates/**/.ralph/
 frontend/**/dist/
 backend/**/dist/
 backend/**/target/
+crates/**/.ralph/
+crates/**/.agent/
 
 # Ephemeral agent state
 .agent/

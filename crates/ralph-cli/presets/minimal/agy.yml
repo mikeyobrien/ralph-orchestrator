@@ -1,0 +1,27 @@
+# Ralph Orchestrator Configuration - Antigravity (agy)
+# v2 nested format
+#
+# Requires:
+# - `agy` CLI installed
+# - Auth for agy
+
+# Event loop settings
+event_loop:
+  completion_promise: "LOOP_COMPLETE"
+  max_iterations: 100
+  max_runtime_seconds: 14400           # 4 hours
+  idle_timeout_secs: 1800
+
+# CLI backend settings
+cli:
+  backend: "agy"
+  prompt_mode: "arg"
+
+# Core behaviors (always injected into prompts)
+core:
+  specs_dir: ".ralph/specs/"
+  guardrails:
+    - "Fresh context each iteration - save learnings to memories for next time"
+    - "Don't assume 'not implemented' - search first"
+    - "Verification is mandatory - tests/typecheck/lint/audit must pass"
+    - "Confidence protocol: score decisions 0-100. >80 proceed autonomously; 50-80 proceed + document in .ralph/agent/decisions.md; <50 choose safe default + document."

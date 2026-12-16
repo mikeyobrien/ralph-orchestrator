@@ -24,6 +24,8 @@ pub enum OutputFormat {
     /// stream processor; kept distinct from `PiStreamJson` so OMP keeps its own
     /// output identity (no Pi alias).
     OmpStreamJson,
+    /// Newline-delimited JSON stream (Antigravity agy with --output-format stream-json)
+    AgyStreamJson,
     /// Agent Client Protocol over stdio (Kiro v2)
     Acp,
 }
@@ -121,6 +123,7 @@ impl CliBackend {
             "kiro" => Self::kiro(),
             "kiro-acp" => Self::kiro_acp(),
             "gemini" => Self::gemini(),
+            "agy" | "antigravity" => Self::agy(),
             "codex" => Self::codex(),
             "forge" => Self::forge(),
             "amp" => Self::amp(),
@@ -297,6 +300,7 @@ impl CliBackend {
             "kiro" => Ok(Self::kiro()),
             "kiro-acp" => Ok(Self::kiro_acp()),
             "gemini" => Ok(Self::gemini()),
+            "agy" | "antigravity" => Ok(Self::agy()),
             "codex" => Ok(Self::codex()),
             "forge" => Ok(Self::forge()),
             "amp" => Ok(Self::amp()),
@@ -404,6 +408,22 @@ impl CliBackend {
             prompt_mode: PromptMode::Arg,
             prompt_flag: Some("-p".to_string()),
             output_format: OutputFormat::Text,
+            env_vars: vec![],
+        }
+    }
+
+    /// Creates the agy (Antigravity) backend.
+    pub fn agy() -> Self {
+        Self {
+            command: "agy".to_string(),
+            args: vec![
+                "--dangerously-skip-permissions".to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+            ],
+            prompt_mode: PromptMode::Arg,
+            prompt_flag: Some("-p".to_string()),
+            output_format: OutputFormat::AgyStreamJson,
             env_vars: vec![],
         }
     }
@@ -535,6 +555,7 @@ impl CliBackend {
             // `kiro-cli chat` TUI, same as the `kiro` backend.
             "kiro" | "kiro-acp" => Ok(Self::kiro_interactive()),
             "gemini" => Ok(Self::gemini_interactive()),
+            "agy" | "antigravity" => Ok(Self::agy_interactive()),
             "codex" => Ok(Self::codex_interactive()),
             "forge" => Ok(Self::forge_interactive()),
             "amp" => Ok(Self::amp_interactive()),
@@ -572,6 +593,18 @@ impl CliBackend {
             args: vec!["--yolo".to_string()],
             prompt_mode: PromptMode::Arg,
             prompt_flag: Some("-i".to_string()), // NOT -p!
+            output_format: OutputFormat::Text,
+            env_vars: vec![],
+        }
+    }
+
+    /// agy in interactive mode with initial prompt (uses -i, not -p).
+    pub fn agy_interactive() -> Self {
+        Self {
+            command: "agy".to_string(),
+            args: vec!["--dangerously-skip-permissions".to_string()],
+            prompt_mode: PromptMode::Arg,
+            prompt_flag: Some("-i".to_string()),
             output_format: OutputFormat::Text,
             env_vars: vec![],
         }
@@ -976,6 +1009,10 @@ impl CliBackend {
                 .filter(|a| a != "--allow-all-tools")
                 .collect(),
             "claude" => args.into_iter().filter(|a| a != "--print").collect(),
+            "agy" => args
+                .into_iter()
+                .filter(|a| a != "--output-format" && a != "stream-json" && a != "json")
+                .collect(),
             "roo" => args
                 .into_iter()
                 .filter(|a| a != "--print" && a != "--ephemeral")
@@ -1180,6 +1217,27 @@ mod tests {
         assert_eq!(args, vec!["-p", "test prompt"]);
         assert!(stdin.is_none());
         assert_eq!(backend.output_format, OutputFormat::Text);
+        assert_eq!(backend.prompt_flag, Some("-p".to_string()));
+    }
+
+    #[test]
+    fn test_agy_backend() {
+        let backend = CliBackend::agy();
+        let (cmd, args, stdin, _temp) = backend.build_command("test prompt", false);
+
+        assert_eq!(cmd, "agy");
+        assert_eq!(
+            args,
+            vec![
+                "--dangerously-skip-permissions",
+                "--output-format",
+                "stream-json",
+                "-p",
+                "test prompt"
+            ]
+        );
+        assert!(stdin.is_none());
+        assert_eq!(backend.output_format, OutputFormat::AgyStreamJson);
         assert_eq!(backend.prompt_flag, Some("-p".to_string()));
     }
 

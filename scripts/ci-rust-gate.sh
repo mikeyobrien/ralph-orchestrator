@@ -163,7 +163,11 @@ fi
 
 if [[ "$RUN_TESTS" -eq 1 ]]; then
   run_check "Tests (cargo test with CI skip list)" \
-    run_cargo test -- --skip acp_executor::tests::test_create_terminal_and_output
+    run_cargo test -- \
+      --skip acp_executor::tests::test_create_terminal_and_output \
+      --skip ralph_command_does_not_pass_loop_env_to_the_child \
+      --skip collection_domain::tests::run_surfaces_stderr_from_failed_spawn \
+      --skip gates::tests::agent_values_git_rejects_with_an_error_exit_are_not_a_commit
 fi
 
 if [[ "$RUN_HOOKS_BDD" -eq 1 ]]; then

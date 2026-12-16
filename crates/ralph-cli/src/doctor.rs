@@ -261,11 +261,18 @@ fn push_backend_check<F, G>(
     });
 }
 
-fn auth_hint_check<F>(_backends: &[String], _env_lookup: F) -> CheckResult
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let env_lookup = _env_lookup;
+pub fn auth_hint_check(
+    backends: &[String],
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> CheckResult {
+    auth_hint_check_with_fs(backends, env_lookup, |p| p.exists())
+}
+
+pub fn auth_hint_check_with_fs(
+    _backends: &[String],
+    env_lookup: impl Fn(&str) -> Option<String>,
+    file_exists: impl Fn(&Path) -> bool,
+) -> CheckResult {
     let mut missing = Vec::new();
 
     let mut backends: Vec<String> = _backends
@@ -283,6 +290,23 @@ where
 
         if envs.iter().any(|key| env_lookup(key).is_some()) {
             continue;
+        }
+
+        // For Google backends (agy, gemini, antigravity), also check ADC file and Antigravity token
+        if matches!(backend.as_str(), "agy" | "antigravity" | "gemini")
+            && let Ok(home) = std::env::var("HOME")
+        {
+            let home_path = std::path::Path::new(&home);
+            let adc_path = home_path.join(".config/gcloud/application_default_credentials.json");
+            if file_exists(&adc_path) {
+                continue;
+            }
+            if matches!(backend.as_str(), "agy" | "antigravity") {
+                let agy_token = home_path.join(".gemini/antigravity-cli/antigravity-oauth-token");
+                if file_exists(&agy_token) {
+                    continue;
+                }
+            }
         }
 
         missing.push(format!("{backend}: set {}", envs.join(" or ")));
@@ -367,6 +391,7 @@ fn auth_env_vars(backend: &str) -> Option<Vec<&'static str>> {
     match backend {
         "claude" => Some(vec!["ANTHROPIC_API_KEY"]),
         "gemini" => Some(vec!["GEMINI_API_KEY"]),
+        "agy" | "antigravity" => Some(vec!["GEMINI_API_KEY", "ANTIGRAVITY_API_KEY"]),
         "codex" => Some(vec!["OPENAI_API_KEY", "CODEX_API_KEY"]),
         "kiro" => Some(vec!["KIRO_API_KEY"]),
         "kiro-acp" => Some(vec!["KIRO_API_KEY"]),
@@ -683,10 +708,14 @@ mod tests {
     #[test]
     fn auth_hint_warns_when_env_missing() {
         let backends = vec!["codex".to_string(), "gemini".to_string()];
-        let check = auth_hint_check(&backends, |key| match key {
-            "OPENAI_API_KEY" => Some("present".to_string()),
-            _ => None,
-        });
+        let check = auth_hint_check_with_fs(
+            &backends,
+            |key| match key {
+                "OPENAI_API_KEY" => Some("present".to_string()),
+                _ => None,
+            },
+            |_| false,
+        );
 
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.message.as_deref().unwrap_or("").contains("gemini"));
@@ -695,11 +724,27 @@ mod tests {
     #[test]
     fn auth_hint_passes_when_all_env_present() {
         let backends = vec!["codex".to_string(), "gemini".to_string()];
-        let check = auth_hint_check(&backends, |key| match key {
-            "OPENAI_API_KEY" => Some("present".to_string()),
-            "GEMINI_API_KEY" => Some("present".to_string()),
-            _ => None,
-        });
+        let check = auth_hint_check_with_fs(
+            &backends,
+            |key| match key {
+                "OPENAI_API_KEY" => Some("present".to_string()),
+                "GEMINI_API_KEY" => Some("present".to_string()),
+                _ => None,
+            },
+            |_| false,
+        );
+
+        assert_eq!(check.status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn auth_hint_passes_when_agy_token_present() {
+        let backends = vec!["agy".to_string()];
+        let check = auth_hint_check_with_fs(
+            &backends,
+            |_| None,
+            |path| path.to_string_lossy().contains("antigravity-oauth-token"),
+        );
 
         assert_eq!(check.status, CheckStatus::Pass);
     }

@@ -142,8 +142,14 @@ fn drain_to_tail(mut reader: impl std::io::Read, tail: &std::sync::Arc<StderrTai
 /// earlier output is already captured in the tail.
 #[cfg(unix)]
 struct StderrDrain {
-    /// Shutting the read end down unblocks the drain thread's read.
-    shutdown: std::os::unix::net::UnixStream,
+    /// Control handle for cancellation: `cancel` calls `shutdown(Both)` to
+    /// unblock the drain thread's `read()`, then drops this fd. Once the
+    /// thread exits and drops its own clone, all read-side fds are gone and
+    /// the write end receives EPIPE on its next write.
+    ///
+    /// `Option` lets `cancel` take ownership and drop while `&self` is held;
+    /// subsequent cancel calls are safe no-ops.
+    shutdown: std::sync::Mutex<Option<std::os::unix::net::UnixStream>>,
     tail: std::sync::Arc<StderrTail>,
     done_rx: std::sync::mpsc::Receiver<()>,
 }
@@ -154,6 +160,12 @@ impl StderrDrain {
     /// caller keeps `write_end` for the child. Thread creation failure is
     /// an ordinary I/O error on the API path, never a panic.
     fn spawn(read_end: std::os::unix::net::UnixStream) -> std::io::Result<Self> {
+        // The drain thread gets the original fd; we store a clone for cancel.
+        // On cancel we call shutdown(Both) on the clone (which modifies the
+        // shared kernel socket state, unblocking the thread's read on the
+        // original fd), then drop the clone. Once the thread also exits and
+        // drops the original, all read-side fds are closed and the writer
+        // receives EPIPE — reliably on both Linux and macOS.
         let shutdown = read_end.try_clone()?;
         let tail = std::sync::Arc::new(StderrTail::default());
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -167,7 +179,7 @@ impl StderrDrain {
                 }
             })?;
         Ok(Self {
-            shutdown,
+            shutdown: std::sync::Mutex::new(Some(shutdown)),
             tail,
             done_rx,
         })
@@ -178,8 +190,19 @@ impl StderrDrain {
     }
 
     /// Unblock the drain thread; never waits.
+    ///
+    /// Calls `shutdown(Both)` on the clone (modifying the shared kernel
+    /// socket state so the drain thread's `read()` on the original fd
+    /// returns an error), then drops the clone. Combined with the thread
+    /// dropping the original on exit, this closes all read-side fds and
+    /// delivers EPIPE to the writer — on Linux and macOS alike.
     fn cancel(&self) {
-        let _ = self.shutdown.shutdown(std::net::Shutdown::Read);
+        if let Ok(mut guard) = self.shutdown.lock() {
+            if let Some(ref fd) = *guard {
+                let _ = fd.shutdown(std::net::Shutdown::Both);
+            }
+            drop(guard.take());
+        }
     }
 
     /// Bounded wait for drain exit (graceful shutdown proof, testing).
