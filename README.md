@@ -77,39 +77,16 @@ ralph web --frontend-port 8080         # custom frontend port
 ralph web --legacy-node-api            # opt into deprecated Node tRPC backend
 ```
 
-### MCP Server Workspace Scope
-
-`ralph mcp serve` is scoped to a single workspace root per server instance.
-
-```bash
-ralph mcp serve --workspace-root /path/to/repo
-```
-
-Precedence is:
-
-1. `--workspace-root`
-2. `RALPH_API_WORKSPACE_ROOT`
-3. current working directory
-
-For multi-repo use, run one MCP server instance per repo/workspace. Ralph's current
-control-plane APIs persist config, tasks, loops, planning sessions, and collections
-under a single workspace root, so server-per-workspace is the deterministic model.
-
 **Requirements:**
 - Rust toolchain (for `ralph-api`)
-- Node.js >= 18 + npm (for the frontend)
+- Node.js 22.12 or a newer 22.x release, with npm, for the frontend
 
-On first run, `ralph web` auto-detects missing `node_modules` and runs `npm install`.
+When the workspace dependencies are missing, `ralph web` runs `npm ci` if
+`package-lock.json` is present, or `npm install` otherwise.
 
-To set up Node.js:
-
-```bash
-# Option 1: nvm (recommended)
-nvm install    # reads .nvmrc
-
-# Option 2: direct install
-# https://nodejs.org/
-```
+From the Ralph repository checkout, run `nvm install` to install the latest
+Node.js 22 release using `.nvmrc`, or install Node.js 22 directly from
+[nodejs.org](https://nodejs.org/).
 
 For development:
 
@@ -131,6 +108,24 @@ ralph mcp serve
 ```
 
 Use this mode from an MCP client configuration rather than an interactive terminal workflow.
+
+### MCP Server Workspace Scope
+
+`ralph mcp serve` is scoped to a single workspace root per server instance.
+
+```bash
+ralph mcp serve --workspace-root /path/to/repo
+```
+
+Precedence is:
+
+1. `--workspace-root`
+2. `RALPH_API_WORKSPACE_ROOT`
+3. current working directory
+
+For multi-repo use, run one MCP server instance per repo/workspace. Ralph's current
+control-plane APIs persist config, tasks, loops, planning sessions, and collections
+under a single workspace root, so server-per-workspace is the deterministic model.
 
 ## What is Ralph?
 
@@ -197,7 +192,7 @@ Unlike single-shot AI assistants, Ralph iterates until completion using a "hat s
 
 **What are the system requirements?**
 - Rust 1.75+ (for the `ralph-api` component)
-- Node.js >= 18 + npm (for the web dashboard frontend)
+- Node.js and npm if you use the [web dashboard](#web-dashboard-alpha) (see the dashboard requirements)
 - An AI coding assistant CLI (Claude Code, Codex, Gemini CLI, etc.)
 
 **Which installation method should I use?**
@@ -254,10 +249,10 @@ Each MCP server instance is scoped to a single workspace root. For multi-repo us
 ### Troubleshooting
 
 **Ralph fails to start with "node_modules not found"**
-Run `npm install` in the project directory, or let `ralph web` auto-detect and install on first run.
+From the Ralph repository checkout, let `ralph web` install the workspace dependencies automatically, or run `npm ci` yourself.
 
 **How do I set up Node.js if not installed?**
-Use nvm (recommended): `nvm install` (reads `.nvmrc`), or install directly from https://nodejs.org/
+See the [web dashboard setup instructions](#web-dashboard-alpha) for the supported Node.js version and installation options.
 
 **Where can I get help?**
 - Join our [Discord server](https://discord.gg/XWUyeUNffh)
