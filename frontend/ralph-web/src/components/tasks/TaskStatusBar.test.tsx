@@ -8,7 +8,7 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
-import { TaskStatusBar, type TaskStatusBarProps } from "./TaskStatusBar";
+import { TaskStatusBar } from "./TaskStatusBar";
 
 // Mock react-router-dom for navigation testing
 const mockNavigate = vi.fn();
@@ -17,42 +17,29 @@ vi.mock("react-router-dom", () => ({
 }));
 
 describe("TaskStatusBar", () => {
-  const defaultProps: TaskStatusBarProps = {
-    status: "open",
-  };
-
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
   describe("status badge", () => {
-    it("renders a status badge", () => {
-      render(<TaskStatusBar {...defaultProps} />);
-
-      // Should render the status label
-      expect(screen.getByText("Open")).toBeInTheDocument();
-    });
-
-    it("displays 'Open' with secondary styling for open status", () => {
+    it("shows the Open badge without a loop", () => {
       render(<TaskStatusBar status="open" />);
-
       const badge = screen.getByText("Open").closest('[class*="badge"]');
       expect(badge).toBeInTheDocument();
-      // Open status should have secondary/muted styling
       expect(screen.getByText("Open")).toBeInTheDocument();
+      expect(screen.queryByText(/loop/i)).not.toBeInTheDocument();
     });
 
-    it("displays 'Running' with blue styling for running status", () => {
+    it("shows Running with a spinner", () => {
       render(<TaskStatusBar status="running" />);
-
       expect(screen.getByText("Running")).toBeInTheDocument();
-      // Running tasks should have distinctive blue styling
+      expect(document.querySelector(".animate-spin")).toBeInTheDocument();
     });
 
-    it("displays 'Completed' with green styling for completed status", () => {
+    it("shows Completed with an icon", () => {
       render(<TaskStatusBar status="completed" />);
-
       expect(screen.getByText("Completed")).toBeInTheDocument();
+      expect(document.querySelector("[class*='lucide']")).toBeInTheDocument();
     });
 
     it("displays 'Failed' with destructive/red styling for failed status", () => {
@@ -69,31 +56,10 @@ describe("TaskStatusBar", () => {
 
       expect(screen.getByText("Closed")).toBeInTheDocument();
     });
-
-    it("shows a status icon alongside the label", () => {
-      render(<TaskStatusBar status="running" />);
-
-      // Running status should have a spinning loader icon
-      expect(document.querySelector(".animate-spin")).toBeInTheDocument();
-    });
-
-    it("shows check icon for completed status", () => {
-      render(<TaskStatusBar status="completed" />);
-
-      // Completed status should have a check icon
-      expect(document.querySelector("[class*='lucide']")).toBeInTheDocument();
-    });
   });
 
   describe("loop badge", () => {
-    it("does not render loop badge when loopId is not provided", () => {
-      render(<TaskStatusBar status="open" />);
-
-      // Should not have any loop-related content
-      expect(screen.queryByText(/loop/i)).not.toBeInTheDocument();
-    });
-
-    it("renders loop badge when loopId and loopStatus are provided", () => {
+    it("aligns running status and loop badges in a spaced row", () => {
       render(
         <TaskStatusBar
           status="running"
@@ -101,9 +67,11 @@ describe("TaskStatusBar", () => {
           loopStatus="running"
         />
       );
-
-      // Should show the loop badge with status
       expect(screen.getByText("running")).toBeInTheDocument();
+      const container = screen.getByText("Running").closest("div")?.parentElement;
+      expect(container).toHaveClass("flex");
+      expect(container).toHaveClass("gap-2");
+      expect(container).toHaveClass("items-center");
     });
 
     it("loop badge is clickable and navigates to loop detail", () => {
@@ -139,49 +107,6 @@ describe("TaskStatusBar", () => {
       );
 
       expect(screen.getByText("Loop:")).toBeInTheDocument();
-    });
-  });
-
-  describe("layout", () => {
-    it("renders status badge and loop badge in a horizontal row", () => {
-      render(
-        <TaskStatusBar
-          status="running"
-          loopId="loop-123"
-          loopStatus="running"
-        />
-      );
-
-      // Container should use flexbox for horizontal layout
-      const container = screen.getByText("Running").closest("div");
-      expect(container?.parentElement).toHaveClass("flex");
-    });
-
-    it("has appropriate gap between badges", () => {
-      render(
-        <TaskStatusBar
-          status="running"
-          loopId="loop-123"
-          loopStatus="running"
-        />
-      );
-
-      // Should have gap between badges
-      const container = screen.getByText("Running").closest("div")?.parentElement;
-      expect(container).toHaveClass("gap-2");
-    });
-
-    it("aligns badges vertically in the center", () => {
-      render(
-        <TaskStatusBar
-          status="running"
-          loopId="loop-123"
-          loopStatus="running"
-        />
-      );
-
-      const container = screen.getByText("Running").closest("div")?.parentElement;
-      expect(container).toHaveClass("items-center");
     });
   });
 

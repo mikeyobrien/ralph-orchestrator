@@ -8,12 +8,15 @@
  * 3. Integration with tRPC router
  */
 
-import { test, mock, describe } from "node:test";
+import { test, describe } from "node:test";
 import assert from "node:assert";
 import { LoopsManager } from "./LoopsManager";
 
 describe("LoopsManager.getMergeButtonState", () => {
   test("returns active state when primary loop is idle (no lock)", async () => {
+    const loopsModule = await import("./LoopsManager.js");
+    assert.ok(loopsModule.LoopsManager, "LoopsManager class should be importable");
+
     // Given: A LoopsManager with mock that returns active state
     const manager = new LoopsManager({ ralphPath: "ralph" });
     (manager as any).runRalphCommand = async () => {
@@ -243,21 +246,5 @@ describe("LoopsManager.retryMerge with steering input", () => {
       ["loops", "retry", "test-loop-008"],
       "Should call ralph loops retry <loop-id>"
     );
-  });
-});
-
-describe("MergeButtonState type", () => {
-  test("MergeButtonState interface exists and is exported", async () => {
-    // This test verifies the type is properly exported
-    // The actual type checking happens at compile time
-    // MergeButtonState is an interface, not a runtime value
-
-    // Given: We import the module (type checking happens at compile time)
-    const loopsModule = await import("./LoopsManager.js");
-
-    // Then: Module should be importable, types are checked at compile time
-    assert.ok(loopsModule.LoopsManager, "LoopsManager class should be importable");
-    // MergeButtonState is a TypeScript interface and verified at compile time
-    assert.ok(true, "MergeButtonState interface should be importable");
   });
 });

@@ -23,15 +23,18 @@ async function setupServer() {
   const db = getDatabase();
   db.delete(tasks).run();
   server = await createServer({ db, logger: false });
-  return server;
+}
+
+async function taskRepository() {
+  const db = getDatabase();
+  const { TaskRepository } = await import("../repositories/index.js");
+  return new TaskRepository(db);
 }
 
 // --- Health ---
 
 describe("GET /api/v1/health", () => {
-  beforeEach(async () => {
-    await setupServer();
-  });
+  beforeEach(setupServer);
 
   it("returns ok status with version and timestamp", async () => {
     const res = await server.inject({ method: "GET", url: "/api/v1/health" });
@@ -46,9 +49,7 @@ describe("GET /api/v1/health", () => {
 // --- Tasks: List ---
 
 describe("GET /api/v1/tasks", () => {
-  beforeEach(async () => {
-    await setupServer();
-  });
+  beforeEach(setupServer);
 
   it("returns empty array when no tasks exist", async () => {
     const res = await server.inject({ method: "GET", url: "/api/v1/tasks" });
@@ -60,9 +61,7 @@ describe("GET /api/v1/tasks", () => {
 
   it("returns all tasks", async () => {
     // Seed tasks
-    const db = getDatabase();
-    const { TaskRepository } = await import("../repositories/index.js");
-    const repo = new TaskRepository(db);
+    const repo = await taskRepository();
     repo.create({ id: "task-1", title: "First", status: "open", priority: 1 });
     repo.create({ id: "task-2", title: "Second", status: "closed", priority: 2 });
 
@@ -73,9 +72,7 @@ describe("GET /api/v1/tasks", () => {
   });
 
   it("filters by status query param", async () => {
-    const db = getDatabase();
-    const { TaskRepository } = await import("../repositories/index.js");
-    const repo = new TaskRepository(db);
+    const repo = await taskRepository();
     repo.create({ id: "task-1", title: "Open task", status: "open", priority: 1 });
     repo.create({ id: "task-2", title: "Closed task", status: "closed", priority: 2 });
 
@@ -93,9 +90,7 @@ describe("GET /api/v1/tasks", () => {
 // --- Tasks: Create ---
 
 describe("POST /api/v1/tasks", () => {
-  beforeEach(async () => {
-    await setupServer();
-  });
+  beforeEach(setupServer);
 
   it("creates a task with required fields", async () => {
     const res = await server.inject({
@@ -166,14 +161,10 @@ describe("POST /api/v1/tasks", () => {
 // --- Tasks: Get by ID ---
 
 describe("GET /api/v1/tasks/:id", () => {
-  beforeEach(async () => {
-    await setupServer();
-  });
+  beforeEach(setupServer);
 
   it("returns a task by id", async () => {
-    const db = getDatabase();
-    const { TaskRepository } = await import("../repositories/index.js");
-    const repo = new TaskRepository(db);
+    const repo = await taskRepository();
     repo.create({ id: "task-get", title: "Get me", status: "open", priority: 2 });
 
     const res = await server.inject({ method: "GET", url: "/api/v1/tasks/task-get" });
@@ -194,14 +185,10 @@ describe("GET /api/v1/tasks/:id", () => {
 // --- Tasks: Update ---
 
 describe("PATCH /api/v1/tasks/:id", () => {
-  beforeEach(async () => {
-    await setupServer();
-  });
+  beforeEach(setupServer);
 
   it("updates task title", async () => {
-    const db = getDatabase();
-    const { TaskRepository } = await import("../repositories/index.js");
-    const repo = new TaskRepository(db);
+    const repo = await taskRepository();
     repo.create({ id: "task-upd", title: "Original", status: "open", priority: 2 });
 
     const res = await server.inject({
@@ -215,9 +202,7 @@ describe("PATCH /api/v1/tasks/:id", () => {
   });
 
   it("updates task status", async () => {
-    const db = getDatabase();
-    const { TaskRepository } = await import("../repositories/index.js");
-    const repo = new TaskRepository(db);
+    const repo = await taskRepository();
     repo.create({ id: "task-upd2", title: "Status test", status: "open", priority: 2 });
 
     const res = await server.inject({
@@ -240,9 +225,7 @@ describe("PATCH /api/v1/tasks/:id", () => {
   });
 
   it("returns 400 for invalid priority", async () => {
-    const db = getDatabase();
-    const { TaskRepository } = await import("../repositories/index.js");
-    const repo = new TaskRepository(db);
+    const repo = await taskRepository();
     repo.create({ id: "task-badp", title: "Bad prio", status: "open", priority: 2 });
 
     const res = await server.inject({
@@ -255,9 +238,7 @@ describe("PATCH /api/v1/tasks/:id", () => {
   });
 
   it("returns 400 for empty title", async () => {
-    const db = getDatabase();
-    const { TaskRepository } = await import("../repositories/index.js");
-    const repo = new TaskRepository(db);
+    const repo = await taskRepository();
     repo.create({ id: "task-empty", title: "Empty", status: "open", priority: 2 });
 
     const res = await server.inject({
@@ -273,14 +254,10 @@ describe("PATCH /api/v1/tasks/:id", () => {
 // --- Tasks: Delete ---
 
 describe("DELETE /api/v1/tasks/:id", () => {
-  beforeEach(async () => {
-    await setupServer();
-  });
+  beforeEach(setupServer);
 
   it("deletes a closed task", async () => {
-    const db = getDatabase();
-    const { TaskRepository } = await import("../repositories/index.js");
-    const repo = new TaskRepository(db);
+    const repo = await taskRepository();
     repo.create({ id: "task-del", title: "Delete me", status: "closed", priority: 2 });
 
     const res = await server.inject({ method: "DELETE", url: "/api/v1/tasks/task-del" });
@@ -288,9 +265,7 @@ describe("DELETE /api/v1/tasks/:id", () => {
   });
 
   it("deletes a failed task", async () => {
-    const db = getDatabase();
-    const { TaskRepository } = await import("../repositories/index.js");
-    const repo = new TaskRepository(db);
+    const repo = await taskRepository();
     repo.create({ id: "task-fail", title: "Failed task", status: "failed", priority: 2 });
 
     const res = await server.inject({ method: "DELETE", url: "/api/v1/tasks/task-fail" });
@@ -298,9 +273,7 @@ describe("DELETE /api/v1/tasks/:id", () => {
   });
 
   it("rejects deletion of running task (409)", async () => {
-    const db = getDatabase();
-    const { TaskRepository } = await import("../repositories/index.js");
-    const repo = new TaskRepository(db);
+    const repo = await taskRepository();
     repo.create({ id: "task-run", title: "Running", status: "running", priority: 2 });
 
     const res = await server.inject({ method: "DELETE", url: "/api/v1/tasks/task-run" });
@@ -309,9 +282,7 @@ describe("DELETE /api/v1/tasks/:id", () => {
   });
 
   it("rejects deletion of open task (409)", async () => {
-    const db = getDatabase();
-    const { TaskRepository } = await import("../repositories/index.js");
-    const repo = new TaskRepository(db);
+    const repo = await taskRepository();
     repo.create({ id: "task-open", title: "Open", status: "open", priority: 2 });
 
     const res = await server.inject({ method: "DELETE", url: "/api/v1/tasks/task-open" });
@@ -327,14 +298,10 @@ describe("DELETE /api/v1/tasks/:id", () => {
 // --- Tasks: Run ---
 
 describe("POST /api/v1/tasks/:id/run", () => {
-  beforeEach(async () => {
-    await setupServer();
-  });
+  beforeEach(setupServer);
 
   it("returns 503 when no task bridge configured", async () => {
-    const db = getDatabase();
-    const { TaskRepository } = await import("../repositories/index.js");
-    const repo = new TaskRepository(db);
+    const repo = await taskRepository();
     repo.create({ id: "task-exec", title: "Exec me", status: "open", priority: 2 });
 
     const res = await server.inject({
@@ -358,9 +325,7 @@ describe("POST /api/v1/tasks/:id/run", () => {
 // --- Hats ---
 
 describe("GET /api/v1/hats", () => {
-  beforeEach(async () => {
-    await setupServer();
-  });
+  beforeEach(setupServer);
 
   it("returns an array of hats", async () => {
     const res = await server.inject({ method: "GET", url: "/api/v1/hats" });
@@ -380,9 +345,7 @@ describe("GET /api/v1/hats", () => {
 });
 
 describe("GET /api/v1/hats/:key", () => {
-  beforeEach(async () => {
-    await setupServer();
-  });
+  beforeEach(setupServer);
 
   it("returns 404 for non-existent hat", async () => {
     const res = await server.inject({ method: "GET", url: "/api/v1/hats/nonexistent-hat-key" });
@@ -395,9 +358,7 @@ describe("GET /api/v1/hats/:key", () => {
 // --- Presets ---
 
 describe("GET /api/v1/presets", () => {
-  beforeEach(async () => {
-    await setupServer();
-  });
+  beforeEach(setupServer);
 
   it("returns an array of presets", async () => {
     const res = await server.inject({ method: "GET", url: "/api/v1/presets" });

@@ -192,19 +192,11 @@ export function TaskDetailPage() {
     retryMutation.isPending ||
     cancelMutation.isPending;
 
-  // Map task status for components
-  const taskStatus = task.status as
-    | "open"
-    | "running"
-    | "completed"
-    | "closed"
-    | "failed";
-
   return (
     <div className="p-6 space-y-6">
       {/* Header with back navigation and action buttons */}
       <TaskDetailHeader
-        status={taskStatus}
+        status={task.status}
         onBack={() => navigate("/tasks")}
         onAction={handleAction}
         isActionPending={isActionPending}

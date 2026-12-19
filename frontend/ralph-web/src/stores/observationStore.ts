@@ -81,38 +81,23 @@ export interface OrchestrationEventPayload {
   ts: string;
 }
 
+function initialObservation() {
+  return {
+    active: false,
+    taskId: null,
+    iteration: 0,
+    activeHatId: null,
+    nodeStates: {},
+    lastFiredEdgeId: null,
+    lastFiredAt: 0,
+  };
+}
+
 export const useObservationStore = create<ObservationStore>((set, get) => ({
-  active: false,
-  taskId: null,
-  iteration: 0,
-  activeHatId: null,
-  nodeStates: {},
-  lastFiredEdgeId: null,
-  lastFiredAt: 0,
+  ...initialObservation(),
 
-  startObserving: (taskId: string) => {
-    set({
-      active: true,
-      taskId,
-      iteration: 0,
-      activeHatId: null,
-      nodeStates: {},
-      lastFiredEdgeId: null,
-      lastFiredAt: 0,
-    });
-  },
-
-  stopObserving: () => {
-    set({
-      active: false,
-      taskId: null,
-      iteration: 0,
-      activeHatId: null,
-      nodeStates: {},
-      lastFiredEdgeId: null,
-      lastFiredAt: 0,
-    });
-  },
+  startObserving: (taskId) => set({ ...initialObservation(), active: true, taskId }),
+  stopObserving: () => set(initialObservation()),
 
   setHatActive: (hatId: string) => {
     const state = get();

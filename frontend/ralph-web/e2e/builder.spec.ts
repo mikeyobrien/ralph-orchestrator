@@ -151,11 +151,8 @@ test.describe("Builder Page", () => {
 
   /** Collection list: entry point rendering and primary actions. */
   test.describe("Collection List", () => {
-    test("shows the Hat Builder heading", async ({ page }) => {
+    test("shows the builder heading and collection actions", async ({ page }) => {
       await expect(page.getByText("Hat Builder")).toBeVisible();
-    });
-
-    test("shows New Collection and Import YAML buttons", async ({ page }) => {
       await expect(page.getByRole("button", { name: "New Collection" })).toBeVisible();
       await expect(page.getByRole("button", { name: "Import YAML" })).toBeVisible();
     });
@@ -183,10 +180,6 @@ test.describe("Builder Page", () => {
 
   /** Save and Edit flow: dirty indicator, success feedback. */
   test.describe("Save and Edit Flow", () => {
-    test("can save a collection and see Saved feedback", async ({ page }) => {
-      await createAndSaveCollection(page, "Test Collection");
-    });
-
     test("editing name after save shows Unsaved changes badge", async ({ page }) => {
       await createAndSaveCollection(page, "Test Collection");
 

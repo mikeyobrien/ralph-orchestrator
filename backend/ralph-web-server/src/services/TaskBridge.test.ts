@@ -29,7 +29,12 @@ test("strip-ansi handles plain text", () => {
 // ============================================================================
 
 describe("cancelTask", () => {
-  test("handles 'Process already terminated' by updating status and returning success", () => {
+  function setupCancellation(
+    id: string,
+    title: string,
+    running: boolean,
+    stop: () => { success: false; error?: string }
+  ) {
     initializeDatabase(getDatabase(":memory:"));
     const db = getDatabase();
     db.delete(tasks).run();
@@ -38,11 +43,10 @@ describe("cancelTask", () => {
     const taskQueue = new TaskQueueService();
     const eventBus = new EventBus();
 
-    // Create a mock process supervisor that returns "Process already terminated"
     const mockProcessSupervisor = {
       spawn: () => ({ success: true, pid: 1234 }),
-      stop: () => ({ success: false, error: "Process already terminated" }),
-      isRunning: () => false,
+      stop,
+      isRunning: () => running,
     };
 
     const taskBridge = new TaskBridge(taskRepository, taskQueue, eventBus, {
@@ -52,11 +56,21 @@ describe("cancelTask", () => {
 
     // Create a running task
     const task = taskRepository.create({
-      id: "task-terminated",
-      title: "Task with terminated process",
+      id,
+      title,
       status: "running",
       priority: 1,
     });
+    return { taskRepository, taskBridge, task };
+  }
+
+  test("handles 'Process already terminated' by updating status and returning success", () => {
+    const { taskRepository, taskBridge, task } = setupCancellation(
+      "task-terminated",
+      "Task with terminated process",
+      false,
+      () => ({ success: false, error: "Process already terminated" })
+    );
 
     // Cancel the task - should succeed even though process is already terminated
     const result = taskBridge.cancelTask(task.id);
@@ -77,33 +91,12 @@ describe("cancelTask", () => {
   });
 
   test("returns fallback error message when stop returns no error property", () => {
-    initializeDatabase(getDatabase(":memory:"));
-    const db = getDatabase();
-    db.delete(tasks).run();
-
-    const taskRepository = new TaskRepository(db);
-    const taskQueue = new TaskQueueService();
-    const eventBus = new EventBus();
-
-    // Create a mock process supervisor that returns success: false with no error property
-    const mockProcessSupervisor = {
-      spawn: () => ({ success: true, pid: 1234 }),
-      stop: () => ({ success: false }), // No error property
-      isRunning: () => true,
-    };
-
-    const taskBridge = new TaskBridge(taskRepository, taskQueue, eventBus, {
-      defaultCwd: process.cwd(),
-      processSupervisor: mockProcessSupervisor as never,
-    });
-
-    // Create a running task
-    const task = taskRepository.create({
-      id: "task-no-error-prop",
-      title: "Task with no error property",
-      status: "running",
-      priority: 1,
-    });
+    const { taskRepository, taskBridge, task } = setupCancellation(
+      "task-no-error-prop",
+      "Task with no error property",
+      true,
+      () => ({ success: false })
+    );
 
     // Cancel the task - should fail with fallback message
     const result = taskBridge.cancelTask(task.id);
@@ -117,33 +110,12 @@ describe("cancelTask", () => {
   });
 
   test("returns error for other stop failures", () => {
-    initializeDatabase(getDatabase(":memory:"));
-    const db = getDatabase();
-    db.delete(tasks).run();
-
-    const taskRepository = new TaskRepository(db);
-    const taskQueue = new TaskQueueService();
-    const eventBus = new EventBus();
-
-    // Create a mock process supervisor that returns a different error
-    const mockProcessSupervisor = {
-      spawn: () => ({ success: true, pid: 1234 }),
-      stop: () => ({ success: false, error: "Permission denied" }),
-      isRunning: () => true,
-    };
-
-    const taskBridge = new TaskBridge(taskRepository, taskQueue, eventBus, {
-      defaultCwd: process.cwd(),
-      processSupervisor: mockProcessSupervisor as never,
-    });
-
-    // Create a running task
-    const task = taskRepository.create({
-      id: "task-permission-denied",
-      title: "Task with permission error",
-      status: "running",
-      priority: 1,
-    });
+    const { taskRepository, taskBridge, task } = setupCancellation(
+      "task-permission-denied",
+      "Task with permission error",
+      true,
+      () => ({ success: false, error: "Permission denied" })
+    );
 
     // Cancel the task - should fail with the error
     const result = taskBridge.cancelTask(task.id);

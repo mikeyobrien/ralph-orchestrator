@@ -25,43 +25,19 @@ const createMockTask = (overrides: Partial<Task> = {}): Task => ({
 
 describe("TaskMetadataGrid", () => {
   describe("rendering", () => {
-    it("renders the metadata grid container", () => {
+    it("displays timestamps, duration and exit code", () => {
       const task = createMockTask();
       render(<TaskMetadataGrid task={task} />);
-
       expect(screen.getByTestId("metadata-grid")).toBeInTheDocument();
-    });
-
-    it("displays created timestamp", () => {
-      const task = createMockTask();
-      render(<TaskMetadataGrid task={task} />);
-
       expect(screen.getByTestId("metadata-created")).toBeInTheDocument();
       expect(screen.getByText("Created")).toBeInTheDocument();
-    });
-
-    it("displays updated timestamp", () => {
-      const task = createMockTask();
-      render(<TaskMetadataGrid task={task} />);
-
       expect(screen.getByTestId("metadata-updated")).toBeInTheDocument();
       expect(screen.getByText("Updated")).toBeInTheDocument();
-    });
-
-    it("displays duration from durationMs", () => {
-      const task = createMockTask({ durationMs: 780000 }); // 13m
-      render(<TaskMetadataGrid task={task} />);
-
       expect(screen.getByTestId("metadata-duration")).toBeInTheDocument();
       expect(screen.getByText("13m 0s")).toBeInTheDocument();
-    });
-
-    it("displays exit code", () => {
-      const task = createMockTask({ exitCode: 0 });
-      render(<TaskMetadataGrid task={task} />);
-
       expect(screen.getByTestId("metadata-exit-code")).toBeInTheDocument();
       expect(screen.getByText("0")).toBeInTheDocument();
+      expect(screen.queryByTestId("metadata-error")).not.toBeInTheDocument();
     });
 
     it('displays "-" for missing exit code', () => {
@@ -132,12 +108,13 @@ describe("TaskMetadataGrid", () => {
       expect(screen.getByText("45,230 in / 12,450 out")).toBeInTheDocument();
     });
 
-    it('displays "-" for tokens when not provided', () => {
+    it("shows placeholders for missing token and cost data", () => {
       const task = createMockTask();
       render(<TaskMetadataGrid task={task} />);
-
       const tokens = screen.getByTestId("metadata-tokens");
       expect(tokens).toHaveTextContent("-");
+      const cost = screen.getByTestId("metadata-cost");
+      expect(cost).toHaveTextContent("-");
     });
 
     it("displays estimated cost when provided", () => {
@@ -147,14 +124,6 @@ describe("TaskMetadataGrid", () => {
       );
 
       expect(screen.getByText("~$0.42")).toBeInTheDocument();
-    });
-
-    it('displays "-" for cost when not provided', () => {
-      const task = createMockTask();
-      render(<TaskMetadataGrid task={task} />);
-
-      const cost = screen.getByTestId("metadata-cost");
-      expect(cost).toHaveTextContent("-");
     });
   });
 
@@ -169,13 +138,6 @@ describe("TaskMetadataGrid", () => {
       expect(
         screen.getByText("Process exited with code 137")
       ).toBeInTheDocument();
-    });
-
-    it("does not display error section when no error", () => {
-      const task = createMockTask({ errorMessage: null });
-      render(<TaskMetadataGrid task={task} />);
-
-      expect(screen.queryByTestId("metadata-error")).not.toBeInTheDocument();
     });
   });
 

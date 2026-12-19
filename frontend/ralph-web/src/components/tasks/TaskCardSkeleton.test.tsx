@@ -12,16 +12,14 @@ import { TaskCardSkeleton } from "./TaskCardSkeleton";
 
 describe("TaskCardSkeleton", () => {
   describe("structure", () => {
-    it("renders two rows matching TaskCard layout", () => {
+    it("renders a rounded, aria-hidden card with two rows", () => {
       render(<TaskCardSkeleton />);
-
-      // Should have a card-like container
       const skeleton = document.querySelector("[data-testid='task-card-skeleton']");
       expect(skeleton).toBeInTheDocument();
-
-      // Should have two row containers
       const rows = skeleton?.querySelectorAll("[data-testid^='skeleton-row']");
       expect(rows?.length).toBe(2);
+      expect(skeleton).toHaveClass("rounded-lg");
+      expect(skeleton).toHaveAttribute("aria-hidden", "true");
     });
 
     it("row 1 has icon placeholder and title bar", () => {
@@ -83,28 +81,11 @@ describe("TaskCardSkeleton", () => {
       }
     });
 
-    it("matches card dimensions approximately", () => {
-      render(<TaskCardSkeleton />);
-
-      const skeleton = document.querySelector("[data-testid='task-card-skeleton']");
-      // Should have rounded corners like cards
-      expect(skeleton).toHaveClass("rounded-lg");
-    });
-
     it("applies custom className", () => {
       render(<TaskCardSkeleton className="custom-skeleton" />);
 
       const skeleton = document.querySelector(".custom-skeleton");
       expect(skeleton).toBeInTheDocument();
-    });
-  });
-
-  describe("accessibility", () => {
-    it("has aria-hidden for screen readers", () => {
-      render(<TaskCardSkeleton />);
-
-      const skeleton = document.querySelector("[data-testid='task-card-skeleton']");
-      expect(skeleton).toHaveAttribute("aria-hidden", "true");
     });
   });
 

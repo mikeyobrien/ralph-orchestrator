@@ -152,35 +152,14 @@ describe("TaskThread navigation behavior", () => {
   });
 
   describe("no expand/collapse UI", () => {
-    it("does not render chevron icons", () => {
-      // Given: A TaskThread component rendered with a task
+    it("omits expand controls and expanded content", () => {
       render(<TaskThread task={mockTask} />, { wrapper: createTestWrapper() });
-
-      // Then: No chevron icons should be present
-      // Chevrons were used for expand/collapse indication
-      // lucide-react adds class like "lucide-chevron-right" to SVGs
       const chevronRight = document.querySelector(".lucide-chevron-right");
       const chevronDown = document.querySelector(".lucide-chevron-down");
-
       expect(chevronRight).not.toBeInTheDocument();
       expect(chevronDown).not.toBeInTheDocument();
-    });
-
-    it("does not have aria-expanded attribute", () => {
-      // Given: A TaskThread component rendered with a task
-      render(<TaskThread task={mockTask} />, { wrapper: createTestWrapper() });
-
-      // Then: The card should not have aria-expanded since it's not expandable
       const taskCard = getTaskCard();
       expect(taskCard).not.toHaveAttribute("aria-expanded");
-    });
-
-    it("does not render expanded content section", () => {
-      // Given: A TaskThread component rendered with a task
-      render(<TaskThread task={mockTask} />, { wrapper: createTestWrapper() });
-
-      // Then: There should be no expanded content area
-      // The old implementation had a CardContent with expanded details
       expect(screen.queryByText(/Created:/)).not.toBeInTheDocument();
     });
   });
