@@ -73,27 +73,27 @@ impl Workspace {
         self.path().join(name).exists()
     }
 
-    /// The payload of the run's `loop.terminate` event.
-    fn termination(&self) -> String {
-        let marker = self.read(".ralph/current-events");
-        let events = self.read(marker.trim());
-        events
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|record| record["topic"] == "loop.terminate")
-            .map(|record| record["payload"].as_str().unwrap_or_default().to_string())
-            .next_back()
-            .expect("loop.terminate logged")
-    }
-
-    /// `iteration.summary` payloads, in order.
-    fn summaries(&self) -> Vec<serde_json::Value> {
+    fn payloads(&self, topic: &str) -> Vec<String> {
         let marker = self.read(".ralph/current-events");
         self.read(marker.trim())
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|record| record["topic"] == "iteration.summary")
-            .map(|record| serde_json::from_str(record["payload"].as_str().unwrap_or("{}")).unwrap())
+            .filter(|record| record["topic"] == topic)
+            .map(|record| record["payload"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    fn termination(&self) -> String {
+        let events = self.payloads("loop.terminate");
+        assert_eq!(events.len(), 1, "expected one loop.terminate: {events:?}");
+        events.into_iter().next().unwrap()
+    }
+
+    /// `iteration.summary` payloads, in order.
+    fn summaries(&self) -> Vec<serde_json::Value> {
+        self.payloads("iteration.summary")
+            .into_iter()
+            .map(|payload| serde_json::from_str(&payload).unwrap())
             .collect()
     }
 }
@@ -332,6 +332,103 @@ hats:
         "{}",
         describe(&output)
     );
+}
+
+fn finishing_script(body: &str, hooks: &str) -> Workspace {
+    let ws = Workspace::new(&format!(
+        r#"event_loop:
+  starting_event: work.start
+  completion_promise: LOOP_COMPLETE
+  cancellation_promise: loop.cancel
+hats:
+  finisher:
+    name: Finisher
+    description: Ends the loop
+    triggers: [work.start]
+    publishes: [LOOP_COMPLETE, loop.cancel]
+    run: ["./finish.sh"]
+hooks:
+  enabled: true
+  events:
+{hooks}"#
+    ));
+    ws.script("finish.sh", body);
+    ws
+}
+
+#[test]
+fn cancellation_wins_over_completion_and_bypasses_terminal_hooks() {
+    let hooks = [
+        "pre.loop.complete",
+        "post.loop.complete",
+        "pre.loop.error",
+        "post.loop.error",
+    ]
+    .map(|phase| {
+        format!(
+            r#"    {phase}:
+      - name: {}
+        command: ["touch", "unexpected-hook"]
+        on_error: block"#,
+            phase.replace('.', "-")
+        )
+    })
+    .join("\n");
+    let ws = finishing_script(
+        r#""$RALPH_BIN" emit LOOP_COMPLETE done
+"$RALPH_BIN" emit loop.cancel stop"#,
+        &hooks,
+    );
+
+    let output = ws.run();
+    assert!(output.status.success(), "{}", describe(&output));
+    assert!(ws.termination().contains("cancelled"));
+    assert!(!ws.exists("unexpected-hook"));
+}
+
+#[test]
+fn stop_during_pre_completion_changes_the_event_and_post_hook() {
+    let ws = finishing_script(
+        r#""$RALPH_BIN" emit LOOP_COMPLETE done"#,
+        r#"    pre.loop.complete:
+      - name: stop
+        command: ["sh", "-c", "touch .ralph/stop-requested; exit 1"]
+        on_error: suspend
+    post.loop.error:
+      - name: record
+        command: ["sh", "-c", "cat > stopped.json"]
+        on_error: block"#,
+    );
+
+    let output = ws.run();
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    assert!(ws.termination().contains("stopped"));
+    let hook: serde_json::Value = serde_json::from_str(&ws.read("stopped.json")).unwrap();
+    assert_eq!(hook["phase_event"], "post.loop.error");
+    assert_eq!(hook["context"]["termination_reason"], "stopped");
+    assert!(!ws.exists(".ralph/stop-requested"));
+}
+
+#[test]
+fn blocking_completion_hooks_bracket_the_termination_event() {
+    for (phase, expected_events) in [("pre", 0), ("post", 1)] {
+        let ws = finishing_script(
+            r#""$RALPH_BIN" emit LOOP_COMPLETE done"#,
+            &format!(
+                r#"    {phase}.loop.complete:
+      - name: veto
+        command: ["sh", "-c", "cat > veto.json; exit 31"]
+        on_error: block"#
+            ),
+        );
+
+        let output = ws.run();
+        assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+        let hook: serde_json::Value = serde_json::from_str(&ws.read("veto.json")).unwrap();
+        assert_eq!(hook["phase_event"], format!("{phase}.loop.complete"));
+        assert_eq!(hook["context"]["termination_reason"], "completed");
+        assert_eq!(ws.payloads("loop.terminate").len(), expected_events);
+    }
 }
 
 #[test]

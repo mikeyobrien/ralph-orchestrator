@@ -1,0 +1,695 @@
+<!doctype html>
+<html lang=en>
+<meta charset=utf-8>
+<meta name=viewport content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>{{title}} · Ralph evidence packet</title>
+<style>
+:root {
+  --paper:#fcf9f3;
+  --ink:#0d1324;
+  --dim:#464859;
+  --line:#a7a39d;
+  --green:#087635;
+  --mono:ui-monospace,Menlo,monospace;
+}
+* {
+  box-sizing:border-box
+}
+body {
+  margin:0;
+  background:var(--paper);
+  color:var(--ink);
+  font:16px/1.5 -apple-system,BlinkMacSystemFont,Arial,sans-serif;
+}
+main {
+  width:min(1080px,88%);
+  margin:auto;
+  padding-bottom:42px;
+}
+header,.intro,.status,summary,nav,footer {
+  display:flex;
+  align-items:center;
+}
+header,footer,.intro {
+  justify-content:space-between
+}
+header {
+  height:68px;
+  border-bottom:1px solid;
+  font-size:21px;
+  letter-spacing:-.6px;
+}
+header svg {
+  width:34px;
+  vertical-align:middle;
+  margin-right:15px;
+}
+nav {
+  gap:12px
+}
+button,.proof summary {
+  border:1px solid var(--ink);
+  border-radius:5px;
+  background:transparent;
+  color:inherit;
+  font:14px var(--mono);
+  padding:8px 14px;
+  cursor:pointer;
+}
+button svg {
+  width:17px;
+  vertical-align:middle;
+  margin-right:8px;
+}
+button:hover,.proof summary:hover {
+  color:white;
+  background:var(--ink);
+}
+:focus-visible {
+  outline:3px solid #3078cb;
+  outline-offset:3px;
+}
+.intro {
+  padding:16px 10px 16px 4px;
+  gap:18px;
+}
+h1,.num {
+  font:normal clamp(52px,6.5vw,86px)/1.07 Georgia,serif;
+  letter-spacing:-.055em;
+  margin:0 0 15px;
+}
+.seal {
+  width:clamp(140px,16vw,204px);
+  color:var(--green);
+  flex:none;
+}
+.status {
+  font-size:clamp(16px,1.65vw,22px);
+  font-weight:550;
+  gap:13px;
+  line-height:1.3;
+}
+.check {
+  border-radius:50%;
+  background:var(--green);
+  width:1.34em;
+  height:1.34em;
+  display:inline-grid;
+  place-items:center;
+  flex:none;
+  color:white;
+  font:700 1em/1 Arial;
+}
+.meta,.metrics,.timeline,footer,.badge,.ac,code,pre {
+  font:15px/1.5 var(--mono);
+  color:var(--dim);
+}
+.meta {
+  margin:9px 0 0 42px;
+  word-spacing:4px;
+}
+.metrics,.timeline {
+  display:grid;
+  border-block:1px solid var(--line);
+  grid-template-columns:repeat(4,1fr);
+  padding:20px 0;
+}
+.metrics div {
+  padding:0 10px 0 30px;
+  border-left:1px solid var(--line);
+}
+.metrics div:first-child {
+  padding-left:12px;
+  border:0;
+}
+.num {
+  display:block;
+  color:var(--ink);
+  font-size:49px;
+  margin:0 0 3px;
+}
+.timeline {
+  border-top:none;
+  grid-template-columns:var(--columns);
+  padding:22px 0;
+  gap:2px;
+  text-align:center;
+  font-size:14px;
+}
+.timeline span {
+  border-top:16px solid #589bee;
+  padding-top:9px;
+}
+.timeline span:nth-child(2),.timeline span:last-child {
+  border-color:#ecb13d
+}
+.timeline span:nth-child(3),.timeline span:nth-child(5) {
+  border-color:#41b5a3
+}
+h2 {
+  font-size:31px;
+  margin:19px 0 15px;
+  letter-spacing:-1px;
+}
+summary {
+  cursor:pointer;
+  list-style:none;
+  gap:18px;
+  font-size:19px;
+  font-weight:600;
+  padding:12px 12px;
+  line-height:1.3;
+}
+summary::-webkit-details-marker {
+  display:none
+}
+summary:hover {
+  background:#eeeae160
+}
+summary:after {
+  content:'';
+  width:9px;
+  height:9px;
+  flex:none;
+  border:solid currentColor;
+  border-width:0 2px 2px 0;
+  transform:rotate(45deg);
+  margin:-5px 2px 0 auto;
+}
+details[open]>summary:after {
+  transform:rotate(225deg);
+  margin-top:6px;
+}
+.ac {
+  border-right:1px solid var(--line);
+  padding-right:18px;
+}
+.badge {
+  margin-left:auto;
+  white-space:nowrap;
+  color:var(--green);
+  font-weight:600;
+}
+.badge .check {
+  margin-right:8px;
+  font-size:13px;
+}
+summary:has(.badge):after {
+  margin-left:12px
+}
+main>details {
+  border-top:1px solid var(--line)
+}
+.body {
+  padding:0 7% 15px 100px;
+  overflow-wrap:anywhere;
+}
+.body p {
+  margin:0 0 11px;
+  max-width:80ch;
+}
+.proof {
+  margin:8px 0
+}
+.proof summary {
+  width:fit-content;
+  max-width:100%;
+  gap:9px;
+  overflow-wrap:anywhere;
+}
+.proof summary:after {
+  width:6px;
+  height:6px;
+}
+.proof summary:before {
+  content:'>_';
+  font-weight:700;
+}
+pre {
+  padding:17px;
+  background:#121d2b;
+  color:#ebf2fb;
+  border-radius:6px;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  max-height:440px;
+  overflow:auto;
+  font-size:13px;
+}
+code {
+  font-size:.91em
+}
+dl {
+  display:grid;
+  grid-template-columns:105px 1fr;
+  gap:9px;
+  font-size:15px;
+}
+dt {
+  font-weight:600
+}
+dd {
+  margin:0;
+  min-width:0;
+}
+.sheet {
+  padding:10px 0;
+  border-bottom:1px solid #d8d5cd;
+}
+.sheet:last-child {
+  border:0
+}
+.sheet code {
+  display:block;
+  overflow-wrap:anywhere;
+}
+footer {
+  border-top:1px solid;
+  padding:20px 0;
+  font-size:12px;
+  gap:10px;
+}
+li {
+  margin:8px 0
+}
+ol {
+  padding-left:23px
+}
+.note {
+  color:var(--dim);
+  font-size:15px;
+  margin-top:-6px;
+}
+@media screen and (max-width:760px) {
+  main {
+    width:92%
+  }
+  header {
+    font-size:16px;
+    height:59px;
+  }
+  header svg {
+    width:25px;
+    margin-right:6px;
+  }
+  header b span,button svg {
+    display:none
+  }
+  nav {
+    gap:6px
+  }
+  button,.proof summary {
+    font-size:12px;
+    padding:8px;
+  }
+  .intro {
+    position:relative;
+    padding:25px 0 17px;
+  }
+  .seal {
+    width:79px;
+    position:absolute;
+    right:0;
+    top:19px;
+  }
+  h1 {
+    font-size:clamp(35px,8.7vw,50px);
+    max-width:calc(100vw - 125px);
+    min-height:65px;
+    line-height:1;
+  }
+  .status {
+    gap:7px;
+    font-size:15px;
+  }
+  .meta {
+    font-size:12px;
+    margin-left:0;
+    word-spacing:0;
+  }
+  .metrics {
+    grid-template-columns:1fr 1fr;
+    gap:17px 0;
+    font-size:13px;
+    padding:15px 0;
+  }
+  .metrics div,.metrics div:first-child {
+    padding:0 10px
+  }
+  .metrics div:nth-child(3) {
+    border:0
+  }
+  .num {
+    font-size:35px
+  }
+  .timeline {
+    grid-template-columns:repeat(3,1fr);
+    row-gap:12px;
+    font-size:12px;
+    padding:16px 0;
+  }
+  .timeline span {
+    border-width:8px;
+    padding-top:5px;
+  }
+  h2 {
+    font-size:25px
+  }
+  summary {
+    padding:14px 2px;
+    font-size:16px;
+    gap:9px;
+  }
+  .ac {
+    font-size:12px;
+    padding-right:8px;
+  }
+  .badge {
+    font-size:12px
+  }
+  .badge .check {
+    display:none
+  }
+  summary:has(.badge):after {
+    margin-left:1px
+  }
+  .body {
+    padding:0 3px 15px;
+    font-size:15px;
+  }
+  dl {
+    display:block
+  }
+  dd {
+    margin-bottom:10px
+  }
+  footer {
+    flex-wrap:wrap
+  }
+}
+@media print {
+  body {
+    background:white
+  }
+  main {
+    width:100%
+  }
+  nav {
+    display:none
+  }
+  pre {
+    max-height:none;
+    overflow:visible;
+    background:white;
+    color:black;
+    font-size:10px;
+  }
+  :focus-visible {
+    outline:none
+  }
+  summary,h2 {
+    break-after:avoid
+  }
+  * {
+    print-color-adjust:exact
+  }
+}
+.check {
+  font-family:Arial,sans-serif;
+  font-style:normal;
+}
+@media screen and (min-width:761px) {
+  .body {
+    padding-left:86px
+  }
+}
+@media screen and (max-width:760px) {
+  .timeline {
+    grid-template-columns:repeat(3,minmax(0,1fr))
+  }
+  button,.proof summary {
+    min-height:44px
+  }
+  h1 {
+    display:flex;
+    align-items:center;
+    min-height:73px;
+    line-height:1.04;
+  }
+  .status {
+    line-height:1.45
+  }
+}
+@media screen and (max-width:365px) {
+  .timeline {
+    font-size:11px
+  }
+  .status {
+    max-width:245px
+  }
+  .meta {
+    font-size:11px
+  }
+}
+@page {
+  margin:15mm 15mm 18mm;
+  @bottom-left {
+    content:"RALPH     /     EVIDENCE PACKET";
+    font:8pt Menlo,monospace;
+    color:#515563;
+  }
+  @bottom-right {
+    content:counter(page) "   /   " counter(pages);
+    font:8pt Menlo,monospace;
+    color:#515563;
+  }
+}
+.appendix {
+  display:none
+}
+@media print {
+  body {
+    font-size:10pt;
+    line-height:1.35;
+  }
+  main {
+    padding:0
+  }
+  header {
+    height:34px;
+    font-size:14px;
+  }
+  header svg {
+    width:22px
+  }
+  header b span {
+    display:inline
+  }
+  .intro {
+    padding:12px 0
+  }
+  .seal {
+    position:static;
+    width:104px;
+  }
+  h1 {
+    font-size:42px;
+    max-width:none;
+    min-height:0;
+    margin-bottom:9px;
+  }
+  .status {
+    font-size:14px
+  }
+  .meta {
+    margin:4px 0 0 31px;
+    font-size:11px;
+  }
+  .metrics {
+    grid-template-columns:repeat(4,1fr);
+    padding:10px 0;
+    font-size:11px;
+  }
+  .metrics div {
+    padding:0 12px
+  }
+  .metrics div:nth-child(3) {
+    border-left:1px solid var(--line)
+  }
+  .num {
+    font-size:32px
+  }
+  .timeline {
+    padding:12px 0;
+    font-size:11px;
+  }
+  .timeline span {
+    border-width:8px;
+    padding-top:3px;
+  }
+  summary {
+    font-size:14px;
+    padding:8px 0 4px;
+    gap:10px;
+  }
+  .ac,.badge {
+    font-size:11px
+  }
+  .badge .check,summary:after {
+    display:none
+  }
+  h2 {
+    font-size:22px;
+    margin:13px 0 8px;
+  }
+  .body {
+    font-size:12px;
+    padding:0 0 6px;
+  }
+  .body p {
+    margin:0 0 5px;
+    max-width:none;
+  }
+  main>details,.sheet,li,dl {
+    break-inside:avoid
+  }
+  main>details.last .body:after {
+    content:'See the review record for scope and limitations.';
+    display:block;
+    border-top:1px solid;
+    padding-top:9px;
+    margin-top:12px;
+    font-weight:bold;
+  }
+  main>h2:nth-of-type(2),.appendix {
+    break-before:page
+  }
+  .sheet {
+    padding:4px 0
+  }
+  .sheet code {
+    font-size:11px
+  }
+  li {
+    margin:4px 0
+  }
+  .note {
+    font-size:12px;
+    margin-top:0;
+  }
+  .printing .proof {
+    display:none
+  }
+  .appendix {
+    display:block
+  }
+  .appendix h3 {
+    border-top:1px solid var(--line);
+    margin:16px 0 6px;
+    padding-top:8px;
+    font-size:14px;
+    break-after:avoid;
+  }
+  .appendix dl {
+    display:grid;
+    font-size:12px;
+    grid-template-columns:82px 1fr;
+    gap:4px;
+    margin:8px 0;
+  }
+  .appendix dd {
+    margin:0;
+    overflow-wrap:anywhere;
+  }
+  pre {
+    padding:0;
+    font:10.5px/1.43 Menlo,monospace;
+    orphans:4;
+    widows:4;
+    margin:6px 0 14px;
+  }
+  footer {
+    font-size:10px;
+    break-inside:avoid;
+  }
+}
+.criterion-title {
+  min-width:0;
+  overflow-wrap:anywhere
+}
+main:not(.pass) h1 {
+  max-width:none
+}
+main:not(.pass) .meta {
+  margin-left:0
+}
+.intro>div,.timeline span,.note,footer span {
+  min-width:0;
+  overflow-wrap:anywhere;
+}
+main:not(.pass) .seal,main:not(.pass) .status .check {
+  display:none
+}
+main:not(.pass) .status,.badge.pending {
+  color:#8a5400
+}
+.badge.fail,.badge.blocked,main.fail .status,main.blocked .status {
+  color:#a43123
+}
+</style>
+<main class="{{state}}">
+<header>
+<b><svg viewBox="0 0 36 36" fill="currentColor" aria-hidden=true><path d="M0 0h27l8 8v9l-5 4h-6L36 35h-9L10 15h16V8H8zM0 24l9-9v14l-5 6H0z" /></svg>Ralph<span> / Evidence packet</span></b>
+<nav><button id=print><svg viewBox="0 0 20 20" fill=none stroke=currentColor stroke-width=1.5 aria-hidden=true><path d="M5 6V1h10v5M5 15H1V6h18v9h-4M5 11h10v8H5zM14 9h2" /></svg>Print</button><button id=all>Expand all</button></nav>
+</header>
+<section class=intro><div><h1>{{title}}</h1><div class=status><i class=check>✓</i>{{decision}}</div><div class=meta>{{meta}}</div></div>
+<svg class=seal viewBox="0 0 200 200" fill=currentColor role=img aria-label="QA verified by Ralph">
+<defs><path id=toparc d="M31 100a69 69 0 0 1 138 0" /><path id=bottomarc d="M17 100a83 83 0 0 0 166 0" /></defs>
+<g fill=none stroke=currentColor><circle cx=100 cy=100 r=97 stroke-width=4 /><circle cx=100 cy=100 r=90 stroke-width=1.7 /></g>
+<circle cx=100 cy=100 r=42 /><path d="M83 101l11 11 25-26" stroke=white stroke-width=7 fill=none stroke-linecap=round stroke-linejoin=round /><g font-family="Arial" font-weight="bold" font-size=21 text-anchor=middle><text letter-spacing=2><textPath href="#toparc" startOffset="50%">QA VERIFIED</textPath></text><text letter-spacing=5><textPath href="#bottomarc" startOffset="50%">RALPH</textPath></text><text x=26 y=108>★</text><text x=174 y=108>★</text></g>
+</svg></section>
+{{content}}
+<footer><b>Ralph / Code Assist Astra</b><span>{{date}}</span></footer></main>
+<script>
+const groups=[...document.querySelectorAll('details')],button=document.querySelector('#all');
+function update(){button.textContent=groups.every(d=>d.open)?'Collapse all':'Expand all'}
+groups.forEach(d=>d.addEventListener('toggle',update));
+button.onclick=()=>{const next=groups.some(d=>!d.open);groups.forEach(d=>d.open=next);update()};
+document.querySelector('#print').onclick=()=>window.print();
+let prior;
+window.onbeforeprint=()=>{
+ if(prior)return;
+ prior=groups.map(d=>d.open);
+ const appendix=document.createElement('section'),seen=new Set(),main=document.querySelector('main');
+ appendix.className='appendix';
+ const heading=(tag,text)=>{const h=document.createElement(tag);h.textContent=text;appendix.append(h)};
+ heading('h2','Verification methods');
+ for(const criterion of main.querySelectorAll(':scope > details')){
+   const methods=criterion.querySelectorAll('dl');
+   if(!methods.length)continue;
+   const summary=criterion.querySelector('summary');
+   heading('h3',summary.querySelector('.ac').textContent+'  /  '+summary.querySelector('.criterion-title').textContent);
+   methods.forEach(dl=>appendix.append(dl.cloneNode(true)));
+ }
+ heading('h2','Supporting records');
+ // Prefer record titles over filenames when a criterion cites the same log.
+ const logs=[...main.querySelectorAll('pre')];
+ const titles=new Map(logs.map(log=>[log.textContent,log.previousElementSibling.textContent]));
+ for(const log of logs){
+   if(seen.has(log.textContent))continue;
+   seen.add(log.textContent);
+   heading('h3',titles.get(log.textContent));
+   appendix.append(log.cloneNode(true));
+ }
+ main.insertBefore(appendix,main.querySelector('footer'));
+ main.classList.add('printing');
+ groups.forEach(d=>d.open=true);
+};
+window.onafterprint=()=>{
+ if(!prior)return;
+ document.querySelector('.appendix').remove();
+ document.querySelector('main').classList.remove('printing');
+ groups.forEach((d,i)=>d.open=prior[i]);prior=null;update();
+};
+</script></html>

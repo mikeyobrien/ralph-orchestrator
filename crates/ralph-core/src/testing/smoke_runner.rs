@@ -385,24 +385,16 @@ coverage: pass
     fn test_timeout_handling() {
         let temp_dir = TempDir::new().unwrap();
 
-        // Create a fixture - we'll use a very short timeout
-        let line1 = make_write_line("Output 1", 0);
-        let content = format!("{}\n", line1);
+        // Include several chunks so even a coarse monotonic clock can advance.
+        let lines = format!("{}\n", make_write_line("Quick output", 0)).repeat(64);
+        let fixture = create_fixture(temp_dir.path(), "timeout_test.jsonl", &lines);
+        let config = SmokeTestConfig::new(&fixture).with_timeout(Duration::from_mins(1));
+        assert_eq!(config.timeout, Duration::from_mins(1));
+        assert!(SmokeRunner::run(&config).unwrap().completed_successfully());
 
-        let fixture_path = create_fixture(temp_dir.path(), "timeout_test.jsonl", &content);
-
-        // Note: This test verifies timeout handling works, but won't actually timeout
-        // since the fixture is small. A real timeout test would need realistic timing.
-        let config = SmokeTestConfig::new(&fixture_path).with_timeout(Duration::from_millis(1)); // Very short timeout
-
-        let result = SmokeRunner::run(&config).unwrap();
-
-        // The test should complete quickly so won't actually timeout,
-        // but the timeout mechanism is in place
-        assert!(
-            result.completed_successfully()
-                || *result.termination_reason() == TerminationReason::Timeout
-        );
+        let expired = config.with_timeout(Duration::ZERO);
+        let result = SmokeRunner::run(&expired).unwrap();
+        assert_eq!(*result.termination_reason(), TerminationReason::Timeout);
     }
 
     // ─────────────────────────────────────────────────────────────────────────

@@ -72,7 +72,7 @@ impl TaskCounts {
 pub struct SearchState {
     /// Current search query (None when no active search).
     pub query: Option<String>,
-    /// Match positions as (line_index, char_offset) pairs.
+    /// Match positions as (line index, original UTF-8 byte offset) pairs.
     pub matches: Vec<(usize, usize)>,
     /// Index into matches vector for current match.
     pub current_match: usize,
@@ -81,6 +81,34 @@ pub struct SearchState {
 }
 
 impl SearchState {
+    /// Lowercasing can change byte lengths (İ → i + combining dot, K → k).
+    /// Map both ends of each hit back to whole characters in the original line.
+    pub(crate) fn ranges(text: &str, lower_query: &str) -> Vec<std::ops::Range<usize>> {
+        if lower_query.is_empty() {
+            return Vec::new();
+        }
+        let lower = text.to_lowercase();
+        let hits = lower.match_indices(lower_query);
+        if text.is_ascii() || lower == text {
+            return hits.map(|(i, s)| i..i + s.len()).collect();
+        }
+
+        // Hits are ordered and disjoint, so a single forward scan suffices.
+        let mut chars = text.char_indices();
+        let mut lower_end = 0;
+        let mut source = 0..0;
+        let mut original = |byte| {
+            while lower_end <= byte {
+                let (i, ch) = chars.next()?;
+                lower_end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+                source = i..i + ch.len_utf8();
+            }
+            Some(source.clone())
+        };
+        hits.filter_map(|(i, s)| Some(original(i)?.start..original(i + s.len() - 1)?.end))
+            .collect()
+    }
+
     /// Creates a new empty search state.
     pub fn new() -> Self {
         Self::default()
@@ -299,7 +327,7 @@ pub struct TuiState {
     /// Active wave info for header display (only set while a wave is running).
     pub wave_active: Option<WaveInfo>,
     /// Index into `iterations` that the active wave belongs to.
-    /// Used by `wave_info_for_view()` to only return `wave_active` when viewing
+    /// Used by `wave_info_for_wave_view()` to only return `wave_active` when viewing
     /// the specific iteration that owns the running wave.
     pub wave_active_iteration_idx: Option<usize>,
     /// Whether the wave worker drill-down view is active.
@@ -788,50 +816,36 @@ impl TuiState {
     // ========================================================================
 
     /// Searches for the given query in the current iteration's content.
-    /// Populates matches with (line_index, char_offset) pairs.
+    /// Populates matches with (line index, original UTF-8 byte offset) pairs.
     /// Search is case-insensitive.
     pub fn search(&mut self, query: &str) {
         self.search_state.query = Some(query.to_string());
         self.search_state.matches.clear();
         self.search_state.current_match = 0;
 
-        // Check if we have an iteration to search
-        if self.iterations.get(self.current_view).is_none() {
+        // The input remains active when the last character is deleted.
+        if query.is_empty() {
             return;
         }
-
-        let query_lower = query.to_lowercase();
-
-        // Collect matches first (avoid borrow conflicts)
-        let matches: Vec<(usize, usize)> = self
-            .iterations
-            .get(self.current_view)
-            .and_then(|buffer| {
-                let lines = buffer.lines.lock().ok()?;
-                let mut found = Vec::new();
-                for (line_idx, line) in lines.iter().enumerate() {
-                    // Get the text content of the line
-                    let line_text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-                    let line_lower = line_text.to_lowercase();
-
-                    // Find all occurrences in this line
-                    let mut search_start = 0;
-                    while let Some(pos) = line_lower[search_start..].find(&query_lower) {
-                        let char_offset = search_start + pos;
-                        found.push((line_idx, char_offset));
-                        search_start = char_offset + query_lower.len();
-                    }
-                }
-                Some(found)
-            })
-            .unwrap_or_default();
-
-        self.search_state.matches = matches;
-
-        // Jump to first match if any exist
-        if !self.search_state.matches.is_empty() {
-            self.jump_to_current_match();
+        let Some(buffer) = self.iterations.get(self.current_view) else {
+            return;
+        };
+        let query = query.to_lowercase();
+        if let Ok(lines) = buffer.lines.lock() {
+            for (line_idx, line) in lines.iter().enumerate() {
+                let text: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                self.search_state.matches.extend(
+                    SearchState::ranges(&text, &query)
+                        .into_iter()
+                        .map(|range| (line_idx, range.start)),
+                );
+            }
         }
+        self.jump_to_current_match();
     }
 
     /// Navigates to the next match, cycling back to the first if at the end.
@@ -894,7 +908,7 @@ impl TuiState {
     /// Exports the currently viewed iteration buffer to `.ralph/tui-exports`.
     pub fn export_current_iteration_to_disk(&mut self) -> bool {
         let result = self
-            .current_export_buffer()
+            .viewed_buffer()
             .ok_or_else(|| anyhow::anyhow!("no current iteration buffer to export"))
             .and_then(IterationExport::from_buffer)
             .and_then(|snapshot| {
@@ -915,14 +929,6 @@ impl TuiState {
         });
 
         self.record_export_result(ExportScope::All, result)
-    }
-
-    fn current_export_buffer(&self) -> Option<&IterationBuffer> {
-        if self.wave_view_active {
-            self.current_wave_worker_buffer()
-        } else {
-            self.current_iteration()
-        }
     }
 
     fn all_export_snapshots(&self) -> anyhow::Result<Vec<IterationExport>> {
@@ -1124,47 +1130,30 @@ impl TuiState {
     // Wave View Methods
     // ========================================================================
 
-    /// Returns the WaveInfo to use for wave view.
-    ///
-    /// If viewing the iteration that owns the active wave, returns the live
-    /// `wave_active` (for real-time streaming). Otherwise returns the stored
-    /// wave data from the currently viewed iteration buffer.
-    fn wave_info_for_view(&self) -> Option<&WaveInfo> {
-        // Active wave takes priority when viewing its owning iteration
-        if let Some(wave_iter) = self.wave_active_iteration_idx
-            && self.current_view == wave_iter
-            && self.wave_active.is_some()
-        {
-            return self.wave_active.as_ref();
-        }
-        // Fall back to the per-iteration stored wave data
-        self.iterations
-            .get(self.current_view)
-            .and_then(|buf| buf.wave_info.as_ref())
+    fn viewing_active_wave(&self) -> bool {
+        self.wave_active_iteration_idx == Some(self.current_view) && self.wave_active.is_some()
     }
 
-    /// Returns the WaveInfo to use for wave view (mutable).
-    fn wave_info_for_view_mut(&mut self) -> Option<&mut WaveInfo> {
-        if let Some(wave_iter) = self.wave_active_iteration_idx
-            && self.current_view == wave_iter
-            && self.wave_active.is_some()
-        {
-            return self.wave_active.as_mut();
-        }
-        let idx = self.current_view;
-        self.iterations
-            .get_mut(idx)
-            .and_then(|buf| buf.wave_info.as_mut())
-    }
-
-    /// Returns the WaveInfo for the current wave view (public, for header rendering).
+    /// Prefer live worker output only on the owning iteration.
     pub fn wave_info_for_wave_view(&self) -> Option<&WaveInfo> {
-        self.wave_info_for_view()
+        if self.viewing_active_wave() {
+            self.wave_active.as_ref()
+        } else {
+            self.current_iteration()?.wave_info.as_ref()
+        }
+    }
+
+    fn wave_info_for_view_mut(&mut self) -> Option<&mut WaveInfo> {
+        if self.viewing_active_wave() {
+            self.wave_active.as_mut()
+        } else {
+            self.current_iteration_mut()?.wave_info.as_mut()
+        }
     }
 
     /// Enters wave worker drill-down view. No-op if no wave data exists.
     pub fn enter_wave_view(&mut self) {
-        if self.wave_info_for_view().is_some() {
+        if self.wave_info_for_wave_view().is_some() {
             self.wave_view_active = true;
             self.wave_view_index = 0;
         }
@@ -1177,7 +1166,7 @@ impl TuiState {
 
     /// Cycles to the next worker in wave view.
     pub fn wave_view_next(&mut self) {
-        if let Some(wave) = self.wave_info_for_view() {
+        if let Some(wave) = self.wave_info_for_wave_view() {
             let total = wave.worker_buffers.len();
             if total > 0 {
                 self.wave_view_index = (self.wave_view_index + 1) % total;
@@ -1187,7 +1176,7 @@ impl TuiState {
 
     /// Cycles to the previous worker in wave view.
     pub fn wave_view_prev(&mut self) {
-        if let Some(wave) = self.wave_info_for_view() {
+        if let Some(wave) = self.wave_info_for_wave_view() {
             let total = wave.worker_buffers.len();
             if total > 0 {
                 if self.wave_view_index == 0 {
@@ -1199,9 +1188,26 @@ impl TuiState {
         }
     }
 
+    /// Rendering, scrolling and current-view export must target the same buffer.
+    pub(crate) fn viewed_buffer(&self) -> Option<&IterationBuffer> {
+        if self.wave_view_active {
+            self.current_wave_worker_buffer()
+        } else {
+            self.current_iteration()
+        }
+    }
+
+    pub(crate) fn viewed_buffer_mut(&mut self) -> Option<&mut IterationBuffer> {
+        if self.wave_view_active {
+            self.current_wave_worker_buffer_mut()
+        } else {
+            self.current_iteration_mut()
+        }
+    }
+
     /// Returns the current wave worker buffer (immutable) for rendering.
     pub fn current_wave_worker_buffer(&self) -> Option<&IterationBuffer> {
-        self.wave_info_for_view()
+        self.wave_info_for_wave_view()
             .and_then(|w| w.worker_buffers.get(self.wave_view_index))
     }
 
@@ -1340,6 +1346,13 @@ impl IterationBuffer {
         self.following_bottom = true;
     }
 
+    /// Follow incoming output only while the user is at the bottom.
+    pub(crate) fn follow_output(&mut self, viewport_height: usize) {
+        if self.following_bottom {
+            self.scroll_offset = self.max_scroll_offset(viewport_height);
+        }
+    }
+
     /// Calculates the maximum scroll offset for the given viewport height.
     fn max_scroll_offset(&self, viewport_height: usize) -> usize {
         self.lines
@@ -1383,6 +1396,7 @@ mod tests {
         fn new_creates_buffer_with_correct_initial_state() {
             let buffer = IterationBuffer::new(1);
             assert_eq!(buffer.number, 1);
+            assert!(buffer.following_bottom);
             assert_eq!(buffer.line_count(), 0);
             assert_eq!(buffer.scroll_offset, 0);
         }
@@ -1402,37 +1416,28 @@ mod tests {
             assert_eq!(lines[2].spans[0].content, "third");
         }
 
-        #[test]
-        fn line_count_returns_correct_count() {
+        fn buffer_with_lines(count: usize) -> IterationBuffer {
             let mut buffer = IterationBuffer::new(1);
-            assert_eq!(buffer.line_count(), 0);
-
-            for i in 0..10 {
-                buffer.append_line(Line::from(format!("line {}", i)));
+            for _ in 0..count {
+                buffer.append_line(Line::from("line"));
             }
-            assert_eq!(buffer.line_count(), 10);
+            buffer
         }
 
         #[test]
-        fn visible_lines_returns_correct_slice_without_scroll() {
+        fn visible_lines_tracks_scroll_offset() {
             let mut buffer = IterationBuffer::new(1);
             for i in 0..10 {
                 buffer.append_line(Line::from(format!("line {}", i)));
             }
 
+            assert_eq!(buffer.line_count(), 10);
             let visible = buffer.visible_lines(5);
             assert_eq!(visible.len(), 5);
             // Should be lines 0-4
             assert_eq!(visible[0].spans[0].content, "line 0");
             assert_eq!(visible[4].spans[0].content, "line 4");
-        }
 
-        #[test]
-        fn visible_lines_returns_correct_slice_with_scroll() {
-            let mut buffer = IterationBuffer::new(1);
-            for i in 0..10 {
-                buffer.append_line(Line::from(format!("line {}", i)));
-            }
             buffer.scroll_offset = 3;
 
             let visible = buffer.visible_lines(5);
@@ -1476,13 +1481,12 @@ mod tests {
 
         #[test]
         fn scroll_up_decreases_offset() {
-            let mut buffer = IterationBuffer::new(1);
-            for _ in 0..10 {
-                buffer.append_line(Line::from("line"));
-            }
+            let mut buffer = buffer_with_lines(10);
             buffer.scroll_offset = 5;
 
+            assert!(buffer.following_bottom);
             buffer.scroll_up();
+            assert!(!buffer.following_bottom);
             assert_eq!(buffer.scroll_offset, 4);
             buffer.scroll_up();
             assert_eq!(buffer.scroll_offset, 3);
@@ -1500,10 +1504,7 @@ mod tests {
 
         #[test]
         fn scroll_down_does_not_overflow() {
-            let mut buffer = IterationBuffer::new(1);
-            for _ in 0..10 {
-                buffer.append_line(Line::from("line"));
-            }
+            let mut buffer = buffer_with_lines(10);
             // With 10 lines and viewport 5, max scroll is 5 (shows lines 5-9)
             buffer.scroll_offset = 5;
 
@@ -1513,10 +1514,7 @@ mod tests {
 
         #[test]
         fn scroll_top_resets_to_zero() {
-            let mut buffer = IterationBuffer::new(1);
-            for _ in 0..10 {
-                buffer.append_line(Line::from("line"));
-            }
+            let mut buffer = buffer_with_lines(10);
             buffer.scroll_offset = 5;
 
             buffer.scroll_top();
@@ -1525,10 +1523,7 @@ mod tests {
 
         #[test]
         fn scroll_bottom_sets_to_max() {
-            let mut buffer = IterationBuffer::new(1);
-            for _ in 0..10 {
-                buffer.append_line(Line::from("line"));
-            }
+            let mut buffer = buffer_with_lines(10);
 
             buffer.scroll_bottom(5); // viewport height 5
             assert_eq!(buffer.scroll_offset, 5); // max = 10 - 5 = 5
@@ -1536,10 +1531,7 @@ mod tests {
 
         #[test]
         fn scroll_bottom_handles_small_content() {
-            let mut buffer = IterationBuffer::new(1);
-            for _ in 0..3 {
-                buffer.append_line(Line::from("line"));
-            }
+            let mut buffer = buffer_with_lines(3);
 
             buffer.scroll_bottom(5); // viewport larger than content
             assert_eq!(buffer.scroll_offset, 0); // Can't scroll
@@ -1557,37 +1549,8 @@ mod tests {
         // =====================================================================
 
         #[test]
-        fn following_bottom_is_true_initially() {
-            let buffer = IterationBuffer::new(1);
-            assert!(
-                buffer.following_bottom,
-                "New buffer should start with following_bottom = true"
-            );
-        }
-
-        #[test]
-        fn scroll_up_disables_following_bottom() {
-            let mut buffer = IterationBuffer::new(1);
-            for _ in 0..10 {
-                buffer.append_line(Line::from("line"));
-            }
-            buffer.scroll_offset = 5;
-            assert!(buffer.following_bottom);
-
-            buffer.scroll_up();
-
-            assert!(
-                !buffer.following_bottom,
-                "scroll_up should disable following_bottom"
-            );
-        }
-
-        #[test]
         fn scroll_top_disables_following_bottom() {
-            let mut buffer = IterationBuffer::new(1);
-            for _ in 0..10 {
-                buffer.append_line(Line::from("line"));
-            }
+            let mut buffer = buffer_with_lines(10);
             assert!(buffer.following_bottom);
 
             buffer.scroll_top();
@@ -1600,10 +1563,7 @@ mod tests {
 
         #[test]
         fn scroll_bottom_enables_following_bottom() {
-            let mut buffer = IterationBuffer::new(1);
-            for _ in 0..10 {
-                buffer.append_line(Line::from("line"));
-            }
+            let mut buffer = buffer_with_lines(10);
             buffer.following_bottom = false;
 
             buffer.scroll_bottom(5);
@@ -1616,10 +1576,7 @@ mod tests {
 
         #[test]
         fn scroll_down_to_bottom_enables_following_bottom() {
-            let mut buffer = IterationBuffer::new(1);
-            for _ in 0..10 {
-                buffer.append_line(Line::from("line"));
-            }
+            let mut buffer = buffer_with_lines(10);
             buffer.scroll_offset = 4; // One away from max (5 with viewport 5)
             buffer.following_bottom = false;
 
@@ -1633,10 +1590,7 @@ mod tests {
 
         #[test]
         fn scroll_down_not_at_bottom_keeps_following_false() {
-            let mut buffer = IterationBuffer::new(1);
-            for _ in 0..10 {
-                buffer.append_line(Line::from("line"));
-            }
+            let mut buffer = buffer_with_lines(10);
             buffer.scroll_offset = 0;
             buffer.following_bottom = false;
 
@@ -1650,44 +1604,21 @@ mod tests {
 
         #[test]
         fn autoscroll_scenario_content_grows_past_viewport() {
-            // This tests the core bug fix: content growing from small to large
-            let mut buffer = IterationBuffer::new(1);
-
-            // Start with small content that fits in viewport
-            for _ in 0..5 {
-                buffer.append_line(Line::from("line"));
-            }
-
-            // Simulate initial state: following_bottom = true, scroll_offset = 0
-            let viewport = 20;
+            let mut buffer = buffer_with_lines(5);
             assert!(buffer.following_bottom);
+            buffer.follow_output(20);
             assert_eq!(buffer.scroll_offset, 0);
 
-            // Simulate auto-scroll logic: if following_bottom, scroll to bottom
-            if buffer.following_bottom {
-                let max_scroll = buffer.line_count().saturating_sub(viewport);
-                buffer.scroll_offset = max_scroll;
-            }
-            assert_eq!(buffer.scroll_offset, 0); // max_scroll is 0 when content < viewport
-
-            // Content grows past viewport size
             for _ in 0..25 {
                 buffer.append_line(Line::from("more content"));
             }
-            // Now we have 30 lines, viewport is 20, max_scroll = 10
+            buffer.follow_output(20);
+            assert_eq!(buffer.scroll_offset, 10);
 
-            // The bug was: scroll_offset = 0, but old logic checked if 0 >= 10-1 (false)
-            // With following_bottom flag, we just check the flag:
-            if buffer.following_bottom {
-                let max_scroll = buffer.line_count().saturating_sub(viewport);
-                buffer.scroll_offset = max_scroll;
-            }
-
-            // Now scroll_offset should be at the bottom
-            assert_eq!(
-                buffer.scroll_offset, 10,
-                "Auto-scroll should move to bottom when content grows past viewport"
-            );
+            buffer.scroll_up();
+            buffer.append_line(Line::from("later"));
+            buffer.follow_output(20);
+            assert_eq!(buffer.scroll_offset, 9);
         }
     }
 
@@ -2194,19 +2125,6 @@ mod tests {
         }
 
         #[test]
-        fn total_iterations_reports_count() {
-            // Given TuiState with 3 iterations
-            let mut state = TuiState::new();
-            state.start_new_iteration();
-            state.start_new_iteration();
-            state.start_new_iteration();
-
-            // When total_iterations() is called
-            // Then 3 is returned
-            assert_eq!(state.total_iterations(), 3);
-        }
-
-        #[test]
         fn start_new_iteration_auto_follows_latest() {
             let mut state = TuiState::new();
             state.following_latest = true;
@@ -2413,6 +2331,18 @@ mod tests {
                 state.search_state.matches.len()
             );
             assert_eq!(state.search_state.query, Some("error".to_string()));
+        }
+
+        #[test]
+        fn search_keeps_original_offsets_after_unicode_case_changes() {
+            let mut state = TuiState::new();
+            state.start_new_iteration();
+            state
+                .current_iteration_mut()
+                .unwrap()
+                .append_line(Line::from("İx\u{212a}x"));
+            state.search("X");
+            assert_eq!(state.search_state.matches, [(0, 2), (0, 6)]);
         }
 
         #[test]

@@ -73,33 +73,86 @@ type Terminals = Rc<RefCell<HashMap<String, TerminalState>>>;
 
 const TERMINAL_READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
-struct PendingTerminalWait {
-    terminals: Terminals,
-    terminal_id: String,
+/// Own the child and reader across awaits without holding the terminal map
+/// borrowed. Cancellation returns unfinished work to the next waiter.
+struct PendingTerminalWait<'a> {
+    client: &'a RalphAcpClient,
+    terminal_id: &'a str,
     child: Option<tokio::process::Child>,
     reader: Option<tokio::task::JoinHandle<()>>,
-    cleanup_in_progress: Option<Rc<RefCell<bool>>>,
+    pid: Option<u32>,
+    exit_status: Rc<RefCell<Option<TerminalExitStatus>>>,
+    pending_exit_status: Rc<RefCell<Option<TerminalExitStatus>>>,
+    cleanup_in_progress: Rc<RefCell<bool>>,
+    release_requested: Rc<RefCell<bool>>,
 }
 
-impl Drop for PendingTerminalWait {
-    fn drop(&mut self) {
-        let mut reset_cleanup = false;
+impl<'a> PendingTerminalWait<'a> {
+    fn take(client: &'a RalphAcpClient, terminal_id: &'a str, state: &mut TerminalState) -> Self {
+        *state.cleanup_in_progress.borrow_mut() = true;
+        Self {
+            client,
+            terminal_id,
+            child: state.child.take(),
+            reader: state.reader.take(),
+            pid: state.pid,
+            exit_status: Rc::clone(&state.exit_status),
+            pending_exit_status: Rc::clone(&state.pending_exit_status),
+            cleanup_in_progress: Rc::clone(&state.cleanup_in_progress),
+            release_requested: Rc::clone(&state.release_requested),
+        }
+    }
 
-        if let Ok(mut terminals) = self.terminals.try_borrow_mut()
-            && let Some(state) = terminals.get_mut(&self.terminal_id)
+    async fn terminate_group(&self) {
+        terminate_terminal_process_group(self.pid).await;
+        self.client
+            .clear_terminal_pid_after_cleanup(self.terminal_id, self.pid);
+    }
+
+    /// Kill supplies an empty fallback status on wait failure. Release can
+    /// discard the terminal without inventing a status.
+    async fn terminate_and_reap(mut self, fallback: Option<TerminalExitStatus>) {
+        self.terminate_group().await;
+        if let Some(child) = self.child.as_mut() {
+            if let Ok(status) = child.wait().await {
+                *self.pending_exit_status.borrow_mut() = Some(terminal_exit_status(status));
+            } else if self.pending_exit_status.borrow().is_none()
+                && self.exit_status.borrow().is_none()
+            {
+                *self.pending_exit_status.borrow_mut() = fallback;
+            }
+            self.child.take();
+        }
+        self.finish().await;
+    }
+
+    /// Publish only after both pipes drain. Other waiters can still read the
+    /// shared exit status if a concurrent release removes the map entry.
+    async fn finish(mut self) {
+        drain_terminal_reader_in_place(&mut self.reader).await;
+        if let Some(status) = self.pending_exit_status.borrow_mut().take() {
+            *self.exit_status.borrow_mut() = Some(status);
+        }
+        *self.cleanup_in_progress.borrow_mut() = false;
+        if *self.release_requested.borrow() {
+            self.client.terminals.borrow_mut().remove(self.terminal_id);
+        }
+    }
+}
+
+impl Drop for PendingTerminalWait<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut terminals) = self.client.terminals.try_borrow_mut()
+            && let Some(state) = terminals.get_mut(self.terminal_id)
             && state.exit_status.borrow().is_none()
         {
-            reset_cleanup = true;
             if state.child.is_none() {
                 state.child = self.child.take();
             }
             if state.reader.is_none() {
                 state.reader = self.reader.take();
             }
-        }
-
-        if reset_cleanup && let Some(cleanup_in_progress) = &self.cleanup_in_progress {
-            *cleanup_in_progress.borrow_mut() = false;
+            *self.cleanup_in_progress.borrow_mut() = false;
         }
 
         if let Some(mut child) = self.child.take() {
@@ -179,11 +232,6 @@ async fn read_terminal_stream<R: AsyncRead + Unpin>(
     }
 }
 
-async fn drain_terminal_reader(reader: tokio::task::JoinHandle<()>) {
-    let mut reader = Some(reader);
-    drain_terminal_reader_in_place(&mut reader).await;
-}
-
 async fn drain_terminal_reader_in_place(reader: &mut Option<tokio::task::JoinHandle<()>>) {
     let Some(handle) = reader.as_mut() else {
         return;
@@ -239,6 +287,12 @@ struct RalphAcpClient {
     tx: mpsc::UnboundedSender<AcpEvent>,
     terminals: Terminals,
     workspace_root: PathBuf,
+}
+
+fn unknown_terminal(id: &TerminalId) -> agent_client_protocol::Error {
+    let mut err = agent_client_protocol::Error::invalid_params();
+    err.message = format!("unknown terminal: {id}");
+    err
 }
 
 impl RalphAcpClient {
@@ -444,11 +498,9 @@ impl agent_client_protocol::Client for RalphAcpClient {
         args: TerminalOutputRequest,
     ) -> agent_client_protocol::Result<TerminalOutputResponse> {
         let terminals = self.terminals.borrow();
-        let state = terminals.get(args.terminal_id.0.as_ref()).ok_or_else(|| {
-            let mut err = agent_client_protocol::Error::invalid_params();
-            err.message = format!("unknown terminal: {}", args.terminal_id);
-            err
-        })?;
+        let state = terminals
+            .get(args.terminal_id.0.as_ref())
+            .ok_or_else(|| unknown_terminal(&args.terminal_id))?;
 
         let buf = state.output.borrow();
         let (output, bounded_by_limit) = if let Some(limit) = state.output_byte_limit {
@@ -470,415 +522,126 @@ impl agent_client_protocol::Client for RalphAcpClient {
         &self,
         args: WaitForTerminalExitRequest,
     ) -> agent_client_protocol::Result<WaitForTerminalExitResponse> {
-        enum WaitPlan {
-            Done(TerminalExitStatus),
-            AwaitExisting(Rc<RefCell<Option<TerminalExitStatus>>>),
-            AwaitChild {
-                terminal_id: String,
-                child: tokio::process::Child,
-                exit_rc: Rc<RefCell<Option<TerminalExitStatus>>>,
-                pending_exit_rc: Rc<RefCell<Option<TerminalExitStatus>>>,
-                cleanup_in_progress: Rc<RefCell<bool>>,
-                release_requested: Rc<RefCell<bool>>,
-                reader: Option<tokio::task::JoinHandle<()>>,
-                pid: Option<u32>,
-            },
-            FinalizeExited {
-                terminal_id: String,
-                exit_status: TerminalExitStatus,
-                exit_rc: Rc<RefCell<Option<TerminalExitStatus>>>,
-                pending_exit_rc: Rc<RefCell<Option<TerminalExitStatus>>>,
-                cleanup_in_progress: Rc<RefCell<bool>>,
-                release_requested: Rc<RefCell<bool>>,
-                reader: Option<tokio::task::JoinHandle<()>>,
-                pid: Option<u32>,
-            },
-        }
-
-        let terminal_id = args.terminal_id.0.to_string();
-        loop {
-            let plan = {
+        let id = args.terminal_id.0.as_ref();
+        let mut pending = loop {
+            let exit_status = {
                 let mut terminals = self.terminals.borrow_mut();
-                let state = terminals.get_mut(terminal_id.as_str()).ok_or_else(|| {
-                    let mut err = agent_client_protocol::Error::invalid_params();
-                    err.message = format!("unknown terminal: {}", args.terminal_id);
-                    err
-                })?;
-                let exit_rc = Rc::clone(&state.exit_status);
-                let pending_exit_rc = Rc::clone(&state.pending_exit_status);
-                let cleanup_in_progress = Rc::clone(&state.cleanup_in_progress);
-                let release_requested = Rc::clone(&state.release_requested);
-                // Check if already exited
-                if let Some(status) = state.exit_status.borrow().as_ref() {
-                    WaitPlan::Done(status.clone())
-                } else if let Some(status) = state.pending_exit_status.borrow().as_ref() {
-                    if *state.cleanup_in_progress.borrow() {
-                        WaitPlan::AwaitExisting(exit_rc)
-                    } else {
-                        *state.cleanup_in_progress.borrow_mut() = true;
-                        WaitPlan::FinalizeExited {
-                            terminal_id: terminal_id.clone(),
-                            exit_status: status.clone(),
-                            exit_rc,
-                            pending_exit_rc,
-                            cleanup_in_progress,
-                            release_requested,
-                            reader: state.reader.take(),
-                            pid: state.pid,
-                        }
-                    }
-                } else if let Some(child) = state.child.as_mut() {
-                    // Try non-blocking wait
-                    if let Ok(Some(status)) = child.try_wait() {
-                        let es = terminal_exit_status(status);
-                        *state.pending_exit_status.borrow_mut() = Some(es.clone());
-                        *state.cleanup_in_progress.borrow_mut() = true;
-                        state.child.take();
-                        WaitPlan::FinalizeExited {
-                            terminal_id: terminal_id.clone(),
-                            exit_status: es,
-                            exit_rc,
-                            pending_exit_rc,
-                            cleanup_in_progress,
-                            release_requested,
-                            reader: state.reader.take(),
-                            pid: state.pid,
-                        }
-                    } else {
-                        *state.cleanup_in_progress.borrow_mut() = true;
-                        WaitPlan::AwaitChild {
-                            terminal_id: terminal_id.clone(),
-                            child: state.child.take().expect("child checked above"),
-                            exit_rc,
-                            pending_exit_rc,
-                            cleanup_in_progress,
-                            release_requested,
-                            reader: state.reader.take(),
-                            pid: state.pid,
-                        }
-                    }
-                } else {
-                    WaitPlan::AwaitExisting(exit_rc)
+                let state = terminals
+                    .get_mut(id)
+                    .ok_or_else(|| unknown_terminal(&args.terminal_id))?;
+                if let Some(status) = state.exit_status.borrow().clone() {
+                    return Ok(WaitForTerminalExitResponse::new(status));
                 }
+
+                if !*state.cleanup_in_progress.borrow()
+                    && (state.pending_exit_status.borrow().is_some() || state.child.is_some())
+                {
+                    break PendingTerminalWait::take(self, id, state);
+                }
+                Rc::clone(&state.exit_status)
             };
 
-            match plan {
-                WaitPlan::Done(status) => return Ok(WaitForTerminalExitResponse::new(status)),
-                WaitPlan::AwaitExisting(exit_rc) => {
-                    if let Some(status) = exit_rc.borrow().clone() {
-                        return Ok(WaitForTerminalExitResponse::new(status));
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                    if let Some(status) = exit_rc.borrow().clone() {
-                        return Ok(WaitForTerminalExitResponse::new(status));
-                    }
-                }
-                WaitPlan::FinalizeExited {
-                    terminal_id,
-                    exit_status,
-                    exit_rc,
-                    pending_exit_rc,
-                    cleanup_in_progress,
-                    release_requested,
-                    reader,
-                    pid,
-                } => {
-                    let mut pending = PendingTerminalWait {
-                        terminals: Rc::clone(&self.terminals),
-                        terminal_id: terminal_id.clone(),
-                        child: None,
-                        reader,
-                        cleanup_in_progress: Some(Rc::clone(&cleanup_in_progress)),
-                    };
-                    terminate_terminal_process_group(pid).await;
-                    self.clear_terminal_pid_after_cleanup(&terminal_id, pid);
-                    drain_terminal_reader_in_place(&mut pending.reader).await;
-                    *pending_exit_rc.borrow_mut() = None;
-                    *cleanup_in_progress.borrow_mut() = false;
-                    *exit_rc.borrow_mut() = Some(exit_status.clone());
-                    if *release_requested.borrow() {
-                        self.terminals.borrow_mut().remove(terminal_id.as_str());
-                    }
-                    return Ok(WaitForTerminalExitResponse::new(exit_status));
-                }
-                WaitPlan::AwaitChild {
-                    terminal_id,
-                    child,
-                    exit_rc,
-                    pending_exit_rc,
-                    cleanup_in_progress,
-                    release_requested,
-                    reader,
-                    pid,
-                } => {
-                    let mut pending = PendingTerminalWait {
-                        terminals: Rc::clone(&self.terminals),
-                        terminal_id: terminal_id.clone(),
-                        child: Some(child),
-                        reader,
-                        cleanup_in_progress: Some(Rc::clone(&cleanup_in_progress)),
-                    };
-                    let status = pending
-                        .child
-                        .as_mut()
-                        .expect("child is present")
-                        .wait()
-                        .await
-                        .map_err(|e| {
-                            let mut err = agent_client_protocol::Error::internal_error();
-                            err.message = format!("wait failed: {e}");
-                            err
-                        })?;
-
-                    let es = terminal_exit_status(status);
-                    *pending_exit_rc.borrow_mut() = Some(es.clone());
-                    *cleanup_in_progress.borrow_mut() = true;
-                    pending.child.take();
-                    terminate_terminal_process_group(pid).await;
-                    self.clear_terminal_pid_after_cleanup(&terminal_id, pid);
-                    drain_terminal_reader_in_place(&mut pending.reader).await;
-                    *pending_exit_rc.borrow_mut() = None;
-                    *cleanup_in_progress.borrow_mut() = false;
-                    *exit_rc.borrow_mut() = Some(es.clone());
-                    if *release_requested.borrow() {
-                        self.terminals.borrow_mut().remove(terminal_id.as_str());
-                    }
-                    return Ok(WaitForTerminalExitResponse::new(es));
-                }
+            // Keep the status alive across release, but re-check the map if
+            // the previous waiter was cancelled and restored the child.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if let Some(status) = exit_status.borrow().clone() {
+                return Ok(WaitForTerminalExitResponse::new(status));
             }
-        }
+        };
+
+        // Cancellation during process-group or reader cleanup leaves the
+        // reaped status available to the next owner.
+        let reaped = pending.pending_exit_status.borrow().clone();
+        let status = if let Some(status) = reaped {
+            status
+        } else {
+            let child = pending.child.as_mut().expect("child checked above");
+            let status = match child.try_wait() {
+                Ok(Some(status)) => status,
+                _ => child.wait().await.map_err(|e| {
+                    let mut err = agent_client_protocol::Error::internal_error();
+                    err.message = format!("wait failed: {e}");
+                    err
+                })?,
+            };
+            let status = terminal_exit_status(status);
+            *pending.pending_exit_status.borrow_mut() = Some(status.clone());
+            pending.child.take();
+            status
+        };
+        pending.terminate_group().await;
+        pending.finish().await;
+        Ok(WaitForTerminalExitResponse::new(status))
     }
 
     async fn release_terminal(
         &self,
         args: ReleaseTerminalRequest,
     ) -> agent_client_protocol::Result<ReleaseTerminalResponse> {
-        let terminal_id = args.terminal_id.0.to_string();
+        let id = args.terminal_id.0.as_ref();
         let mut saw_terminal = false;
-
-        loop {
-            enum ReleasePlan {
-                Wait {
-                    pid: Option<u32>,
-                },
-                Remove,
-                Cleanup {
-                    child: Option<tokio::process::Child>,
-                    reader: Option<tokio::task::JoinHandle<()>>,
-                    exit_rc: Rc<RefCell<Option<TerminalExitStatus>>>,
-                    pending_exit_rc: Rc<RefCell<Option<TerminalExitStatus>>>,
-                    cleanup_in_progress: Rc<RefCell<bool>>,
-                    pid: Option<u32>,
-                },
-            }
-
-            let plan = {
+        let pending = loop {
+            let pid = {
                 let mut terminals = self.terminals.borrow_mut();
-                let Some(state) = terminals.get_mut(terminal_id.as_str()) else {
+                let Some(state) = terminals.get_mut(id) else {
                     if saw_terminal {
                         return Ok(ReleaseTerminalResponse::new());
                     }
-
-                    let mut err = agent_client_protocol::Error::invalid_params();
-                    err.message = format!("unknown terminal: {}", args.terminal_id);
-                    return Err(err);
+                    return Err(unknown_terminal(&args.terminal_id));
                 };
                 saw_terminal = true;
                 *state.release_requested.borrow_mut() = true;
-
-                if *state.cleanup_in_progress.borrow() {
-                    ReleasePlan::Wait { pid: state.pid }
-                } else if state.child.is_none() && state.reader.is_none() {
+                if !*state.cleanup_in_progress.borrow() {
+                    if state.child.is_some() || state.reader.is_some() {
+                        break PendingTerminalWait::take(self, id, state);
+                    }
                     if state.exit_status.borrow().is_some()
                         || state.pending_exit_status.borrow().is_some()
                     {
-                        ReleasePlan::Remove
-                    } else {
-                        ReleasePlan::Wait { pid: state.pid }
-                    }
-                } else {
-                    *state.cleanup_in_progress.borrow_mut() = true;
-                    ReleasePlan::Cleanup {
-                        child: state.child.take(),
-                        reader: state.reader.take(),
-                        exit_rc: Rc::clone(&state.exit_status),
-                        pending_exit_rc: Rc::clone(&state.pending_exit_status),
-                        cleanup_in_progress: Rc::clone(&state.cleanup_in_progress),
-                        pid: state.pid,
+                        terminals.remove(id);
+                        return Ok(ReleaseTerminalResponse::new());
                     }
                 }
+                state.pid
             };
-
-            match plan {
-                ReleasePlan::Wait { pid } => {
-                    terminate_terminal_process_group(pid).await;
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                ReleasePlan::Remove => {
-                    self.terminals.borrow_mut().remove(terminal_id.as_str());
-                    return Ok(ReleaseTerminalResponse::new());
-                }
-                ReleasePlan::Cleanup {
-                    child,
-                    reader,
-                    exit_rc,
-                    pending_exit_rc,
-                    cleanup_in_progress,
-                    pid,
-                } => {
-                    let mut pending = PendingTerminalWait {
-                        terminals: Rc::clone(&self.terminals),
-                        terminal_id: terminal_id.clone(),
-                        child,
-                        reader,
-                        cleanup_in_progress: Some(Rc::clone(&cleanup_in_progress)),
-                    };
-
-                    terminate_terminal_process_group(pid).await;
-                    self.clear_terminal_pid_after_cleanup(&terminal_id, pid);
-                    if pending.child.is_some() {
-                        if let Ok(status) = pending
-                            .child
-                            .as_mut()
-                            .expect("child is present")
-                            .wait()
-                            .await
-                        {
-                            *pending_exit_rc.borrow_mut() = Some(terminal_exit_status(status));
-                        }
-                        pending.child.take();
-                    }
-                    drain_terminal_reader_in_place(&mut pending.reader).await;
-                    let exit_status = pending_exit_rc.borrow().clone();
-                    *pending_exit_rc.borrow_mut() = None;
-                    *cleanup_in_progress.borrow_mut() = false;
-                    if let Some(exit_status) = exit_status {
-                        *exit_rc.borrow_mut() = Some(exit_status);
-                    }
-                    self.terminals.borrow_mut().remove(terminal_id.as_str());
-                    return Ok(ReleaseTerminalResponse::new());
-                }
-            }
-        }
+            // A waiter owns the handles. Signal the group and let it finish.
+            terminate_terminal_process_group(pid).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        pending.terminate_and_reap(None).await;
+        Ok(ReleaseTerminalResponse::new())
     }
 
     async fn kill_terminal_command(
         &self,
         args: KillTerminalCommandRequest,
     ) -> agent_client_protocol::Result<KillTerminalCommandResponse> {
-        let terminal_id = args.terminal_id.0.to_string();
-        enum KillPlan {
-            Done,
-            SignalOnly { pid: Option<u32> },
-            Cleanup(Box<KillCleanupPlan>),
-        }
-
-        struct KillCleanupPlan {
-            child: Option<tokio::process::Child>,
-            reader: Option<tokio::task::JoinHandle<()>>,
-            exit_rc: Rc<RefCell<Option<TerminalExitStatus>>>,
-            pending_exit_rc: Rc<RefCell<Option<TerminalExitStatus>>>,
-            cleanup_in_progress: Rc<RefCell<bool>>,
-            release_requested: Rc<RefCell<bool>>,
-            pid: Option<u32>,
-        }
-
-        let plan = {
+        let id = args.terminal_id.0.as_ref();
+        let (pid, pending) = {
             let mut terminals = self.terminals.borrow_mut();
-            let state = terminals.get_mut(terminal_id.as_str()).ok_or_else(|| {
-                let mut err = agent_client_protocol::Error::invalid_params();
-                err.message = format!("unknown terminal: {}", args.terminal_id);
-                err
-            })?;
-
+            let state = terminals
+                .get_mut(id)
+                .ok_or_else(|| unknown_terminal(&args.terminal_id))?;
             if state.exit_status.borrow().is_some() {
-                KillPlan::Done
-            } else if *state.cleanup_in_progress.borrow() {
-                KillPlan::SignalOnly { pid: state.pid }
-            } else if state.pending_exit_status.borrow().is_some() || state.child.is_some() {
-                *state.cleanup_in_progress.borrow_mut() = true;
-                KillPlan::Cleanup(Box::new(KillCleanupPlan {
-                    child: state.child.take(),
-                    reader: state.reader.take(),
-                    exit_rc: Rc::clone(&state.exit_status),
-                    pending_exit_rc: Rc::clone(&state.pending_exit_status),
-                    cleanup_in_progress: Rc::clone(&state.cleanup_in_progress),
-                    release_requested: Rc::clone(&state.release_requested),
-                    pid: state.pid,
-                }))
-            } else {
-                KillPlan::SignalOnly { pid: state.pid }
+                return Ok(KillTerminalCommandResponse::new());
             }
-        };
-
-        let (child, reader, exit_rc, pending_exit_rc, cleanup_in_progress, release_requested, pid) =
-            match plan {
-                KillPlan::Done => return Ok(KillTerminalCommandResponse::new()),
-                KillPlan::SignalOnly { pid } => {
-                    terminate_terminal_process_group(pid).await;
-                    return Ok(KillTerminalCommandResponse::new());
-                }
-                KillPlan::Cleanup(cleanup) => {
-                    let KillCleanupPlan {
-                        child,
-                        reader,
-                        exit_rc,
-                        pending_exit_rc,
-                        cleanup_in_progress,
-                        release_requested,
-                        pid,
-                    } = *cleanup;
-                    (
-                        child,
-                        reader,
-                        exit_rc,
-                        pending_exit_rc,
-                        cleanup_in_progress,
-                        release_requested,
-                        pid,
-                    )
-                }
-            };
-
-        let mut pending = PendingTerminalWait {
-            terminals: Rc::clone(&self.terminals),
-            terminal_id: terminal_id.clone(),
-            child,
-            reader,
-            cleanup_in_progress: Some(Rc::clone(&cleanup_in_progress)),
-        };
-
-        terminate_terminal_process_group(pid).await;
-        self.clear_terminal_pid_after_cleanup(&terminal_id, pid);
-
-        if pending.child.is_some() {
-            if let Ok(status) = pending
-                .child
-                .as_mut()
-                .expect("child is present")
-                .wait()
-                .await
+            let pending = if !*state.cleanup_in_progress.borrow()
+                && (state.pending_exit_status.borrow().is_some() || state.child.is_some())
             {
-                *pending_exit_rc.borrow_mut() = Some(terminal_exit_status(status));
-            } else if pending_exit_rc.borrow().is_none() && exit_rc.borrow().is_none() {
-                *pending_exit_rc.borrow_mut() = Some(TerminalExitStatus::new());
-            }
-            pending.child.take();
-        }
+                Some(PendingTerminalWait::take(self, id, state))
+            } else {
+                None
+            };
+            (state.pid, pending)
+        };
 
-        if pending_exit_rc.borrow().is_some() {
-            drain_terminal_reader_in_place(&mut pending.reader).await;
-            if let Some(status) = pending_exit_rc.borrow_mut().take() {
-                *exit_rc.borrow_mut() = Some(status);
-            }
-        } else if let Some(reader) = pending.reader.take() {
-            drain_terminal_reader(reader).await;
+        if let Some(pending) = pending {
+            pending
+                .terminate_and_reap(Some(TerminalExitStatus::new()))
+                .await;
+        } else {
+            terminate_terminal_process_group(pid).await;
         }
-        *cleanup_in_progress.borrow_mut() = false;
-        if *release_requested.borrow() {
-            self.terminals.borrow_mut().remove(terminal_id.as_str());
-        }
-
         Ok(KillTerminalCommandResponse::new())
     }
 }
@@ -1179,9 +942,7 @@ async fn run_acp_lifecycle_inner(
         if let Some(mut child) = state.child.take() {
             let _ = child.wait().await;
         }
-        if let Some(reader) = state.reader.take() {
-            drain_terminal_reader(reader).await;
-        }
+        drain_terminal_reader_in_place(&mut state.reader).await;
     }
 
     // Graceful shutdown: cancel the session so kiro-cli can clean up MCP servers
@@ -1276,6 +1037,54 @@ mod tests {
             self.errors.push(error.to_string());
         }
         fn on_complete(&mut self, _: &SessionResult) {}
+    }
+
+    fn spawn_waiter(
+        client: &Rc<RalphAcpClient>,
+        id: &TerminalId,
+    ) -> tokio::task::JoinHandle<agent_client_protocol::Result<WaitForTerminalExitResponse>> {
+        let client = Rc::clone(client);
+        let id = id.clone();
+        tokio::task::spawn_local(async move {
+            let request = WaitForTerminalExitRequest::new("test-session", id);
+            client.wait_for_terminal_exit(request).await
+        })
+    }
+
+    /// An exited child whose stdout reader still has a final chunk to deliver.
+    fn draining_terminal(terminals: &Terminals, id: &str, code: u32, delay_ms: u64) -> TerminalId {
+        let terminal_id = TerminalId::new(id);
+        let output = Rc::new(RefCell::new(Vec::new()));
+        let output_truncated = Rc::new(RefCell::new(false));
+        let exit_status = Rc::new(RefCell::new(None));
+        let pending_exit_status = Rc::new(RefCell::new(Some(
+            TerminalExitStatus::new().exit_code(Some(code)),
+        )));
+        let cleanup_in_progress = Rc::new(RefCell::new(false));
+        let release_requested = Rc::new(RefCell::new(false));
+        let reader_output = Rc::clone(&output);
+        let reader_truncated = Rc::clone(&output_truncated);
+        let reader = tokio::task::spawn_local(async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            append_terminal_output(&reader_output, &reader_truncated, b"drained", None);
+        });
+
+        terminals.borrow_mut().insert(
+            terminal_id.0.to_string(),
+            TerminalState {
+                child: None,
+                pid: None,
+                output,
+                output_truncated,
+                output_byte_limit: None,
+                exit_status,
+                pending_exit_status,
+                cleanup_in_progress,
+                release_requested,
+                reader: Some(reader),
+            },
+        );
+        terminal_id
     }
 
     /// Helper to create a RalphAcpClient with a terminals map for testing.
@@ -1536,12 +1345,7 @@ mod tests {
                 let resp = client.create_terminal(req).await.unwrap();
                 let tid = resp.terminal_id.clone();
 
-                let wait_client = Rc::clone(&client);
-                let wait_tid = tid.clone();
-                let waiter = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", wait_tid);
-                    wait_client.wait_for_terminal_exit(wait_req).await
-                });
+                let waiter = spawn_waiter(&client, &tid);
 
                 tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1573,12 +1377,7 @@ mod tests {
                 let resp = client.create_terminal(req).await.unwrap();
                 let tid = resp.terminal_id.clone();
 
-                let wait_client = Rc::clone(&client);
-                let wait_tid = tid.clone();
-                let waiter = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", wait_tid);
-                    wait_client.wait_for_terminal_exit(wait_req).await
-                });
+                let waiter = spawn_waiter(&client, &tid);
 
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 waiter.abort();
@@ -1615,21 +1414,11 @@ mod tests {
                 let resp = client.create_terminal(req).await.unwrap();
                 let tid = resp.terminal_id.clone();
 
-                let first_wait_client = Rc::clone(&client);
-                let first_wait_tid = tid.clone();
-                let first_waiter = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", first_wait_tid);
-                    first_wait_client.wait_for_terminal_exit(wait_req).await
-                });
+                let first_waiter = spawn_waiter(&client, &tid);
 
                 tokio::time::sleep(Duration::from_millis(50)).await;
 
-                let second_wait_client = Rc::clone(&client);
-                let second_wait_tid = tid.clone();
-                let second_waiter = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", second_wait_tid);
-                    second_wait_client.wait_for_terminal_exit(wait_req).await
-                });
+                let second_waiter = spawn_waiter(&client, &tid);
 
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 first_waiter.abort();
@@ -1660,12 +1449,7 @@ mod tests {
                 let tid = resp.terminal_id.clone();
                 let terminal_key = tid.0.to_string();
 
-                let first_wait_client = Rc::clone(&client);
-                let first_wait_tid = tid.clone();
-                let first_waiter = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", first_wait_tid);
-                    first_wait_client.wait_for_terminal_exit(wait_req).await
-                });
+                let first_waiter = spawn_waiter(&client, &tid);
 
                 for _ in 0..100 {
                     let cleanup_started = terminals
@@ -1718,53 +1502,13 @@ mod tests {
             .run_until(async {
                 let (client, _rx, terminals) = test_client();
                 let client = Rc::new(client);
-                let terminal_id = TerminalId::new("term-drain");
-                let output = Rc::new(RefCell::new(Vec::new()));
-                let output_truncated = Rc::new(RefCell::new(false));
-                let exit_status = Rc::new(RefCell::new(None));
-                let pending_exit_status = Rc::new(RefCell::new(Some(
-                    TerminalExitStatus::new().exit_code(Some(0)),
-                )));
-                let cleanup_in_progress = Rc::new(RefCell::new(false));
-                let release_requested = Rc::new(RefCell::new(false));
-                let reader_output = Rc::clone(&output);
-                let reader_truncated = Rc::clone(&output_truncated);
-                let reader = tokio::task::spawn_local(async move {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    append_terminal_output(&reader_output, &reader_truncated, b"drained", None);
-                });
+                let terminal_id = draining_terminal(&terminals, "term-drain", 0, 100);
 
-                terminals.borrow_mut().insert(
-                    terminal_id.0.to_string(),
-                    TerminalState {
-                        child: None,
-                        pid: None,
-                        output,
-                        output_truncated,
-                        output_byte_limit: None,
-                        exit_status,
-                        pending_exit_status,
-                        cleanup_in_progress,
-                        release_requested,
-                        reader: Some(reader),
-                    },
-                );
-
-                let first_wait_client = Rc::clone(&client);
-                let first_wait_tid = terminal_id.clone();
-                let first_waiter = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", first_wait_tid);
-                    first_wait_client.wait_for_terminal_exit(wait_req).await
-                });
+                let first_waiter = spawn_waiter(&client, &terminal_id);
 
                 tokio::time::sleep(Duration::from_millis(10)).await;
 
-                let second_wait_client = Rc::clone(&client);
-                let second_wait_tid = terminal_id.clone();
-                let second_waiter = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", second_wait_tid);
-                    second_wait_client.wait_for_terminal_exit(wait_req).await
-                });
+                let second_waiter = spawn_waiter(&client, &terminal_id);
 
                 let first_wait = first_waiter.await.unwrap().unwrap();
                 let second_wait = second_waiter.await.unwrap().unwrap();
@@ -1785,44 +1529,9 @@ mod tests {
             .run_until(async {
                 let (client, _rx, terminals) = test_client();
                 let client = Rc::new(client);
-                let terminal_id = TerminalId::new("term-kill-during-cleanup");
-                let output = Rc::new(RefCell::new(Vec::new()));
-                let output_truncated = Rc::new(RefCell::new(false));
-                let exit_status = Rc::new(RefCell::new(None));
-                let pending_exit_status = Rc::new(RefCell::new(Some(
-                    TerminalExitStatus::new().exit_code(Some(0)),
-                )));
-                let cleanup_in_progress = Rc::new(RefCell::new(false));
-                let release_requested = Rc::new(RefCell::new(false));
-                let reader_output = Rc::clone(&output);
-                let reader_truncated = Rc::clone(&output_truncated);
-                let reader = tokio::task::spawn_local(async move {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    append_terminal_output(&reader_output, &reader_truncated, b"drained", None);
-                });
+                let terminal_id = draining_terminal(&terminals, "term-kill-during-cleanup", 0, 150);
 
-                terminals.borrow_mut().insert(
-                    terminal_id.0.to_string(),
-                    TerminalState {
-                        child: None,
-                        pid: None,
-                        output,
-                        output_truncated,
-                        output_byte_limit: None,
-                        exit_status,
-                        pending_exit_status,
-                        cleanup_in_progress,
-                        release_requested,
-                        reader: Some(reader),
-                    },
-                );
-
-                let wait_client = Rc::clone(&client);
-                let wait_tid = terminal_id.clone();
-                let waiter = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", wait_tid);
-                    wait_client.wait_for_terminal_exit(wait_req).await
-                });
+                let waiter = spawn_waiter(&client, &terminal_id);
 
                 for _ in 0..100 {
                     let cleanup_started = terminals
@@ -1934,12 +1643,7 @@ mod tests {
                 let resp = client.create_terminal(req).await.unwrap();
                 let tid = resp.terminal_id.clone();
 
-                let wait_client = Rc::clone(&client);
-                let wait_tid = tid.clone();
-                let waiter = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", wait_tid);
-                    wait_client.wait_for_terminal_exit(wait_req).await
-                });
+                let waiter = spawn_waiter(&client, &tid);
 
                 for _ in 0..100 {
                     let wait_owns_cleanup = terminals
@@ -1996,44 +1700,10 @@ mod tests {
             .run_until(async {
                 let (client, _rx, terminals) = test_client();
                 let client = Rc::new(client);
-                let terminal_id = TerminalId::new("term-waiters-release-race");
-                let output = Rc::new(RefCell::new(Vec::new()));
-                let output_truncated = Rc::new(RefCell::new(false));
-                let exit_status = Rc::new(RefCell::new(None));
-                let pending_exit_status = Rc::new(RefCell::new(Some(
-                    TerminalExitStatus::new().exit_code(Some(7)),
-                )));
-                let cleanup_in_progress = Rc::new(RefCell::new(false));
-                let release_requested = Rc::new(RefCell::new(false));
-                let reader_output = Rc::clone(&output);
-                let reader_truncated = Rc::clone(&output_truncated);
-                let reader = tokio::task::spawn_local(async move {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    append_terminal_output(&reader_output, &reader_truncated, b"drained", None);
-                });
+                let terminal_id =
+                    draining_terminal(&terminals, "term-waiters-release-race", 7, 100);
 
-                terminals.borrow_mut().insert(
-                    terminal_id.0.to_string(),
-                    TerminalState {
-                        child: None,
-                        pid: None,
-                        output,
-                        output_truncated,
-                        output_byte_limit: None,
-                        exit_status,
-                        pending_exit_status,
-                        cleanup_in_progress,
-                        release_requested,
-                        reader: Some(reader),
-                    },
-                );
-
-                let owner_client = Rc::clone(&client);
-                let owner_tid = terminal_id.clone();
-                let owner = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", owner_tid);
-                    owner_client.wait_for_terminal_exit(wait_req).await
-                });
+                let owner = spawn_waiter(&client, &terminal_id);
 
                 for _ in 0..100 {
                     let cleanup_started = terminals
@@ -2055,18 +1725,8 @@ mod tests {
                     "owner should be draining before secondary waiters start"
                 );
 
-                let second_client = Rc::clone(&client);
-                let second_tid = terminal_id.clone();
-                let second_waiter = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", second_tid);
-                    second_client.wait_for_terminal_exit(wait_req).await
-                });
-                let third_client = Rc::clone(&client);
-                let third_tid = terminal_id.clone();
-                let third_waiter = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", third_tid);
-                    third_client.wait_for_terminal_exit(wait_req).await
-                });
+                let second_waiter = spawn_waiter(&client, &terminal_id);
+                let third_waiter = spawn_waiter(&client, &terminal_id);
 
                 tokio::time::sleep(Duration::from_millis(10)).await;
 
@@ -2150,12 +1810,7 @@ mod tests {
                     "release should own child/reader before waiter starts"
                 );
 
-                let wait_client = Rc::clone(&client);
-                let wait_tid = tid.clone();
-                let waiter = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", wait_tid);
-                    wait_client.wait_for_terminal_exit(wait_req).await
-                });
+                let waiter = spawn_waiter(&client, &tid);
 
                 releaser.await.unwrap().unwrap();
                 assert!(
@@ -2280,12 +1935,7 @@ mod tests {
                 let resp = client.create_terminal(req).await.unwrap();
                 let tid = resp.terminal_id.clone();
 
-                let first_wait_client = Rc::clone(&client);
-                let first_wait_tid = tid.clone();
-                let first_waiter = tokio::task::spawn_local(async move {
-                    let wait_req = WaitForTerminalExitRequest::new("test-session", first_wait_tid);
-                    first_wait_client.wait_for_terminal_exit(wait_req).await
-                });
+                let first_waiter = spawn_waiter(&client, &tid);
 
                 tokio::time::sleep(Duration::from_millis(50)).await;
 

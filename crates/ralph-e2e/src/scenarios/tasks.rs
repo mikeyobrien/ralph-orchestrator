@@ -11,24 +11,14 @@
 //!
 //! All scenarios are backend-agnostic and support Claude, Kiro, and OpenCode.
 
-use super::{AssertionBuilder, Assertions, ScenarioError, TestScenario};
+use super::{
+    AUTO_MEMORIES, AssertionBuilder, Assertions, MANUAL_MEMORIES, ScenarioError, SingleRunScenario,
+    config, create_dir, loop_config, read_artifact,
+};
 use crate::Backend;
-use crate::executor::{ExecutionResult, PromptSource, RalphExecutor, ScenarioConfig};
-use crate::models::TestResult;
-use async_trait::async_trait;
+use crate::executor::{ExecutionResult, ScenarioConfig};
+use crate::models::Assertion;
 use std::path::Path;
-
-/// Extension trait for Assertion to allow chained modification.
-trait AssertionExt {
-    fn with_passed(self, passed: bool) -> Self;
-}
-
-impl AssertionExt for crate::models::Assertion {
-    fn with_passed(mut self, passed: bool) -> Self {
-        self.passed = passed;
-        self
-    }
-}
 
 // =============================================================================
 // TaskAddScenario - Add task via CLI
@@ -51,72 +41,22 @@ impl AssertionExt for crate::models::Assertion {
 /// assert_eq!(scenario.tier(), "Tier 6: Task System");
 /// assert!(scenario.supported_backends().contains(&Backend::Claude));
 /// ```
-pub struct TaskAddScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct TaskAddScenario;
 
 impl TaskAddScenario {
-    /// Creates a new task add scenario.
     pub fn new() -> Self {
-        Self {
-            id: "task-add".to_string(),
-            description: "Verifies tasks can be added via ralph task add".to_string(),
-            tier: "Tier 6: Task System".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for TaskAddScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for TaskAddScenario {
+    const ID: &'static str = "task-add";
+    const DESCRIPTION: &'static str = "Verifies tasks can be added via ralph task add";
+    const TIER: &'static str = "Tier 6: Task System";
 
-#[async_trait]
-impl TestScenario for TaskAddScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    // Uses default supported_backends() which returns all backends
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
-
-        // Create a minimal ralph.yml with memories enabled (tasks require memories)
-        let config_content = format!(
-            r#"# Task add test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 1
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: manual
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         let prompt = r#"You are testing Ralph's task tracking system.
 
@@ -133,64 +73,33 @@ The command should output something like "Created task task-1234567890-abcd"
 
 IMPORTANT: You MUST actually execute the command using the Bash tool, not just describe it."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Task add test config for {backend}"),
+            MANUAL_MEMORIES,
+            config(prompt, 1, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
+    fn assertions(&self, execution: &ExecutionResult, workspace: &Path) -> Vec<Assertion> {
         // Check if tasks.jsonl was created
-        let tasks_path = executor.workspace().join(".ralph/agent/tasks.jsonl");
-        let tasks_exist = tasks_path.exists();
-        let tasks_content = if tasks_exist {
-            std::fs::read_to_string(&tasks_path).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let (tasks_exist, tasks_content) = read_artifact(workspace, ".ralph/agent/tasks.jsonl");
 
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.task_command_executed(&execution),
-            self.task_file_created(tasks_exist),
-            self.task_content_valid(&tasks_content),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+        Assertions::functional(
+            execution,
+            [
+                self.task_command_executed(execution),
+                self.task_file_created(tasks_exist),
+                self.task_content_valid(&tasks_content),
+            ],
+        )
     }
 }
 
 impl TaskAddScenario {
     /// Asserts that the task add command was executed.
-    fn task_command_executed(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn task_command_executed(&self, result: &ExecutionResult) -> Assertion {
         let stdout_lower = result.stdout.to_lowercase();
         let executed = stdout_lower.contains("task")
             || stdout_lower.contains("ralph task")
@@ -198,30 +107,22 @@ impl TaskAddScenario {
 
         AssertionBuilder::new("Task command executed")
             .expected("Agent executed ralph task add")
-            .actual(if executed {
-                "Task command activity detected".to_string()
-            } else {
-                "No task command detected in output".to_string()
-            })
-            .build()
-            .with_passed(executed)
+            .outcome(
+                executed,
+                "Task command activity detected",
+                "No task command detected in output",
+            )
     }
 
     /// Asserts that the tasks.jsonl file was created.
-    fn task_file_created(&self, exists: bool) -> crate::models::Assertion {
+    fn task_file_created(&self, exists: bool) -> Assertion {
         AssertionBuilder::new("Task file created")
             .expected(".ralph/agent/tasks.jsonl file exists")
-            .actual(if exists {
-                "File created successfully".to_string()
-            } else {
-                "File not found".to_string()
-            })
-            .build()
-            .with_passed(exists)
+            .outcome(exists, "File created successfully", "File not found")
     }
 
     /// Asserts that the task content is valid.
-    fn task_content_valid(&self, content: &str) -> crate::models::Assertion {
+    fn task_content_valid(&self, content: &str) -> Assertion {
         let has_valid_content = content.contains("E2E test task") && content.contains("task-");
 
         AssertionBuilder::new("Task content valid")
@@ -231,8 +132,7 @@ impl TaskAddScenario {
             } else {
                 format!("Content: {}", &content[..content.len().min(100)])
             })
-            .build()
-            .with_passed(has_valid_content)
+            .check(has_valid_content)
     }
 }
 
@@ -257,72 +157,22 @@ impl TaskAddScenario {
 /// assert_eq!(scenario.tier(), "Tier 6: Task System");
 /// assert!(scenario.supported_backends().contains(&Backend::Claude));
 /// ```
-pub struct TaskCloseScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct TaskCloseScenario;
 
 impl TaskCloseScenario {
-    /// Creates a new task close scenario.
     pub fn new() -> Self {
-        Self {
-            id: "task-close".to_string(),
-            description: "Verifies tasks can be closed via ralph task close".to_string(),
-            tier: "Tier 6: Task System".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for TaskCloseScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for TaskCloseScenario {
+    const ID: &'static str = "task-close";
+    const DESCRIPTION: &'static str = "Verifies tasks can be closed via ralph task close";
+    const TIER: &'static str = "Tier 6: Task System";
 
-#[async_trait]
-impl TestScenario for TaskCloseScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    // Uses default supported_backends() which returns all backends
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
-
-        // Create a minimal ralph.yml with memories enabled
-        let config_content = format!(
-            r#"# Task close test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 1
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: manual
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         let prompt = r#"You are testing Ralph's task close functionality.
 
@@ -352,101 +202,57 @@ STEP 5: Output LOOP_COMPLETE
 
 IMPORTANT: Execute each command using the Bash tool."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Task close test config for {backend}"),
+            MANUAL_MEMORIES,
+            config(prompt, 1, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
+    fn assertions(&self, execution: &ExecutionResult, workspace: &Path) -> Vec<Assertion> {
         // Check tasks.jsonl content
-        let tasks_path = executor.workspace().join(".ralph/agent/tasks.jsonl");
-        let tasks_content = if tasks_path.exists() {
-            std::fs::read_to_string(&tasks_path).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let (_, tasks_content) = read_artifact(workspace, ".ralph/agent/tasks.jsonl");
 
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.task_created(&execution),
-            self.task_closed(&execution),
-            self.task_status_closed(&tasks_content),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+        Assertions::functional(
+            execution,
+            [
+                self.task_created(execution),
+                self.task_closed(execution),
+                self.task_status_closed(&tasks_content),
+            ],
+        )
     }
 }
 
 impl TaskCloseScenario {
     /// Asserts that a task was created.
-    fn task_created(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn task_created(&self, result: &ExecutionResult) -> Assertion {
         let created = result.stdout.contains("Created task");
         AssertionBuilder::new("Task created")
             .expected("Agent created a task")
-            .actual(if created {
-                "Task creation detected".to_string()
-            } else {
-                "No task creation detected".to_string()
-            })
-            .build()
-            .with_passed(created)
+            .outcome(
+                created,
+                "Task creation detected",
+                "No task creation detected",
+            )
     }
 
     /// Asserts that a task was closed.
-    fn task_closed(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn task_closed(&self, result: &ExecutionResult) -> Assertion {
         let closed = result.stdout.contains("Closed task");
         AssertionBuilder::new("Task closed")
             .expected("Agent closed the task")
-            .actual(if closed {
-                "Task close detected".to_string()
-            } else {
-                "No task close detected".to_string()
-            })
-            .build()
-            .with_passed(closed)
+            .outcome(closed, "Task close detected", "No task close detected")
     }
 
     /// Asserts that the task status is closed in the file.
-    fn task_status_closed(&self, content: &str) -> crate::models::Assertion {
+    fn task_status_closed(&self, content: &str) -> Assertion {
         let has_closed = content.contains("\"status\":\"closed\"");
         AssertionBuilder::new("Task status closed in file")
             .expected("Task status is 'closed' in tasks.jsonl")
-            .actual(if has_closed {
-                "Closed status found".to_string()
-            } else {
-                "Closed status not found".to_string()
-            })
-            .build()
-            .with_passed(has_closed)
+            .outcome(has_closed, "Closed status found", "Closed status not found")
     }
 }
 
@@ -473,151 +279,72 @@ impl TaskCloseScenario {
 /// assert_eq!(scenario.tier(), "Tier 6: Task System");
 /// assert!(scenario.supported_backends().contains(&Backend::Claude));
 /// ```
-pub struct TaskCompletionScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct TaskCompletionScenario;
 
 impl TaskCompletionScenario {
-    /// Creates a new task completion scenario.
     pub fn new() -> Self {
-        Self {
-            id: "task-completion".to_string(),
-            description: "Verifies loop terminates with memories enabled and no open tasks"
-                .to_string(),
-            tier: "Tier 6: Task System".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for TaskCompletionScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for TaskCompletionScenario {
+    const ID: &'static str = "task-completion";
+    const DESCRIPTION: &'static str =
+        "Verifies loop terminates with memories enabled and no open tasks";
+    const TIER: &'static str = "Tier 6: Task System";
 
-#[async_trait]
-impl TestScenario for TaskCompletionScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    // Uses default supported_backends() which returns all backends
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
-
-        // Create ralph.yml with memories enabled
-        let config_content = format!(
-            r#"# Task completion test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 5
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: auto
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         let prompt = r"Say LOOP_COMPLETE immediately. No other work needed.";
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 5,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Task completion test config for {backend}"),
+            AUTO_MEMORIES,
+            config(prompt, 5, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.loop_terminated(&execution),
-            self.consecutive_confirmations(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        Assertions::functional(
+            execution,
+            [
+                self.loop_terminated(execution),
+                self.consecutive_confirmations(execution),
+            ],
+        )
     }
 }
 
 impl TaskCompletionScenario {
     /// Asserts that the loop terminated successfully.
-    fn loop_terminated(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn loop_terminated(&self, result: &ExecutionResult) -> Assertion {
         let terminated = result.stdout.contains("Loop terminated")
             || result.stdout.contains("Completion confirmed")
             || result.stdout.contains("LOOP_COMPLETE detected");
         AssertionBuilder::new("Loop terminated")
             .expected("Loop terminated successfully")
-            .actual(if terminated {
-                "Loop termination detected".to_string()
-            } else {
-                "No termination detected".to_string()
-            })
-            .build()
-            .with_passed(terminated)
+            .outcome(
+                terminated,
+                "Loop termination detected",
+                "No termination detected",
+            )
     }
 
     /// Asserts that consecutive confirmations reached 2.
-    fn consecutive_confirmations(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn consecutive_confirmations(&self, result: &ExecutionResult) -> Assertion {
         let confirmations_2 = result.stdout.contains("confirmations=2")
             || result.stdout.contains("confirmations = 2");
         AssertionBuilder::new("Consecutive confirmations")
             .expected("Reached 2 consecutive confirmations")
-            .actual(if confirmations_2 {
-                "Confirmations=2 reached".to_string()
-            } else {
-                "Confirmations=2 not found".to_string()
-            })
-            .build()
-            .with_passed(confirmations_2)
+            .outcome(
+                confirmations_2,
+                "Confirmations=2 reached",
+                "Confirmations=2 not found",
+            )
     }
 }
 
@@ -641,72 +368,22 @@ impl TaskCompletionScenario {
 /// assert_eq!(scenario.tier(), "Tier 6: Task System");
 /// assert!(scenario.supported_backends().contains(&Backend::Claude));
 /// ```
-pub struct TaskReadyScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct TaskReadyScenario;
 
 impl TaskReadyScenario {
-    /// Creates a new task ready scenario.
     pub fn new() -> Self {
-        Self {
-            id: "task-ready".to_string(),
-            description: "Verifies ralph task ready shows only unblocked tasks".to_string(),
-            tier: "Tier 6: Task System".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for TaskReadyScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for TaskReadyScenario {
+    const ID: &'static str = "task-ready";
+    const DESCRIPTION: &'static str = "Verifies ralph task ready shows only unblocked tasks";
+    const TIER: &'static str = "Tier 6: Task System";
 
-#[async_trait]
-impl TestScenario for TaskReadyScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    // Uses default supported_backends() which returns all backends
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
-
-        // Create ralph.yml with memories enabled
-        let config_content = format!(
-            r#"# Task ready test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 1
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: manual
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         let prompt = r#"You are testing Ralph's task dependency system.
 
@@ -730,82 +407,142 @@ STEP 4: Output LOOP_COMPLETE
 
 Execute each command using the Bash tool."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Task ready test config for {backend}"),
+            MANUAL_MEMORIES,
+            config(prompt, 1, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
+    fn assertions(&self, execution: &ExecutionResult, workspace: &Path) -> Vec<Assertion> {
         // Check tasks.jsonl content
-        let tasks_path = executor.workspace().join(".ralph/agent/tasks.jsonl");
-        let tasks_content = if tasks_path.exists() {
-            std::fs::read_to_string(&tasks_path).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let (_, tasks_content) = read_artifact(workspace, ".ralph/agent/tasks.jsonl");
 
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.tasks_created(&execution),
-            self.has_dependency(&tasks_content),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+        Assertions::functional(
+            execution,
+            [
+                self.tasks_created(execution),
+                self.has_dependency(&tasks_content),
+            ],
+        )
     }
 }
 
 impl TaskReadyScenario {
     /// Asserts that both tasks were created.
-    fn tasks_created(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn tasks_created(&self, result: &ExecutionResult) -> Assertion {
         let count = result.stdout.matches("Created task").count();
         let created = count >= 2;
         AssertionBuilder::new("Tasks created")
             .expected("At least 2 tasks created")
             .actual(format!("{} tasks created", count))
-            .build()
-            .with_passed(created)
+            .check(created)
     }
 
     /// Asserts that the child task has a blocked_by dependency.
-    fn has_dependency(&self, content: &str) -> crate::models::Assertion {
+    fn has_dependency(&self, content: &str) -> Assertion {
         let has_dep = content.contains("blocked_by") && content.contains("[\"task-");
         AssertionBuilder::new("Has dependency")
             .expected("Child task has blocked_by dependency")
-            .actual(if has_dep {
-                "Dependency found".to_string()
-            } else {
-                "No dependency found".to_string()
-            })
-            .build()
-            .with_passed(has_dep)
+            .outcome(has_dep, "Dependency found", "No dependency found")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::PromptSource;
+    use crate::scenarios::{TestScenario, support::completed};
+    use std::fs;
+
+    // Each case supplies CLI output, optional tasks.jsonl, and the exact failed checks.
+    fn setup(
+        scenario: impl SingleRunScenario,
+        instruction: &str,
+        iterations: u32,
+        inject: &str,
+    ) -> impl Fn(&str, Option<&str>, &[&str]) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = scenario.setup(root, Backend::Kiro).unwrap();
+        let file = fs::File::open(root.join(config.config_file)).unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_reader(file).unwrap();
+        assert!(root.join(".agent").is_dir());
+        assert_eq!(config.max_iterations, iterations);
+        assert_eq!(yaml["event_loop"]["max_iterations"], iterations);
+        assert_eq!(yaml["cli"]["backend"], "kiro");
+        assert_eq!(yaml["memories"]["enabled"], true);
+        assert_eq!(yaml["memories"]["inject"], inject);
+        assert!(matches!(config.prompt, PromptSource::Inline(p) if p.contains(instruction)));
+
+        let tasks = root.join(".ralph/agent/tasks.jsonl");
+        move |stdout, contents, expected| {
+            if let Some(data) = contents {
+                fs::create_dir_all(tasks.parent().unwrap()).unwrap();
+                fs::write(&tasks, data).unwrap();
+            } else if tasks.exists() {
+                fs::remove_file(&tasks).unwrap();
+            }
+            let checks = scenario.assertions(&completed(stdout, 1), dir.path());
+            let failed: Vec<_> = checks
+                .iter()
+                .filter(|a| !a.passed)
+                .map(|a| a.name.as_str())
+                .collect();
+            assert_eq!(failed, expected, "{stdout:?} with {contents:?}: {checks:?}");
+        }
+    }
+
+    #[test]
+    fn add_requires_command_and_task_record() {
+        let record = Some(r#"{"id":"task-1234567890-abcd","title":"E2E test task"}"#);
+        let added = "Created task task-1234567890-abcd";
+        let check = setup(TaskAddScenario::new(), "ralph task add", 1, "manual");
+        check(added, record, &[]);
+        check("Done", record, &["Task command executed"]);
+        for partial in [
+            r#"{"title":"E2E test task"}"#,
+            r#"{"id":"task-1234567890-abcd"}"#,
+        ] {
+            check(added, Some(partial), &["Task content valid"]);
+        }
+        check(added, None, &["Task file created", "Task content valid"]);
+    }
+
+    #[test]
+    fn close_requires_both_commands_and_persisted_status() {
+        let check = setup(TaskCloseScenario::new(), "ralph task close", 1, "manual");
+        let closed = Some(r#"{"status":"closed"}"#);
+        let both = "Created task\nClosed task";
+        check(both, closed, &[]);
+        check("Closed task", closed, &["Task created"]);
+        check("Created task", closed, &["Task closed"]);
+        let open = Some(r#"{"status":"open"}"#);
+        check(both, open, &["Task status closed in file"]);
+    }
+
+    #[test]
+    fn completion_requires_termination_and_two_confirmations() {
+        let scenario = TaskCompletionScenario::new();
+        let check = setup(scenario, "Say LOOP_COMPLETE", 5, "auto");
+        check("Loop terminated confirmations=2", None, &[]);
+        check("Completion confirmed confirmations = 2", None, &[]);
+        let once = "LOOP_COMPLETE detected confirmations=1";
+        check(once, None, &["Consecutive confirmations"]);
+        check("confirmations=2", None, &["Loop terminated"]);
+    }
+
+    #[test]
+    fn ready_requires_two_tasks_and_a_dependency() {
+        let check = setup(TaskReadyScenario::new(), "--blocked-by", 1, "manual");
+        let blocked = Some(r#"{"blocked_by":["task-1234567890-abcd"]}"#);
+        let both = "Created task parent\nCreated task child";
+        check(both, blocked, &[]);
+        check("Created task parent", blocked, &["Tasks created"]);
+        for invalid in [r#"{"blocked_by":[]}"#, r#"{"other":["task-parent"]}"#] {
+            check(both, Some(invalid), &["Has dependency"]);
+        }
     }
 }

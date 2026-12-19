@@ -53,16 +53,7 @@ impl TaskStore {
         let lock = FileLock::new(path)?;
         let _guard = lock.shared()?;
 
-        let tasks = if path.exists() {
-            let content = std::fs::read_to_string(path)?;
-            content
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .filter_map(|line| parse_task_line(line))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let tasks = Self::read_tasks(path)?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -77,31 +68,7 @@ impl TaskStore {
     /// Uses an exclusive lock to prevent concurrent writes.
     pub fn save(&self) -> io::Result<()> {
         let _guard = self.lock.exclusive()?;
-
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let content: String = self
-            .tasks
-            .iter()
-            .map(|t| {
-                serde_json::to_string(t).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("task serialization failed: {e}"),
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .join("\n");
-        std::fs::write(
-            &self.path,
-            if content.is_empty() {
-                String::new()
-            } else {
-                content + "\n"
-            },
-        )
+        self.write_tasks()
     }
 
     /// Reloads tasks from disk, useful after external modifications.
@@ -110,18 +77,7 @@ impl TaskStore {
     /// Uses a shared lock to allow concurrent reads.
     pub fn reload(&mut self) -> io::Result<()> {
         let _guard = self.lock.shared()?;
-
-        self.tasks = if self.path.exists() {
-            let content = std::fs::read_to_string(&self.path)?;
-            content
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .filter_map(|line| parse_task_line(line))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
+        self.tasks = Self::read_tasks(&self.path)?;
         Ok(())
     }
 
@@ -145,48 +101,40 @@ impl TaskStore {
     {
         let _guard = self.lock.exclusive()?;
 
-        // Reload to get latest changes from other loops
-        self.tasks = if self.path.exists() {
-            let content = std::fs::read_to_string(&self.path)?;
-            content
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .filter_map(|line| parse_task_line(line))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // Execute the user function
+        self.tasks = Self::read_tasks(&self.path)?;
         let result = f(self);
+        self.write_tasks()?;
+        Ok(result)
+    }
 
-        // Save changes
+    // Callers hold the lock. In particular, with_exclusive_lock must not
+    // reacquire it while it reloads, updates and persists the store.
+    fn read_tasks(path: &Path) -> io::Result<Vec<Task>> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        Ok(std::fs::read_to_string(path)?
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(parse_task_line)
+            .collect())
+    }
+
+    fn write_tasks(&self) -> io::Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let content: String = self
-            .tasks
-            .iter()
-            .map(|t| {
-                serde_json::to_string(t).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("task serialization failed: {e}"),
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .join("\n");
-        std::fs::write(
-            &self.path,
-            if content.is_empty() {
-                String::new()
-            } else {
-                content + "\n"
-            },
-        )?;
-
-        Ok(result)
+        let mut content = Vec::new();
+        for task in &self.tasks {
+            serde_json::to_writer(&mut content, task).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("task serialization failed: {e}"),
+                )
+            })?;
+            content.push(b'\n');
+        }
+        std::fs::write(&self.path, content)
     }
 
     /// Adds a new task to the store and returns a reference to it.

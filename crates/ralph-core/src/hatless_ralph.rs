@@ -1143,11 +1143,26 @@ mod tests {
     use super::*;
     use crate::config::RalphConfig;
 
+    fn solo_ralph() -> HatlessRalph {
+        let config = RalphConfig::default();
+        HatlessRalph::new("LOOP_COMPLETE", config.core, &HatRegistry::new(), None)
+    }
+
+    fn configured_ralph(yaml: &str, starting_event: Option<&str>) -> (HatlessRalph, HatRegistry) {
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let registry = HatRegistry::from_config(&config);
+        let ralph = HatlessRalph::new(
+            "LOOP_COMPLETE",
+            config.core,
+            &registry,
+            starting_event.map(str::to_owned),
+        );
+        (ralph, registry)
+    }
+
     #[test]
     fn test_prompt_without_hats() {
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new(); // Empty registry
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let ralph = solo_ralph();
 
         let prompt = ralph.build_prompt("", &[]);
 
@@ -1162,6 +1177,8 @@ mod tests {
 
         // Scratchpad section with auto-inject and append instructions
         assert!(prompt.contains("### 0b. SCRATCHPAD"));
+        assert!(prompt.contains("`.ralph/agent/scratchpad.md`"));
+        assert!(!prompt.contains("### 0c. TASKS"));
         assert!(prompt.contains("auto-injected"));
         assert!(prompt.contains("**Always append**"));
 
@@ -1173,11 +1190,16 @@ mod tests {
         assert!(prompt.contains("### 3. IMPLEMENT"));
         assert!(prompt.contains("Run builds and tests in one place at a time"));
         assert!(prompt.contains("### 4. COMMIT"));
+        assert!(prompt.contains("Mark the task `[x]`"));
         assert!(prompt.contains("captures the why"));
         assert!(prompt.contains("### 5. REPEAT"));
 
         // Should NOT have hats section when no hats
         assert!(!prompt.contains("## HATS"));
+        assert!(!prompt.contains("## PENDING EVENTS"));
+        assert!(prompt.contains("## DONE"));
+        assert!(prompt.contains("final non-empty line"));
+        assert!(!prompt.contains("Remember your objective"));
 
         // Event writing and completion using RFC2119
         assert!(prompt.contains("## EVENT WRITING"));
@@ -1244,9 +1266,7 @@ hats:
 
     #[test]
     fn test_should_handle_always_true() {
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let ralph = solo_ralph();
 
         assert!(ralph.should_handle(&Topic::new("any.topic")));
         assert!(ralph.should_handle(&Topic::new("build.task")));
@@ -1255,9 +1275,7 @@ hats:
 
     #[test]
     fn test_core_prompt_states_guidance_plainly() {
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let ralph = solo_ralph();
 
         let prompt = ralph.build_prompt("", &[]);
 
@@ -1288,37 +1306,18 @@ hats:
         );
     }
 
-    #[test]
-    fn test_scratchpad_format_documented() {
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
-
-        let prompt = ralph.build_prompt("", &[]);
-
-        // Auto-injection and append instructions are documented
-        assert!(prompt.contains("auto-injected"));
-        assert!(prompt.contains("**Always append**"));
-    }
-
-    #[test]
-    fn test_starting_event_in_prompt() {
-        // When starting_event is configured, prompt should include delegation instruction
-        let yaml = r#"
+    const TDD_WRITER: &str = r#"
 hats:
   tdd_writer:
     name: "TDD Writer"
     triggers: ["tdd.start"]
     publishes: ["test.written"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new(
-            "LOOP_COMPLETE",
-            config.core.clone(),
-            &registry,
-            Some("tdd.start".to_string()),
-        );
+
+    #[test]
+    fn test_starting_event_in_prompt() {
+        // When starting_event is configured, prompt should include delegation instruction
+        let (ralph, _) = configured_ralph(TDD_WRITER, Some("tdd.start"));
 
         let prompt = ralph.build_prompt("", &[]);
 
@@ -1338,9 +1337,7 @@ hats:
     name: "Some Hat"
     triggers: ["some.event"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, _) = configured_ralph(yaml, None);
 
         let prompt = ralph.build_prompt("", &[]);
 
@@ -1366,14 +1363,7 @@ hats:
       Always write failing tests before implementation.
       Focus on edge cases and error handling.
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new(
-            "LOOP_COMPLETE",
-            config.core.clone(),
-            &registry,
-            Some("tdd.start".to_string()),
-        );
+        let (ralph, registry) = configured_ralph(yaml, Some("tdd.start"));
 
         // Get the tdd_writer hat as active to see its instructions
         let tdd_writer = registry
@@ -1396,19 +1386,18 @@ hats:
         );
     }
 
-    #[test]
-    fn test_empty_instructions_not_rendered() {
-        // When a hat has empty/no instructions, no instructions section should appear
-        let yaml = r#"
+    const BUILDER_HAT: &str = r#"
 hats:
   builder:
     name: "Builder"
     triggers: ["build.task"]
     publishes: ["build.done"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+
+    #[test]
+    fn test_empty_instructions_not_rendered() {
+        // When a hat has empty/no instructions, no instructions section should appear
+        let (ralph, _) = configured_ralph(BUILDER_HAT, None);
 
         let prompt = ralph.build_prompt("", &[]);
 
@@ -1435,9 +1424,7 @@ hats:
     publishes: ["build.done"]
     instructions: "Focus on clean, testable code."
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, registry) = configured_ralph(yaml, None);
 
         // Get both hats as active to see their instructions
         let planner = registry.get(&ralph_proto::HatId::new("planner")).unwrap();
@@ -1476,14 +1463,7 @@ hats:
     triggers: ["tdd.start"]
     publishes: ["test.written"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new(
-            "LOOP_COMPLETE",
-            config.core.clone(),
-            &registry,
-            Some("tdd.start".to_string()),
-        );
+        let (ralph, _) = configured_ralph(yaml, Some("tdd.start"));
 
         let prompt = ralph.build_prompt("", &[]);
 
@@ -1511,9 +1491,7 @@ hats:
         // Given a non-empty events context
         // When build_prompt(context) is called
         // Then the prompt contains ## PENDING EVENTS section with the context
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let ralph = solo_ralph();
 
         let events_context = r"[task.start] User's task: Review this code for security vulnerabilities
 [build.done] Build completed successfully";
@@ -1535,30 +1513,11 @@ hats:
     }
 
     #[test]
-    fn test_empty_context_no_pending_events_section() {
-        // Given an empty events context
-        // When build_prompt("") is called
-        // Then no PENDING EVENTS section appears
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
-
-        let prompt = ralph.build_prompt("", &[]);
-
-        assert!(
-            !prompt.contains("## PENDING EVENTS"),
-            "Empty context should not produce PENDING EVENTS section"
-        );
-    }
-
-    #[test]
     fn test_whitespace_only_context_no_pending_events_section() {
         // Given a whitespace-only events context
         // When build_prompt is called
         // Then no PENDING EVENTS section appears
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let ralph = solo_ralph();
 
         let prompt = ralph.build_prompt("   \n\t  ", &[]);
 
@@ -1573,9 +1532,7 @@ hats:
         // Given events context with a task
         // When prompt is built
         // Then ## PENDING EVENTS appears BEFORE ## WORKFLOW
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let ralph = solo_ralph();
 
         let events_context = "[task.start] Implement feature X";
         let prompt = ralph.build_prompt(events_context, &[]);
@@ -1595,10 +1552,7 @@ hats:
 
     // === Phase 3: Filtered Hat Instructions Tests ===
 
-    #[test]
-    fn test_only_active_hat_instructions_included() {
-        // Scenario 4 from plan.md: Only active hat instructions included in prompt
-        let yaml = r#"
+    const REVIEW_HATS: &str = r#"
 hats:
   security_reviewer:
     name: "Security Reviewer"
@@ -1613,9 +1567,11 @@ hats:
     triggers: ["review.correctness"]
     instructions: "Review logic and correctness."
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+
+    #[test]
+    fn test_only_active_hat_instructions_included() {
+        // Scenario 4 from plan.md: Only active hat instructions included in prompt
+        let (ralph, registry) = configured_ralph(REVIEW_HATS, None);
 
         // Get active hats - only security_reviewer is active
         let security_hat = registry
@@ -1653,24 +1609,7 @@ hats:
     #[test]
     fn test_multiple_active_hats_all_included() {
         // Scenario 6 from plan.md: Multiple active hats includes all instructions
-        let yaml = r#"
-hats:
-  security_reviewer:
-    name: "Security Reviewer"
-    triggers: ["review.security"]
-    instructions: "Review code for security vulnerabilities."
-  architecture_reviewer:
-    name: "Architecture Reviewer"
-    triggers: ["review.architecture"]
-    instructions: "Review system design and architecture."
-  correctness_reviewer:
-    name: "Correctness Reviewer"
-    triggers: ["review.correctness"]
-    instructions: "Review logic and correctness."
-"#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, registry) = configured_ralph(REVIEW_HATS, None);
 
         // Get active hats - both security_reviewer and architecture_reviewer are active
         let security_hat = registry
@@ -1718,9 +1657,7 @@ hats:
     triggers: ["review.security"]
     instructions: "Review code for security vulnerabilities."
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, _) = configured_ralph(yaml, None);
 
         // No active hats
         let active_hats: Vec<&ralph_proto::Hat> = vec![];
@@ -1760,9 +1697,7 @@ hats:
     triggers: ["review.architecture"]
     instructions: "Architecture instructions."
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, registry) = configured_ralph(yaml, None);
 
         // Test 1: No active hats (Ralph coordinating) - should show table + Mermaid
         let prompt_coordinating = ralph.build_prompt("Events", &[]);
@@ -1807,103 +1742,32 @@ hats:
     // === Memories/Scratchpad Exclusivity Tests ===
 
     #[test]
-    fn test_scratchpad_always_included() {
-        // Scratchpad section should always be included (regardless of memories mode)
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
-
+    fn test_solo_prompt_with_memories_enabled() {
+        let ralph = solo_ralph().with_memories_enabled(true);
         let prompt = ralph.build_prompt("", &[]);
 
-        assert!(
-            prompt.contains("### 0b. SCRATCHPAD"),
-            "Scratchpad section should be included"
-        );
-        assert!(
-            prompt.contains("`.ralph/agent/scratchpad.md`"),
-            "Scratchpad path should be referenced"
-        );
-        assert!(
-            prompt.contains("auto-injected"),
-            "Auto-injection should be documented"
-        );
-    }
-
-    #[test]
-    fn test_scratchpad_included_with_memories_enabled() {
-        // When memories are enabled, scratchpad should STILL be included (not excluded)
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None)
-            .with_memories_enabled(true);
-
-        let prompt = ralph.build_prompt("", &[]);
-
-        // Scratchpad should still be present
-        assert!(
-            prompt.contains("### 0b. SCRATCHPAD"),
-            "Scratchpad section should be included even with memories enabled"
-        );
-        assert!(
-            prompt.contains("**Always append**"),
-            "Append instruction should be documented"
-        );
-
-        // Tasks section is now injected via the skills pipeline (not in core_prompt)
-        assert!(
-            !prompt.contains("### 0c. TASKS"),
-            "Tasks section should NOT be in core_prompt — injected via skills pipeline"
-        );
-    }
-
-    #[test]
-    fn test_no_tasks_section_in_core_prompt() {
-        // Tasks section is now in the skills pipeline, not core_prompt
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
-
-        let prompt = ralph.build_prompt("", &[]);
-
-        // core_prompt no longer contains the tasks section (injected via skills)
-        assert!(
-            !prompt.contains("### 0c. TASKS"),
-            "Tasks section should NOT be in core_prompt — injected via skills pipeline"
-        );
-    }
-
-    #[test]
-    fn test_workflow_references_both_scratchpad_and_tasks_with_memories() {
-        // When memories enabled, workflow should reference BOTH scratchpad AND tasks CLI
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None)
-            .with_memories_enabled(true);
-
-        let prompt = ralph.build_prompt("", &[]);
-
-        // Workflow should mention scratchpad
-        assert!(
-            prompt.contains("Update the scratchpad"),
-            "Workflow should reference scratchpad when memories enabled"
-        );
-        // Workflow should also mention tasks CLI
-        assert!(
-            prompt.contains("ralph tools task"),
-            "Workflow should reference tasks CLI when memories enabled"
-        );
+        // The skills pipeline injects the task section separately.
+        assert!(!prompt.contains("### 0c. TASKS"));
+        for required in [
+            "### 0b. SCRATCHPAD",
+            "**Always append**",
+            "Update the scratchpad",
+            "### GUARDRAILS",
+            "### 4. VERIFY & COMMIT",
+            "Run the tests and confirm the implementation works",
+            "ralph tools task start",
+            "ralph tools task close",
+            "ralph tools task list",
+            "Completion with tasks still open is rejected",
+        ] {
+            assert!(prompt.contains(required), "Missing {required:?}");
+        }
     }
 
     #[test]
     fn test_multi_hat_mode_workflow_with_memories_enabled() {
         // Multi-hat mode should reference scratchpad AND tasks CLI when memories enabled
-        let yaml = r#"
-hats:
-  builder:
-    name: "Builder"
-    triggers: ["build.task"]
-    publishes: ["build.done"]
-"#;
+        let yaml = BUILDER_HAT;
         let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
         let registry = HatRegistry::from_config(&config);
         let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None)
@@ -1923,129 +1787,14 @@ hats:
         );
     }
 
-    #[test]
-    fn test_guardrails_adapt_to_memories_mode() {
-        // When memories enabled, guardrails should encourage saving to memories
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None)
-            .with_memories_enabled(true);
-
-        let prompt = ralph.build_prompt("", &[]);
-
-        // With memories enabled + include_scratchpad still true (default),
-        // the guardrail transformation doesn't apply
-        // Just verify the prompt generates correctly
-        assert!(
-            prompt.contains("### GUARDRAILS"),
-            "Guardrails section should be present"
-        );
-    }
-
-    #[test]
-    fn test_guardrails_present_without_memories() {
-        // Without memories, guardrails should still be present
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
-        // memories_enabled defaults to false
-
-        let prompt = ralph.build_prompt("", &[]);
-
-        assert!(
-            prompt.contains("### GUARDRAILS"),
-            "Guardrails section should be present"
-        );
-    }
-
     // === Task Completion Verification Tests ===
-
-    #[test]
-    fn test_task_closure_verification_in_done_section() {
-        // When memories/tasks mode is enabled, the DONE section should include
-        // task verification requirements
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None)
-            .with_memories_enabled(true);
-
-        let prompt = ralph.build_prompt("", &[]);
-
-        // The tasks CLI instructions are now injected via the skills pipeline,
-        // but the DONE section still requires task verification before completion
-        assert!(
-            prompt.contains("ralph tools task list"),
-            "Should reference task list command in DONE section"
-        );
-        assert!(
-            prompt.contains("Completion with tasks still open is rejected"),
-            "Should require tasks closed before completion"
-        );
-    }
-
-    #[test]
-    fn test_workflow_verify_and_commit_step() {
-        // Solo mode with memories should have VERIFY & COMMIT step
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None)
-            .with_memories_enabled(true);
-
-        let prompt = ralph.build_prompt("", &[]);
-
-        // Should have VERIFY & COMMIT step
-        assert!(
-            prompt.contains("### 4. VERIFY & COMMIT"),
-            "Should have VERIFY & COMMIT step in workflow"
-        );
-        assert!(
-            prompt.contains("Run the tests and confirm the implementation works"),
-            "Should require verification"
-        );
-        assert!(
-            prompt.contains("ralph tools task start"),
-            "Should reference task start command"
-        );
-        assert!(
-            prompt.contains("ralph tools task close"),
-            "Should reference task close command"
-        );
-    }
-
-    #[test]
-    fn test_scratchpad_mode_still_has_commit_step() {
-        // Scratchpad-only mode (no memories) should have COMMIT step
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
-        // memories_enabled defaults to false
-
-        let prompt = ralph.build_prompt("", &[]);
-
-        // Scratchpad mode uses different format - COMMIT step without task CLI
-        assert!(
-            prompt.contains("### 4. COMMIT"),
-            "Should have COMMIT step in workflow"
-        );
-        assert!(
-            prompt.contains("Mark the task `[x]`"),
-            "Should mark task in scratchpad"
-        );
-        // Scratchpad mode doesn't have the TASKS section
-        assert!(
-            !prompt.contains("### 0c. TASKS"),
-            "Scratchpad mode should not have TASKS section"
-        );
-    }
 
     // === Objective Section Tests ===
 
     #[test]
     fn test_objective_section_present_with_set_objective() {
         // When objective is set via set_objective(), OBJECTIVE section should appear
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let mut ralph = solo_ralph();
         ralph.set_objective("Implement user authentication with JWT tokens".to_string());
 
         let prompt = ralph.build_prompt("", &[]);
@@ -2068,9 +1817,7 @@ hats:
     fn test_objective_reinforced_in_done_section() {
         // The objective should be restated in the DONE section (bookend pattern)
         // when Ralph is coordinating (no active hats)
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let mut ralph = solo_ralph();
         ralph.set_objective("Fix the login bug in auth module".to_string());
 
         let prompt = ralph.build_prompt("", &[]);
@@ -2092,9 +1839,7 @@ hats:
     #[test]
     fn test_objective_appears_before_pending_events() {
         // OBJECTIVE should appear BEFORE PENDING EVENTS for prominence
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let mut ralph = solo_ralph();
         ralph.set_objective("Build feature X".to_string());
 
         let context = "Event: task.start - Build feature X";
@@ -2116,9 +1861,7 @@ hats:
     #[test]
     fn test_no_objective_when_not_set() {
         // When no objective has been set, no OBJECTIVE section should appear
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let ralph = solo_ralph();
 
         let context = "Event: build.done - Build completed successfully";
         let prompt = ralph.build_prompt(context, &[]);
@@ -2132,9 +1875,7 @@ hats:
     #[test]
     fn test_objective_set_correctly() {
         // Test that set_objective stores the objective and it appears in prompt
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let mut ralph = solo_ralph();
         ralph.set_objective("Review this PR for security issues".to_string());
 
         let prompt = ralph.build_prompt("", &[]);
@@ -2148,9 +1889,7 @@ hats:
     #[test]
     fn test_objective_with_events_context() {
         // Objective should appear even when context has other events (not task.start)
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let mut ralph = solo_ralph();
         ralph.set_objective("Implement feature Y".to_string());
 
         let context =
@@ -2168,36 +1907,10 @@ hats:
     }
 
     #[test]
-    fn test_done_section_without_objective() {
-        // When no objective, DONE section should still work but without reinforcement
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
-
-        let prompt = ralph.build_prompt("", &[]);
-
-        assert!(prompt.contains("## DONE"), "Should have DONE section");
-        assert!(
-            prompt.contains("LOOP_COMPLETE"),
-            "DONE should mention completion event"
-        );
-        assert!(
-            prompt.contains("final non-empty line"),
-            "Solo DONE section should require literal terminal output"
-        );
-        assert!(
-            !prompt.contains("Remember your objective"),
-            "Should NOT have objective reinforcement without objective"
-        );
-    }
-
-    #[test]
     fn test_objective_persists_across_iterations() {
         // Objective is present in prompt even when context has no task.start event
         // (simulating iteration 2+ where the start event has been consumed)
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let mut ralph = solo_ralph();
         ralph.set_objective("Build a REST API with authentication".to_string());
 
         // Simulate iteration 2: only non-start events present
@@ -2214,10 +1927,7 @@ hats:
         );
     }
 
-    #[test]
-    fn test_done_section_suppressed_when_hat_active() {
-        // When active_hats is non-empty, prompt does NOT contain ## DONE
-        let yaml = r#"
+    const BUILDER_INSTRUCTIONS: &str = r#"
 hats:
   builder:
     name: "Builder"
@@ -2225,9 +1935,11 @@ hats:
     publishes: ["build.done"]
     instructions: "Build the code."
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+
+    #[test]
+    fn test_done_section_suppressed_when_hat_active() {
+        // When active_hats is non-empty, prompt does NOT contain ## DONE
+        let (mut ralph, registry) = configured_ralph(BUILDER_INSTRUCTIONS, None);
         ralph.set_objective("Implement feature X".to_string());
 
         let builder = registry.get(&ralph_proto::HatId::new("builder")).unwrap();
@@ -2255,16 +1967,7 @@ hats:
     #[test]
     fn test_done_section_present_when_coordinating() {
         // When active_hats is empty, prompt contains ## DONE with objective reinforcement
-        let yaml = r#"
-hats:
-  builder:
-    name: "Builder"
-    triggers: ["build.task"]
-    publishes: ["build.done"]
-"#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (mut ralph, _) = configured_ralph(BUILDER_HAT, None);
         ralph.set_objective("Complete the TDD cycle".to_string());
 
         // No active hats - Ralph is coordinating
@@ -2287,9 +1990,7 @@ hats:
     #[test]
     fn test_objective_in_done_section_when_coordinating() {
         // DONE section includes "Remember your objective" when Ralph is coordinating
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let mut ralph = solo_ralph();
         ralph.set_objective("Deploy the application".to_string());
 
         let prompt = ralph.build_prompt("", &[]);
@@ -2326,9 +2027,7 @@ hats:
     triggers: ["build.done"]
     publishes: ["confession.done"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, registry) = configured_ralph(yaml, None);
 
         // Get the builder hat as active
         let builder = registry.get(&ralph_proto::HatId::new("builder")).unwrap();
@@ -2373,9 +2072,7 @@ hats:
     description: "Only observes"
     triggers: ["events.*"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, registry) = configured_ralph(yaml, None);
 
         let observer = registry.get(&ralph_proto::HatId::new("observer")).unwrap();
         let prompt = ralph.build_prompt("[events.start] Start", &[observer]);
@@ -2397,9 +2094,7 @@ hats:
     triggers: ["solo.start"]
     publishes: ["solo.done", "solo.failed"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, registry) = configured_ralph(yaml, None);
 
         let solo = registry.get(&ralph_proto::HatId::new("solo")).unwrap();
         let prompt = ralph.build_prompt("[solo.start] Go", &[solo]);
@@ -2436,9 +2131,7 @@ hats:
     description: "Second listener"
     triggers: ["signal.sent"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, registry) = configured_ralph(yaml, None);
 
         let broadcaster = registry
             .get(&ralph_proto::HatId::new("broadcaster"))
@@ -2470,9 +2163,7 @@ hats:
     triggers: ["loop.continue", "loop.start"]
     publishes: ["loop.continue"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, registry) = configured_ralph(yaml, None);
 
         let looper = registry.get(&ralph_proto::HatId::new("looper")).unwrap();
         let prompt = ralph.build_prompt("[loop.start] Start", &[looper]);
@@ -2504,9 +2195,7 @@ hats:
     triggers: ["process.done"]
     publishes: ["validate.pass"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, registry) = configured_ralph(yaml, None);
 
         let processor = registry.get(&ralph_proto::HatId::new("processor")).unwrap();
         let prompt = ralph.build_prompt("[start] Go", &[processor]);
@@ -2541,9 +2230,7 @@ hats:
     name: "NoDescReceiver"
     triggers: ["message.sent"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, registry) = configured_ralph(yaml, None);
 
         let sender = registry.get(&ralph_proto::HatId::new("sender")).unwrap();
         let prompt = ralph.build_prompt("[send.start] Go", &[sender]);
@@ -2576,9 +2263,7 @@ hats:
     triggers: ["test.written"]
     publishes: ["test.passing"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, _) = configured_ralph(yaml, None);
 
         // No active hats - Ralph is coordinating
         let prompt = ralph.build_prompt("[task.start] Do TDD for feature X", &[]);
@@ -2606,17 +2291,7 @@ hats:
     fn test_no_constraint_when_hat_is_active() {
         // When a hat is active, the CONSTRAINT should NOT appear
         // (the active hat has its own Event Publishing Guide)
-        let yaml = r#"
-hats:
-  builder:
-    name: "Builder"
-    triggers: ["build.task"]
-    publishes: ["build.done"]
-    instructions: "Build the code."
-"#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let (ralph, registry) = configured_ralph(BUILDER_INSTRUCTIONS, None);
 
         // Builder hat is active
         let builder = registry.get(&ralph_proto::HatId::new("builder")).unwrap();
@@ -2638,9 +2313,7 @@ hats:
     #[test]
     fn test_no_constraint_when_no_hats() {
         // When there are no hats (solo mode), no CONSTRAINT should appear
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new(); // Empty registry
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let ralph = solo_ralph();
 
         let prompt = ralph.build_prompt("[task.start] Do something", &[]);
 
@@ -2656,9 +2329,7 @@ hats:
     #[test]
     fn test_single_guidance_injection() {
         // Single human.guidance message should be injected as-is (no numbered list)
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let mut ralph = solo_ralph();
         ralph.set_robot_guidance(vec!["Focus on error handling first".to_string()]);
 
         let prompt = ralph.build_prompt("", &[]);
@@ -2681,9 +2352,7 @@ hats:
     #[test]
     fn test_multiple_guidance_squashing() {
         // Multiple human.guidance messages should be squashed into a numbered list
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let mut ralph = solo_ralph();
         ralph.set_robot_guidance(vec![
             "Focus on error handling".to_string(),
             "Use the existing retry pattern".to_string(),
@@ -2713,9 +2382,7 @@ hats:
     #[test]
     fn test_guidance_appears_in_prompt_before_events() {
         // ROBOT GUIDANCE should appear after OBJECTIVE but before PENDING EVENTS
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let mut ralph = solo_ralph();
         ralph.set_objective("Build feature X".to_string());
         ralph.set_robot_guidance(vec!["Use the new API".to_string()]);
 
@@ -2746,9 +2413,7 @@ hats:
     #[test]
     fn test_guidance_cleared_after_injection() {
         // After build_prompt consumes guidance, clear_robot_guidance should leave it empty
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let mut ralph = solo_ralph();
         ralph.set_robot_guidance(vec!["First guidance".to_string()]);
 
         // First prompt should include guidance
@@ -2772,9 +2437,7 @@ hats:
     #[test]
     fn test_no_injection_when_no_guidance() {
         // When no guidance events, prompt should not have ROBOT GUIDANCE section
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
+        let ralph = solo_ralph();
 
         let prompt = ralph.build_prompt("Event: build.task - Do the work", &[]);
 
@@ -2791,10 +2454,7 @@ hats:
     fn test_scratchpad_disabled_suppresses_all_sections() {
         use crate::config::ScratchpadConfig;
 
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None)
-            .with_memories_enabled(true);
+        let mut ralph = solo_ralph().with_memories_enabled(true);
         ralph.set_active_scratchpad(ScratchpadConfig {
             enabled: false,
             path: ".ralph/agent/scratchpad.md".to_string(),
@@ -2838,10 +2498,7 @@ hats:
     fn test_scratchpad_custom_path_in_prompt() {
         use crate::config::ScratchpadConfig;
 
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let mut ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None)
-            .with_memories_enabled(true);
+        let mut ralph = solo_ralph().with_memories_enabled(true);
         ralph.set_active_scratchpad(ScratchpadConfig {
             enabled: true,
             path: ".ralph/agent/planner.md".to_string(),
@@ -2871,45 +2528,12 @@ hats:
         );
     }
 
-    /// AC5: Hat inherits global — default path used
-    #[test]
-    fn test_scratchpad_inherits_global_path() {
-        let config = RalphConfig::default();
-        let registry = HatRegistry::new();
-        let ralph = HatlessRalph::new("LOOP_COMPLETE", config.core.clone(), &registry, None);
-
-        let prompt = ralph.build_prompt("", &[]);
-
-        assert!(
-            prompt.contains("`.ralph/agent/scratchpad.md`"),
-            "Default global path should be used"
-        );
-        assert!(
-            prompt.contains("### 0b. SCRATCHPAD"),
-            "SCRATCHPAD section should be present"
-        );
-    }
-
     /// AC11: Disabled scratchpad + first iteration triggers fresh start
     #[test]
     fn test_disabled_scratchpad_is_fresh_start() {
         use crate::config::ScratchpadConfig;
 
-        let yaml = r#"
-hats:
-  tdd_writer:
-    name: "TDD Writer"
-    triggers: ["tdd.start"]
-    publishes: ["test.written"]
-"#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = HatRegistry::from_config(&config);
-        let mut ralph = HatlessRalph::new(
-            "LOOP_COMPLETE",
-            config.core.clone(),
-            &registry,
-            Some("tdd.start".to_string()),
-        );
+        let (mut ralph, _) = configured_ralph(TDD_WRITER, Some("tdd.start"));
         ralph.set_active_scratchpad(ScratchpadConfig {
             enabled: false,
             path: ".ralph/agent/scratchpad.md".to_string(),

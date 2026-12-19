@@ -46,6 +46,7 @@ mod pty_executor;
 pub mod pty_handle;
 mod runtime_env;
 mod stream_handler;
+pub mod text_renderer;
 pub mod tool_preview;
 
 pub use acp_executor::AcpExecutor;

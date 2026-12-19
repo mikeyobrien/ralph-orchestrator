@@ -3,7 +3,6 @@
 //! The `StreamHandler` trait abstracts over how stream events are displayed,
 //! allowing for different output strategies (console, quiet, TUI, etc.).
 
-use ansi_to_tui::IntoText;
 use crossterm::{
     QueueableCommand,
     style::{self, Color},
@@ -13,66 +12,32 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::{
-    borrow::Cow,
     io::{self, Write},
     sync::{Arc, Mutex},
 };
 use termimad::MadSkin;
 
-use crate::tool_preview::{format_tool_result, format_tool_summary};
+use crate::text_renderer::{
+    TextAccumulator, format_error_line, tool_call_line, tool_result_line, truncate,
+};
+use crate::tool_preview::format_tool_summary;
+#[cfg(test)]
+use crate::{
+    text_renderer::{contains_ansi, sanitize_tui_inline_text, text_to_lines},
+    tool_preview::format_tool_result,
+};
 
-/// Detects if text contains ANSI escape sequences.
-///
-/// Checks for the common ANSI escape sequence prefix `\x1b[` (ESC + `[`)
-/// which is used for colors, formatting, and cursor control.
-#[inline]
-pub(crate) fn contains_ansi(text: &str) -> bool {
-    text.contains("\x1b[")
-}
-
-/// Normalizes terminal control characters that commonly break ratatui rendering.
-///
-/// In particular:
-/// - `\r` (carriage return) is used by many CLIs (git, cargo, etc.) to render
-///   progress updates on a single line. When embedded in ratatui content it can
-///   move the cursor and corrupt layout.
-/// - Some other C0 controls (bell, backspace, vertical tab, form feed) can also
-///   cause display corruption or odd glyphs.
-///
-/// We keep `\n` and `\t` intact.
-fn sanitize_tui_block_text(text: &str) -> Cow<'_, str> {
-    let has_cr = text.contains('\r');
-    let has_other_ctrl = text
-        .chars()
-        .any(|c| matches!(c, '\u{0007}' | '\u{0008}' | '\u{000b}' | '\u{000c}'));
-
-    if !has_cr && !has_other_ctrl {
-        return Cow::Borrowed(text);
+/// Bound diagnostic previews by bytes, including the whole code point
+/// when the limit falls inside a UTF-8 sequence.
+pub(crate) fn truncate_stream_line(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
     }
-
-    let mut s = if has_cr {
-        // Normalize CRLF and bare CR to LF.
-        text.replace("\r\n", "\n").replace('\r', "\n")
-    } else {
-        text.to_string()
-    };
-
-    if has_other_ctrl {
-        s.retain(|c| !matches!(c, '\u{0007}' | '\u{0008}' | '\u{000b}' | '\u{000c}'));
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end += 1;
     }
-
-    Cow::Owned(s)
-}
-
-/// Sanitizes text that must stay on a *single* TUI line (tool summaries, errors).
-/// Removes embedded newlines and carriage returns entirely.
-fn sanitize_tui_inline_text(text: &str) -> String {
-    let mut s = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
-
-    // Drop other control characters that can corrupt the terminal.
-    s.retain(|c| !matches!(c, '\u{0007}' | '\u{0008}' | '\u{000b}' | '\u{000c}'));
-
-    s
+    format!("{}...", &s[..end])
 }
 
 /// Session completion result data.
@@ -341,77 +306,6 @@ impl StreamHandler for QuietStreamHandler {
     fn on_complete(&mut self, _: &SessionResult) {}
 }
 
-/// Converts text to styled ratatui Lines, handling both ANSI and markdown.
-///
-/// When text contains ANSI escape sequences (e.g., from CLI tools like Kiro),
-/// uses `ansi_to_tui` to preserve colors and formatting. Otherwise, uses
-/// `termimad` to parse markdown (matching non-TUI mode behavior), then
-/// converts the ANSI output via `ansi_to_tui`.
-///
-/// Using `termimad` ensures parity between TUI and non-TUI modes, as both
-/// use the same markdown processing engine with the same line-breaking rules.
-fn text_to_lines(text: &str) -> Vec<Line<'static>> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-
-    // Ratatui content must not contain control characters like carriage returns.
-    // See sanitize_tui_block_text() for rationale.
-    let text = sanitize_tui_block_text(text);
-    let text = text.as_ref();
-    if text.is_empty() {
-        return Vec::new();
-    }
-
-    // Convert text to ANSI-styled string
-    // - If already contains ANSI: use as-is
-    // - If plain/markdown: process through termimad (matches non-TUI behavior)
-    let ansi_text = if contains_ansi(text) {
-        text.to_string()
-    } else {
-        // Use termimad to process markdown - this matches PrettyStreamHandler behavior
-        // and ensures consistent line-breaking between TUI and non-TUI modes
-        let skin = MadSkin::default();
-        skin.term_text(text).to_string()
-    };
-
-    // Parse ANSI codes to ratatui Text
-    match ansi_text.as_str().into_text() {
-        Ok(parsed_text) => {
-            // Convert Text to owned Lines
-            parsed_text
-                .lines
-                .into_iter()
-                .map(|line| {
-                    let owned_spans: Vec<Span<'static>> = line
-                        .spans
-                        .into_iter()
-                        .map(|span| Span::styled(span.content.into_owned(), span.style))
-                        .collect();
-                    Line::from(owned_spans)
-                })
-                .collect()
-        }
-        Err(_) => {
-            // Fallback: split on newlines and treat as plain text
-            text.split('\n')
-                .map(|line| Line::from(line.to_string()))
-                .collect()
-        }
-    }
-}
-
-/// A content block in the chronological stream.
-///
-/// Used to preserve ordering between text and non-text content (tool calls, errors).
-#[derive(Clone)]
-enum ContentBlock {
-    /// Markdown/ANSI text that was accumulated before being frozen
-    Text(String),
-    /// A single non-text line (tool call, error, completion summary, etc.)
-    NonText(Line<'static>),
-}
-
 /// Renders streaming output as ratatui Lines for TUI display.
 ///
 /// This handler produces output visually equivalent to `PrettyStreamHandler`
@@ -424,10 +318,7 @@ enum ContentBlock {
 /// **Chronological ordering**: When a tool call arrives, the current text buffer
 /// is "frozen" into a content block, preserving the order in which events arrived.
 pub struct TuiStreamHandler {
-    /// Buffer for accumulating current markdown text (not yet frozen)
-    current_text_buffer: String,
-    /// Chronological sequence of content blocks (frozen text + non-text events)
-    blocks: Vec<ContentBlock>,
+    text: TextAccumulator,
     /// Reserved for parity with non-TUI handlers.
     _verbose: bool,
     /// Collected output lines for rendering
@@ -440,12 +331,7 @@ impl TuiStreamHandler {
     /// # Arguments
     /// * `verbose` - If true, shows session summary.
     pub fn new(verbose: bool) -> Self {
-        Self {
-            current_text_buffer: String::new(),
-            blocks: Vec::new(),
-            _verbose: verbose,
-            lines: Arc::new(Mutex::new(Vec::new())),
-        }
+        Self::with_lines(verbose, Arc::new(Mutex::new(Vec::new())))
     }
 
     /// Creates a TUI handler with shared lines storage.
@@ -453,8 +339,7 @@ impl TuiStreamHandler {
     /// Use this to share output lines with the TUI application.
     pub fn with_lines(verbose: bool, lines: Arc<Mutex<Vec<Line<'static>>>>) -> Self {
         Self {
-            current_text_buffer: String::new(),
-            blocks: Vec::new(),
+            text: TextAccumulator::default(),
             _verbose: verbose,
             lines,
         }
@@ -467,118 +352,31 @@ impl TuiStreamHandler {
 
     /// Flushes any buffered markdown text by re-parsing and updating lines.
     pub fn flush_text_buffer(&mut self) {
-        self.update_lines();
+        *self.lines.lock().unwrap() = self.text.render();
     }
 
-    /// Freezes the current text buffer into a content block.
-    ///
-    /// This is called when a non-text event (tool call, error) arrives,
-    /// ensuring that text before the event stays before it in the output.
-    fn freeze_current_text(&mut self) {
-        if !self.current_text_buffer.is_empty() {
-            self.blocks
-                .push(ContentBlock::Text(self.current_text_buffer.clone()));
-            self.current_text_buffer.clear();
-        }
-    }
-
-    /// Re-renders all content blocks and updates the shared lines.
-    ///
-    /// Iterates through frozen blocks in chronological order, then appends
-    /// any current (unfrozen) text buffer content. This preserves the
-    /// interleaved ordering of text and non-text content.
-    fn update_lines(&mut self) {
-        let mut all_lines = Vec::new();
-
-        // Render frozen blocks in chronological order
-        for block in &self.blocks {
-            match block {
-                ContentBlock::Text(text) => {
-                    all_lines.extend(text_to_lines(text));
-                }
-                ContentBlock::NonText(line) => {
-                    all_lines.push(line.clone());
-                }
-            }
-        }
-
-        // Render current (unfrozen) text buffer for real-time updates
-        if !self.current_text_buffer.is_empty() {
-            all_lines.extend(text_to_lines(&self.current_text_buffer));
-        }
-
-        // Note: Long lines are NOT truncated here. The TUI's ContentPane widget
-        // handles soft-wrapping at viewport boundaries, preserving full content.
-
-        // Update shared lines
-        *self.lines.lock().unwrap() = all_lines;
-    }
-
-    /// Adds a non-text line (tool call, error, etc.) and updates display.
-    ///
-    /// First freezes any pending text buffer to preserve chronological order.
     fn add_non_text_line(&mut self, line: Line<'static>) {
-        self.freeze_current_text();
-        self.blocks.push(ContentBlock::NonText(line));
-        self.update_lines();
+        *self.lines.lock().unwrap() = self.text.push_line(line);
     }
 }
 
 impl StreamHandler for TuiStreamHandler {
     fn on_text(&mut self, text: &str) {
-        // Append text to current buffer
-        self.current_text_buffer.push_str(text);
-
-        // Re-parse and update lines on each text chunk
-        // This handles streaming markdown correctly
-        self.update_lines();
+        *self.lines.lock().unwrap() = self.text.push_text(text);
     }
 
     fn on_tool_call(&mut self, name: &str, _id: &str, input: &serde_json::Value) {
-        // Build spans: ⚙️ [ToolName] summary
-        let mut spans = vec![Span::styled(
-            format!("\u{2699} [{}]", name),
-            Style::default().fg(RatatuiColor::Blue),
-        )];
-
-        if let Some(summary) = format_tool_summary(name, input) {
-            let summary = sanitize_tui_inline_text(&summary);
-            spans.push(Span::styled(
-                format!(" {}", summary),
-                Style::default().fg(RatatuiColor::DarkGray),
-            ));
-        }
-
-        self.add_non_text_line(Line::from(spans));
+        self.add_non_text_line(tool_call_line(name, format_tool_summary(name, input)));
     }
 
     fn on_tool_result(&mut self, _id: &str, output: &str) {
-        let display = format_tool_result(output);
-        if display.is_empty() {
-            return;
+        if let Some(line) = tool_result_line(output, false) {
+            self.add_non_text_line(line);
         }
-        let clean = sanitize_tui_inline_text(&display);
-        let line = Line::from(vec![
-            Span::styled("  ↳ ", Style::default().fg(RatatuiColor::DarkGray)),
-            Span::styled("✓ ", Style::default().fg(RatatuiColor::Green)),
-            Span::styled(
-                truncate(&clean, 200),
-                Style::default().fg(RatatuiColor::DarkGray),
-            ),
-        ]);
-        self.add_non_text_line(line);
     }
 
     fn on_error(&mut self, error: &str) {
-        let clean = sanitize_tui_inline_text(error);
-        let line = Line::from(vec![
-            Span::styled("  ↳ ", Style::default().fg(RatatuiColor::DarkGray)),
-            Span::styled(
-                format!("\u{2717} Error: {}", clean),
-                Style::default().fg(RatatuiColor::Red),
-            ),
-        ]);
-        self.add_non_text_line(line);
+        self.add_non_text_line(format_error_line("EXECUTION_ERROR", error));
     }
 
     fn on_complete(&mut self, result: &SessionResult) {
@@ -600,21 +398,38 @@ impl StreamHandler for TuiStreamHandler {
     }
 }
 
-/// Truncates a string to approximately `max_len` characters, adding "..." if truncated.
-///
-/// Uses `char_indices` to find a valid UTF-8 boundary, ensuring we never slice
-/// in the middle of a multi-byte character.
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.chars().count() <= max_len {
-        s.to_string()
-    } else {
-        // Find the byte index of the max_len-th character
-        let byte_idx = s
-            .char_indices()
-            .nth(max_len)
-            .map(|(idx, _)| idx)
-            .unwrap_or(s.len());
-        format!("{}...", &s[..byte_idx])
+/// Recording handler shared by the parser and PTY dispatch tests.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct RecordingHandler {
+    pub(crate) texts: Vec<String>,
+    pub(crate) tool_calls: Vec<(String, String, serde_json::Value)>,
+    pub(crate) tool_results: Vec<(String, String)>,
+    pub(crate) errors: Vec<String>,
+    pub(crate) completions: Vec<SessionResult>,
+}
+
+#[cfg(test)]
+impl StreamHandler for RecordingHandler {
+    fn on_text(&mut self, text: &str) {
+        self.texts.push(text.to_string());
+    }
+
+    fn on_tool_call(&mut self, name: &str, id: &str, input: &serde_json::Value) {
+        self.tool_calls
+            .push((name.to_string(), id.to_string(), input.clone()));
+    }
+
+    fn on_tool_result(&mut self, id: &str, output: &str) {
+        self.tool_results.push((id.to_string(), output.to_string()));
+    }
+
+    fn on_error(&mut self, error: &str) {
+        self.errors.push(error.to_string());
+    }
+
+    fn on_complete(&mut self, result: &SessionResult) {
+        self.completions.push(result.clone());
     }
 }
 

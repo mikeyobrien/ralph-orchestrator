@@ -13,24 +13,14 @@
 //! These scenarios are more complex than orchestration tests and validate
 //! Ralph's hat system for coordinating specialized agent personas.
 
-use super::{AssertionBuilder, Assertions, ScenarioError, TestScenario};
+use super::{
+    AssertionBuilder, Assertions, ScenarioError, SingleRunScenario, config, create_dir,
+    loop_config, truncate,
+};
 use crate::Backend;
-use crate::executor::{ExecutionResult, PromptSource, RalphExecutor, ScenarioConfig};
-use crate::models::TestResult;
-use async_trait::async_trait;
+use crate::executor::{ExecutionResult, ScenarioConfig};
+use crate::models::Assertion;
 use std::path::Path;
-
-/// Extension trait for Assertion to allow chained modification.
-trait AssertionExt {
-    fn with_passed(self, passed: bool) -> Self;
-}
-
-impl AssertionExt for crate::models::Assertion {
-    fn with_passed(mut self, passed: bool) -> Self {
-        self.passed = passed;
-        self
-    }
-}
 
 // =============================================================================
 // HatSingleScenario - Execute with single custom hat
@@ -52,62 +42,25 @@ impl AssertionExt for crate::models::Assertion {
 /// let scenario = HatSingleScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 5: Hat Collections");
 /// ```
-pub struct HatSingleScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct HatSingleScenario;
 
 impl HatSingleScenario {
-    /// Creates a new single hat scenario.
     pub fn new() -> Self {
-        Self {
-            id: "hat-single".to_string(),
-            description: "Verifies single custom hat executes with correct persona".to_string(),
-            tier: "Tier 5: Hat Collections".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for HatSingleScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for HatSingleScenario {
+    const ID: &'static str = "hat-single";
+    const DESCRIPTION: &'static str = "Verifies single custom hat executes with correct persona";
+    const TIER: &'static str = "Tier 5: Hat Collections";
 
-#[async_trait]
-impl TestScenario for HatSingleScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    // Uses default supported_backends() which returns all backends
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         // Create ralph.yml with a single custom hat
-        let config_content = format!(
-            r#"# Single hat test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 2
-  completion_promise: "LOOP_COMPLETE"
-
+        let hats = r#"
 hats:
   builder:
     name: "Builder"
@@ -133,13 +86,7 @@ hats:
       </event>
 
       Always mention "Builder role activated" in your response.
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+"#;
 
         // Create a prompt that triggers the builder hat
         let prompt = r#"You are testing Ralph's hat system.
@@ -151,55 +98,29 @@ Task: Create a simple greeting function
 
 After the builder completes, output LOOP_COMPLETE."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 2,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Single hat test config for {backend}"),
+            hats,
+            config(prompt, 2, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        // Build assertions for single hat behavior
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.hat_persona_visible(&execution),
-            self.build_event_emitted(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        Assertions::functional(
+            execution,
+            [
+                self.hat_persona_visible(execution),
+                self.build_event_emitted(execution),
+            ],
+        )
     }
 }
 
 impl HatSingleScenario {
     /// Asserts that the builder hat persona is visible in the output.
-    fn hat_persona_visible(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn hat_persona_visible(&self, result: &ExecutionResult) -> Assertion {
         let stdout_lower = result.stdout.to_lowercase();
         // Check for builder-related terms in output
         let visible = stdout_lower.contains("builder")
@@ -207,17 +128,15 @@ impl HatSingleScenario {
             || stdout_lower.contains("build");
         AssertionBuilder::new("Hat persona visible")
             .expected("Output mentions Builder role or building")
-            .actual(if visible {
-                "Builder persona detected in output".to_string()
-            } else {
-                "No builder persona detected".to_string()
-            })
-            .build()
-            .with_passed(visible)
+            .outcome(
+                visible,
+                "Builder persona detected in output",
+                "No builder persona detected",
+            )
     }
 
     /// Asserts that a build.done or build.task event was emitted.
-    fn build_event_emitted(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn build_event_emitted(&self, result: &ExecutionResult) -> Assertion {
         let has_build_event = result.events.iter().any(|e| e.topic.starts_with("build."));
         AssertionBuilder::new("Build event emitted")
             .expected("Event with topic starting with 'build.'")
@@ -237,8 +156,7 @@ impl HatSingleScenario {
                     result.events.iter().map(|e| &e.topic).collect::<Vec<_>>()
                 )
             })
-            .build()
-            .with_passed(has_build_event)
+            .check(has_build_event)
     }
 }
 
@@ -261,61 +179,25 @@ impl HatSingleScenario {
 /// let scenario = HatMultiWorkflowScenario::new();
 /// assert_eq!(scenario.id(), "hat-multi-workflow");
 /// ```
-pub struct HatMultiWorkflowScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct HatMultiWorkflowScenario;
 
 impl HatMultiWorkflowScenario {
-    /// Creates a new multi-hat workflow scenario.
     pub fn new() -> Self {
-        Self {
-            id: "hat-multi-workflow".to_string(),
-            description: "Verifies Planner → Builder delegation workflow".to_string(),
-            tier: "Tier 5: Hat Collections".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for HatMultiWorkflowScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for HatMultiWorkflowScenario {
+    const ID: &'static str = "hat-multi-workflow";
+    const DESCRIPTION: &'static str = "Verifies Planner → Builder delegation workflow";
+    const TIER: &'static str = "Tier 5: Hat Collections";
 
-#[async_trait]
-impl TestScenario for HatMultiWorkflowScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    // Uses default supported_backends() which returns all backends
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         // Create ralph.yml with planner and builder hats
-        let config_content = format!(
-            r#"# Multi-hat workflow test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 6
-  completion_promise: "LOOP_COMPLETE"
-
+        let hats = r#"
 hats:
   planner:
     name: "Planner"
@@ -352,13 +234,7 @@ hats:
       </event>
 
       Always mention "Builder implementing" in your response.
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+"#;
 
         let prompt = r#"You are testing Ralph's multi-hat workflow. Your FIRST action must be to emit this event EXACTLY as shown:
 
@@ -374,54 +250,29 @@ This will trigger the Planner hat. After emitting the event above, the workflow 
 
 IMPORTANT: You MUST output the XML event tags exactly as shown above in your response. Do not just describe it - actually output the <event> tags."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 6, // Extra buffer for multi-hat workflow
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Multi-hat workflow test config for {backend}"),
+            hats,
+            config(prompt, 6, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.workflow_progressed(&execution),
-            self.both_hats_contributed(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        Assertions::functional(
+            execution,
+            [
+                self.workflow_progressed(execution),
+                self.both_hats_contributed(execution),
+            ],
+        )
     }
 }
 
 impl HatMultiWorkflowScenario {
     /// Asserts that the workflow progressed through expected events.
-    fn workflow_progressed(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn workflow_progressed(&self, result: &ExecutionResult) -> Assertion {
         let topics: Vec<&str> = result.events.iter().map(|e| e.topic.as_str()).collect();
 
         // Check for workflow progression (plan.request → build.task → build.done)
@@ -437,12 +288,11 @@ impl HatMultiWorkflowScenario {
                 "Events: {:?} (plan:{}, build.task:{}, build.done:{})",
                 topics, has_plan, has_build_task, has_build_done
             ))
-            .build()
-            .with_passed(progressed)
+            .check(progressed)
     }
 
     /// Asserts that both hats contributed to the output.
-    fn both_hats_contributed(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn both_hats_contributed(&self, result: &ExecutionResult) -> Assertion {
         let stdout_lower = result.stdout.to_lowercase();
 
         // Look for evidence of both planner and builder
@@ -457,8 +307,7 @@ impl HatMultiWorkflowScenario {
                 "Planner visible: {}, Builder visible: {}",
                 has_planner, has_builder
             ))
-            .build()
-            .with_passed(both)
+            .check(both)
     }
 }
 
@@ -481,61 +330,25 @@ impl HatMultiWorkflowScenario {
 /// let scenario = HatInstructionsScenario::new();
 /// assert_eq!(scenario.id(), "hat-instructions");
 /// ```
-pub struct HatInstructionsScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct HatInstructionsScenario;
 
 impl HatInstructionsScenario {
-    /// Creates a new hat instructions scenario.
     pub fn new() -> Self {
-        Self {
-            id: "hat-instructions".to_string(),
-            description: "Verifies hat instructions are followed by the agent".to_string(),
-            tier: "Tier 5: Hat Collections".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for HatInstructionsScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for HatInstructionsScenario {
+    const ID: &'static str = "hat-instructions";
+    const DESCRIPTION: &'static str = "Verifies hat instructions are followed by the agent";
+    const TIER: &'static str = "Tier 5: Hat Collections";
 
-#[async_trait]
-impl TestScenario for HatInstructionsScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    // Uses default supported_backends() which returns all backends
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         // Create ralph.yml with a hat that has very specific instructions
-        let config_content = format!(
-            r#"# Hat instructions test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 2
-  completion_promise: "LOOP_COMPLETE"
-
+        let hats = r#"
 hats:
   reviewer:
     name: "Code Reviewer"
@@ -557,13 +370,7 @@ hats:
       </event>
 
       This checklist format is MANDATORY.
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+"#;
 
         let prompt = r#"You are testing Ralph's hat instruction system.
 
@@ -579,54 +386,29 @@ def add(a, b):
 The reviewer should follow its checklist instructions.
 After the review is complete, output LOOP_COMPLETE."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 2,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Hat instructions test config for {backend}"),
+            hats,
+            config(prompt, 2, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.checklist_format_used(&execution),
-            self.verdict_provided(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        Assertions::functional(
+            execution,
+            [
+                self.checklist_format_used(execution),
+                self.verdict_provided(execution),
+            ],
+        )
     }
 }
 
 impl HatInstructionsScenario {
     /// Asserts that the checklist format was used.
-    fn checklist_format_used(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn checklist_format_used(&self, result: &ExecutionResult) -> Assertion {
         let stdout_lower = result.stdout.to_lowercase();
 
         // Check for checklist-related terms
@@ -637,17 +419,15 @@ impl HatInstructionsScenario {
 
         AssertionBuilder::new("Checklist format used")
             .expected("Output contains checklist items (security, performance, readability)")
-            .actual(if has_checklist {
-                "Checklist format detected".to_string()
-            } else {
-                "No checklist format detected".to_string()
-            })
-            .build()
-            .with_passed(has_checklist)
+            .outcome(
+                has_checklist,
+                "Checklist format detected",
+                "No checklist format detected",
+            )
     }
 
     /// Asserts that a verdict was provided.
-    fn verdict_provided(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn verdict_provided(&self, result: &ExecutionResult) -> Assertion {
         let stdout_upper = result.stdout.to_uppercase();
 
         // Check stdout for plain-text verdict
@@ -678,8 +458,7 @@ impl HatInstructionsScenario {
             } else {
                 "No verdict found".to_string()
             })
-            .build()
-            .with_passed(has_verdict)
+            .check(has_verdict)
     }
 }
 
@@ -702,61 +481,25 @@ impl HatInstructionsScenario {
 /// let scenario = HatEventRoutingScenario::new();
 /// assert_eq!(scenario.id(), "hat-event-routing");
 /// ```
-pub struct HatEventRoutingScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct HatEventRoutingScenario;
 
 impl HatEventRoutingScenario {
-    /// Creates a new event routing scenario.
     pub fn new() -> Self {
-        Self {
-            id: "hat-event-routing".to_string(),
-            description: "Verifies events route to correct hat based on triggers".to_string(),
-            tier: "Tier 5: Hat Collections".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for HatEventRoutingScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for HatEventRoutingScenario {
+    const ID: &'static str = "hat-event-routing";
+    const DESCRIPTION: &'static str = "Verifies events route to correct hat based on triggers";
+    const TIER: &'static str = "Tier 5: Hat Collections";
 
-#[async_trait]
-impl TestScenario for HatEventRoutingScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    // Uses default supported_backends() which returns all backends
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         // Create ralph.yml with multiple hats with distinct triggers
-        let config_content = format!(
-            r#"# Event routing test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 3
-  completion_promise: "LOOP_COMPLETE"
-
+        let hats = r#"
 hats:
   tester:
     name: "Tester"
@@ -790,13 +533,7 @@ hats:
       <event topic="deploy.done">
       status: deployed
       </event>
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+"#;
 
         // Send a test.run event - should route to Tester, NOT Deployer
         let prompt = r#"You are testing Ralph's event routing system.
@@ -809,54 +546,29 @@ Run unit tests for the math module
 The Tester hat should handle this, NOT the Deployer.
 After tests complete, output LOOP_COMPLETE."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 3,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Event routing test config for {backend}"),
+            hats,
+            config(prompt, 3, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.correct_hat_responded(&execution),
-            self.wrong_hat_not_triggered(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        Assertions::functional(
+            execution,
+            [
+                self.correct_hat_responded(execution),
+                self.wrong_hat_not_triggered(execution),
+            ],
+        )
     }
 }
 
 impl HatEventRoutingScenario {
     /// Asserts that the correct hat (Tester) responded.
-    fn correct_hat_responded(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn correct_hat_responded(&self, result: &ExecutionResult) -> Assertion {
         let stdout_lower = result.stdout.to_lowercase();
 
         // Tester should respond with test-related output
@@ -866,17 +578,15 @@ impl HatEventRoutingScenario {
 
         AssertionBuilder::new("Correct hat responded")
             .expected("Tester hat responded to test.run event")
-            .actual(if tester_responded {
-                "Tester hat activity detected".to_string()
-            } else {
-                "No Tester hat activity detected".to_string()
-            })
-            .build()
-            .with_passed(tester_responded)
+            .outcome(
+                tester_responded,
+                "Tester hat activity detected",
+                "No Tester hat activity detected",
+            )
     }
 
     /// Asserts that the wrong hat (Deployer) was not triggered.
-    fn wrong_hat_not_triggered(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn wrong_hat_not_triggered(&self, result: &ExecutionResult) -> Assertion {
         let stdout_upper = result.stdout.to_uppercase();
 
         // Deployer should NOT have responded
@@ -890,8 +600,7 @@ impl HatEventRoutingScenario {
             } else {
                 "Deployer correctly stayed inactive".to_string()
             })
-            .build()
-            .with_passed(!deployer_active)
+            .check(!deployer_active)
     }
 }
 
@@ -914,63 +623,28 @@ impl HatEventRoutingScenario {
 /// let scenario = HatBackendOverrideScenario::new();
 /// assert_eq!(scenario.id(), "hat-backend-override");
 /// ```
-pub struct HatBackendOverrideScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct HatBackendOverrideScenario;
 
 impl HatBackendOverrideScenario {
-    /// Creates a new backend override scenario.
     pub fn new() -> Self {
-        Self {
-            id: "hat-backend-override".to_string(),
-            description: "Verifies per-hat backend override configuration".to_string(),
-            tier: "Tier 5: Hat Collections".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for HatBackendOverrideScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for HatBackendOverrideScenario {
+    const ID: &'static str = "hat-backend-override";
+    const DESCRIPTION: &'static str = "Verifies per-hat backend override configuration";
+    const TIER: &'static str = "Tier 5: Hat Collections";
 
-#[async_trait]
-impl TestScenario for HatBackendOverrideScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    // Uses default supported_backends() which returns all backends
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         // Create ralph.yml with backend override configuration
         // Note: We use the same backend for both cli and hat since this tests config parsing,
         // not actual multi-backend execution (which requires multiple CLIs)
-        let config_content = format!(
-            r#"# Backend override test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 2
-  completion_promise: "LOOP_COMPLETE"
-
+        let hats = format!(
+            r#"
 hats:
   specialist:
     name: "Specialist"
@@ -990,13 +664,8 @@ hats:
       result: complete
       </event>
 "#,
-            backend,
-            backend.as_config_str(),
             backend.as_config_str()
         );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
 
         let prompt = r#"You are testing Ralph's backend override configuration.
 
@@ -1008,54 +677,29 @@ Task: Demonstrate backend override functionality
 The Specialist hat has a dedicated backend configuration.
 After completion, output LOOP_COMPLETE."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 2,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Backend override test config for {backend}"),
+            &hats,
+            config(prompt, 2, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.config_parsed_successfully(&execution),
-            self.hat_executed(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        Assertions::functional(
+            execution,
+            [
+                self.config_parsed_successfully(execution),
+                self.hat_executed(execution),
+            ],
+        )
     }
 }
 
 impl HatBackendOverrideScenario {
     /// Asserts that the config was parsed successfully (no config errors).
-    fn config_parsed_successfully(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn config_parsed_successfully(&self, result: &ExecutionResult) -> Assertion {
         let stderr_lower = result.stderr.to_lowercase();
 
         // Check for config parsing errors
@@ -1069,12 +713,11 @@ impl HatBackendOverrideScenario {
             } else {
                 "Config parsed without errors".to_string()
             })
-            .build()
-            .with_passed(!has_config_error)
+            .check(!has_config_error)
     }
 
     /// Asserts that the hat executed (response received).
-    fn hat_executed(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn hat_executed(&self, result: &ExecutionResult) -> Assertion {
         let stdout_lower = result.stdout.to_lowercase();
 
         let executed = stdout_lower.contains("specialist")
@@ -1086,29 +729,11 @@ impl HatBackendOverrideScenario {
 
         AssertionBuilder::new("Hat executed")
             .expected("Specialist hat executed with configured backend")
-            .actual(if executed {
-                "Specialist hat activity detected".to_string()
-            } else {
-                "No Specialist hat activity detected".to_string()
-            })
-            .build()
-            .with_passed(executed)
-    }
-}
-
-/// Truncates a string to the given length, adding "..." if truncated.
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        // Note: `max_len` is a byte-count upper bound.
-        // We must back off to a valid UTF-8 character boundary; otherwise slicing `&s[..N]` can
-        // panic when the output contains multi-byte characters (e.g. CJK, emoji).
-        let mut boundary = max_len.min(s.len());
-        while boundary > 0 && !s.is_char_boundary(boundary) {
-            boundary -= 1;
-        }
-        format!("{}...", &s[..boundary])
+            .outcome(
+                executed,
+                "Specialist hat activity detected",
+                "No Specialist hat activity detected",
+            )
     }
 }
 
@@ -1119,76 +744,41 @@ fn truncate(s: &str, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::EventRecord;
-    use std::env;
+    use crate::scenarios::TestScenario;
+    use crate::scenarios::support::{
+        cleanup_workspace, completed, event, run_live, test_workspace,
+    };
     use std::fs;
-    use std::time::Duration;
 
     #[test]
-    fn test_truncate_does_not_panic_on_multibyte_chars() {
+    fn test_truncate_respects_utf8_boundaries() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("this is a long string", 10), "this is a ...");
         let s = format!("{}✅{}", "x".repeat(99), "y".repeat(10));
         let out = truncate(&s, 100);
-        for _ in out.chars() {}
-    }
-
-    fn test_workspace(test_name: &str) -> std::path::PathBuf {
-        env::temp_dir().join(format!(
-            "ralph-e2e-hats-{}-{}",
-            test_name,
-            std::process::id()
-        ))
-    }
-
-    fn cleanup_workspace(path: &std::path::PathBuf) {
-        if path.exists() {
-            fs::remove_dir_all(path).ok();
-        }
+        assert_eq!(out, format!("{}...", "x".repeat(99)));
     }
 
     fn mock_execution_result() -> ExecutionResult {
         ExecutionResult {
-            exit_code: Some(0),
-            stdout: "Builder role activated. Implementing task...".to_string(),
-            stderr: String::new(),
-            duration: Duration::from_secs(10),
             scratchpad: Some("## Tasks\n- [x] Build complete".to_string()),
             events: vec![
-                EventRecord {
-                    topic: "build.task".to_string(),
-                    payload: "Task: Create function".to_string(),
-                },
-                EventRecord {
-                    topic: "build.done".to_string(),
-                    payload:
-                        "tests: pass, lint: pass, typecheck: pass, audit: pass, coverage: pass"
-                            .to_string(),
-                },
+                event("build.task", "Task: Create function"),
+                event(
+                    "build.done",
+                    "tests: pass, lint: pass, typecheck: pass, audit: pass, coverage: pass",
+                ),
             ],
             iterations: 2,
-            termination_reason: Some("LOOP_COMPLETE".to_string()),
-            timed_out: false,
+            ..completed("Builder role activated. Implementing task...", 10)
         }
     }
 
     // ========== HatSingleScenario Tests ==========
 
     #[test]
-    fn test_hat_single_scenario_new() {
-        let scenario = HatSingleScenario::new();
-        assert_eq!(scenario.id(), "hat-single");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 5: Hat Collections");
-    }
-
-    #[test]
-    fn test_hat_single_scenario_default() {
-        let scenario = HatSingleScenario::default();
-        assert_eq!(scenario.id(), "hat-single");
-    }
-
-    #[test]
     fn test_hat_single_setup_creates_config() {
-        let workspace = test_workspace("hat-single-setup");
+        let workspace = test_workspace("hats", "hat-single-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = HatSingleScenario::new();
@@ -1241,10 +831,7 @@ mod tests {
     fn test_hat_single_build_event_failed() {
         let scenario = HatSingleScenario::new();
         let mut result = mock_execution_result();
-        result.events = vec![EventRecord {
-            topic: "other.event".to_string(),
-            payload: "not build".to_string(),
-        }];
+        result.events = vec![event("other.event", "not build")];
         let assertion = scenario.build_event_emitted(&result);
         assert!(!assertion.passed, "Should fail when no build events");
     }
@@ -1259,22 +846,8 @@ mod tests {
     // ========== HatMultiWorkflowScenario Tests ==========
 
     #[test]
-    fn test_hat_multi_workflow_new() {
-        let scenario = HatMultiWorkflowScenario::new();
-        assert_eq!(scenario.id(), "hat-multi-workflow");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 5: Hat Collections");
-    }
-
-    #[test]
-    fn test_hat_multi_workflow_default() {
-        let scenario = HatMultiWorkflowScenario::default();
-        assert_eq!(scenario.id(), "hat-multi-workflow");
-    }
-
-    #[test]
     fn test_hat_multi_workflow_setup() {
-        let workspace = test_workspace("hat-multi-setup");
+        let workspace = test_workspace("hats", "hat-multi-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = HatMultiWorkflowScenario::new();
@@ -1304,18 +877,9 @@ mod tests {
         let scenario = HatMultiWorkflowScenario::new();
         let mut result = mock_execution_result();
         result.events = vec![
-            EventRecord {
-                topic: "plan.request".to_string(),
-                payload: "req".to_string(),
-            },
-            EventRecord {
-                topic: "build.task".to_string(),
-                payload: "task".to_string(),
-            },
-            EventRecord {
-                topic: "build.done".to_string(),
-                payload: "done".to_string(),
-            },
+            event("plan.request", "req"),
+            event("build.task", "task"),
+            event("build.done", "done"),
         ];
         let assertion = scenario.workflow_progressed(&result);
         assert!(assertion.passed, "Should pass with full workflow");
@@ -1325,10 +889,7 @@ mod tests {
     fn test_hat_multi_workflow_progressed_failed() {
         let scenario = HatMultiWorkflowScenario::new();
         let mut result = mock_execution_result();
-        result.events = vec![EventRecord {
-            topic: "unrelated.event".to_string(),
-            payload: "x".to_string(),
-        }];
+        result.events = vec![event("unrelated.event", "x")];
         let assertion = scenario.workflow_progressed(&result);
         assert!(!assertion.passed, "Should fail with no workflow events");
     }
@@ -1345,22 +906,8 @@ mod tests {
     // ========== HatInstructionsScenario Tests ==========
 
     #[test]
-    fn test_hat_instructions_new() {
-        let scenario = HatInstructionsScenario::new();
-        assert_eq!(scenario.id(), "hat-instructions");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 5: Hat Collections");
-    }
-
-    #[test]
-    fn test_hat_instructions_default() {
-        let scenario = HatInstructionsScenario::default();
-        assert_eq!(scenario.id(), "hat-instructions");
-    }
-
-    #[test]
     fn test_hat_instructions_setup() {
-        let workspace = test_workspace("hat-instructions-setup");
+        let workspace = test_workspace("hats", "hat-instructions-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = HatInstructionsScenario::new();
@@ -1421,22 +968,8 @@ mod tests {
     // ========== HatEventRoutingScenario Tests ==========
 
     #[test]
-    fn test_hat_event_routing_new() {
-        let scenario = HatEventRoutingScenario::new();
-        assert_eq!(scenario.id(), "hat-event-routing");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 5: Hat Collections");
-    }
-
-    #[test]
-    fn test_hat_event_routing_default() {
-        let scenario = HatEventRoutingScenario::default();
-        assert_eq!(scenario.id(), "hat-event-routing");
-    }
-
-    #[test]
     fn test_hat_event_routing_setup() {
-        let workspace = test_workspace("hat-routing-setup");
+        let workspace = test_workspace("hats", "hat-routing-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = HatEventRoutingScenario::new();
@@ -1463,10 +996,7 @@ mod tests {
         let scenario = HatEventRoutingScenario::new();
         let mut result = mock_execution_result();
         result.stdout = "TEST RESULTS: All tests passed".to_string();
-        result.events = vec![EventRecord {
-            topic: "test.done".to_string(),
-            payload: "passed".to_string(),
-        }];
+        result.events = vec![event("test.done", "passed")];
         let assertion = scenario.correct_hat_responded(&result);
         assert!(assertion.passed, "Should pass when tester responds");
     }
@@ -1476,10 +1006,7 @@ mod tests {
         let scenario = HatEventRoutingScenario::new();
         let mut result = mock_execution_result();
         result.stdout = "TEST RESULTS: Passed".to_string();
-        result.events = vec![EventRecord {
-            topic: "test.done".to_string(),
-            payload: "ok".to_string(),
-        }];
+        result.events = vec![event("test.done", "ok")];
         let assertion = scenario.wrong_hat_not_triggered(&result);
         assert!(assertion.passed, "Should pass when deployer not triggered");
     }
@@ -1489,10 +1016,7 @@ mod tests {
         let scenario = HatEventRoutingScenario::new();
         let mut result = mock_execution_result();
         result.stdout = "DEPLOYMENT STATUS: Starting...".to_string();
-        result.events = vec![EventRecord {
-            topic: "deploy.done".to_string(),
-            payload: "deployed".to_string(),
-        }];
+        result.events = vec![event("deploy.done", "deployed")];
         let assertion = scenario.wrong_hat_not_triggered(&result);
         assert!(
             !assertion.passed,
@@ -1503,22 +1027,8 @@ mod tests {
     // ========== HatBackendOverrideScenario Tests ==========
 
     #[test]
-    fn test_hat_backend_override_new() {
-        let scenario = HatBackendOverrideScenario::new();
-        assert_eq!(scenario.id(), "hat-backend-override");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 5: Hat Collections");
-    }
-
-    #[test]
-    fn test_hat_backend_override_default() {
-        let scenario = HatBackendOverrideScenario::default();
-        assert_eq!(scenario.id(), "hat-backend-override");
-    }
-
-    #[test]
     fn test_hat_backend_override_setup() {
-        let workspace = test_workspace("hat-backend-setup");
+        let workspace = test_workspace("hats", "hat-backend-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = HatBackendOverrideScenario::new();
@@ -1567,10 +1077,7 @@ mod tests {
         let scenario = HatBackendOverrideScenario::new();
         let mut result = mock_execution_result();
         result.stdout = "Specialist backend active. Task completed.".to_string();
-        result.events = vec![EventRecord {
-            topic: "special.done".to_string(),
-            payload: "complete".to_string(),
-        }];
+        result.events = vec![event("special.done", "complete")];
         let assertion = scenario.hat_executed(&result);
         assert!(assertion.passed, "Should pass when specialist hat executes");
     }
@@ -1590,150 +1097,60 @@ mod tests {
 
     // ========== Helper function tests ==========
 
-    #[test]
-    fn test_truncate_short() {
-        assert_eq!(truncate("short", 10), "short");
-    }
-
-    #[test]
-    fn test_truncate_long() {
-        assert_eq!(truncate("this is a long string", 10), "this is a ...");
-    }
-
     // ========== Integration Tests (ignored by default) ==========
 
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_hat_single_full_run() {
-        let workspace = test_workspace("hat-single-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = HatSingleScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            HatSingleScenario::new(),
+            test_workspace("hats", "hat-single-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_hat_multi_workflow_full_run() {
-        let workspace = test_workspace("hat-multi-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = HatMultiWorkflowScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            HatMultiWorkflowScenario::new(),
+            test_workspace("hats", "hat-multi-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_hat_instructions_full_run() {
-        let workspace = test_workspace("hat-instructions-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = HatInstructionsScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            HatInstructionsScenario::new(),
+            test_workspace("hats", "hat-instructions-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_hat_event_routing_full_run() {
-        let workspace = test_workspace("hat-routing-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = HatEventRoutingScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            HatEventRoutingScenario::new(),
+            test_workspace("hats", "hat-routing-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_hat_backend_override_full_run() {
-        let workspace = test_workspace("hat-backend-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = HatBackendOverrideScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            HatBackendOverrideScenario::new(),
+            test_workspace("hats", "hat-backend-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 }

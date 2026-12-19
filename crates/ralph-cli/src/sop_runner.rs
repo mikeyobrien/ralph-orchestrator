@@ -391,8 +391,13 @@ mod tests {
 
     #[test]
     fn test_resolve_backend_from_flag() {
-        let backend = resolve_backend(Some("claude"), None, None).expect("backend");
-        assert_eq!(backend, "claude");
+        // kiro-acp resolves here even though interactive execution uses kiro-cli chat.
+        for name in ["claude", "kiro-acp", "omp"] {
+            assert_eq!(
+                resolve_backend(Some(name), None, None).expect("backend"),
+                name
+            );
+        }
     }
 
     #[test]
@@ -407,27 +412,14 @@ mod tests {
 
     #[test]
     fn test_resolve_backend_from_config_file() {
-        let config = RalphConfig::parse_yaml("cli:\n  backend: gemini\n").expect("parse config");
         let config_path = std::path::PathBuf::from("ralph.yml");
-        let backend = resolve_backend(None, Some(&config), Some(&config_path)).expect("backend");
-        assert_eq!(backend, "gemini");
-    }
-
-    /// `ralph plan --backend kiro-acp` must not fail validation. The runner
-    /// transparently falls back to `kiro-cli chat` (see `run_sop`) because the
-    /// ACP protocol has no interactive TUI.
-    #[test]
-    fn test_resolve_backend_accepts_kiro_acp_flag() {
-        let backend = resolve_backend(Some("kiro-acp"), None, None).expect("backend");
-        assert_eq!(backend, "kiro-acp");
-    }
-
-    /// `ralph plan --backend omp` must resolve to the omp backend (AC1). The
-    /// interactive spawn itself is exercised below.
-    #[test]
-    fn test_resolve_backend_accepts_omp_flag() {
-        let backend = resolve_backend(Some("omp"), None, None).expect("backend");
-        assert_eq!(backend, "omp");
+        for name in ["gemini", "kiro-acp"] {
+            let config = RalphConfig::parse_yaml(&format!("cli:\n  backend: {name}\n"))
+                .expect("parse config");
+            let backend =
+                resolve_backend(None, Some(&config), Some(&config_path)).expect("backend");
+            assert_eq!(backend, name);
+        }
     }
 
     /// AC4: `ralph plan --backend omp` (and interactive code-task generation)
@@ -453,14 +445,6 @@ mod tests {
         assert!(!args.contains(&"--mode".to_string()));
         assert!(!args.contains(&"json".to_string()));
         assert!(!args.contains(&"--auto-approve".to_string()));
-    }
-
-    #[test]
-    fn test_resolve_backend_accepts_kiro_acp_from_config() {
-        let config = RalphConfig::parse_yaml("cli:\n  backend: kiro-acp\n").expect("parse config");
-        let config_path = std::path::PathBuf::from("ralph.yml");
-        let backend = resolve_backend(None, Some(&config), Some(&config_path)).expect("backend");
-        assert_eq!(backend, "kiro-acp");
     }
 
     #[test]

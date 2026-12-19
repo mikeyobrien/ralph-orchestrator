@@ -12,29 +12,20 @@ use serde::{Deserialize, Serialize};
 
 /// Configuration for loop naming.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LoopNamingConfig {
     /// Naming format: "human-readable" or "timestamp".
-    #[serde(default = "default_format")]
     pub format: String,
 
     /// Maximum length for generated names.
-    #[serde(default = "default_max_length")]
     pub max_length: usize,
-}
-
-fn default_format() -> String {
-    "human-readable".to_string()
-}
-
-fn default_max_length() -> usize {
-    50
 }
 
 impl Default for LoopNamingConfig {
     fn default() -> Self {
         Self {
-            format: default_format(),
-            max_length: default_max_length(),
+            format: "human-readable".to_string(),
+            max_length: 50,
         }
     }
 }
@@ -60,21 +51,7 @@ impl LoopNameGenerator {
     /// Returns a name in the format: `keywords-adjective-noun`
     /// For example: `fix-header-swift-peacock`
     pub fn generate(&self, prompt: &str) -> String {
-        if self.config.format == "timestamp" {
-            return generate_timestamp_id();
-        }
-
-        let keywords = self.extract_keywords(prompt);
-        let suffix = self.generate_suffix();
-
-        let keyword_part = if keywords.is_empty() {
-            "loop".to_string()
-        } else {
-            keywords.join("-")
-        };
-
-        let name = format!("{}-{}", keyword_part, suffix);
-        self.truncate_to_max_length(&name)
+        self.generate_unique(prompt, |_| false)
     }
 
     /// Generate a unique name, using `exists` to check for collisions.
@@ -136,39 +113,33 @@ impl LoopNameGenerator {
 
     /// Extract keywords from a prompt.
     fn extract_keywords(&self, prompt: &str) -> Vec<String> {
-        let words: Vec<&str> = prompt
+        // Prioritize verbs (even repeated ones), then distinct significant words.
+        let mut verbs = Vec::new();
+        let mut others = Vec::new();
+        for word in prompt
             .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        let mut keywords = Vec::new();
-
-        // Prioritize action verbs
-        for word in &words {
-            let lower = word.to_lowercase();
-            if ACTION_VERBS.contains(&lower.as_str()) && keywords.len() < 3 {
-                keywords.push(lower);
-            }
-        }
-
-        // Then add other significant words
-        for word in &words {
-            let lower = word.to_lowercase();
-            if !STOP_WORDS.contains(&lower.as_str())
-                && !keywords.contains(&lower)
-                && keywords.len() < 3
-                && lower.len() >= 2
+            .map(str::to_lowercase)
+        {
+            if ACTION_VERBS.contains(&word.as_str()) {
+                verbs.push(word);
+                if verbs.len() == 3 {
+                    break;
+                }
+            } else if others.len() < 3
+                && word.len() >= 2
+                && !STOP_WORDS.contains(&word.as_str())
+                && !others.contains(&word)
             {
-                keywords.push(lower);
+                others.push(word);
             }
         }
 
-        // Sanitize each keyword
-        keywords
+        verbs
             .into_iter()
-            .map(|w| sanitize_for_git(&w))
-            .filter(|w| !w.is_empty())
+            .chain(others)
             .take(3)
+            .map(|word| sanitize_for_git(&word))
+            .filter(|word| !word.is_empty())
             .collect()
     }
 
@@ -236,32 +207,20 @@ fn generate_timestamp_id() -> String {
 
 /// Sanitize text for git branch/worktree names.
 pub fn sanitize_for_git(text: &str) -> String {
-    let result: String = text
-        .to_lowercase()
-        .replace([' ', '_'], "-")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .collect();
-
-    // Collapse multiple hyphens
-    let mut prev_hyphen = false;
-    let result: String = result
-        .chars()
-        .filter(|c| {
-            if *c == '-' {
-                if prev_hyphen {
-                    return false;
-                }
-                prev_hyphen = true;
-            } else {
-                prev_hyphen = false;
+    let mut name = String::new();
+    let mut separator = false;
+    for c in text.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            if separator && !name.is_empty() {
+                name.push('-');
             }
-            true
-        })
-        .collect();
-
-    // Trim leading/trailing hyphens
-    result.trim_matches('-').to_string()
+            name.push(c);
+            separator = false;
+        } else if matches!(c, '-' | ' ' | '_') {
+            separator = true;
+        }
+    }
+    name
 }
 
 /// Action verbs to prioritize in keyword extraction.

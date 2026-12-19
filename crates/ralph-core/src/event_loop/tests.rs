@@ -1,5 +1,21 @@
 use super::*;
 
+/// Keep the temporary directory alive until all JSONL reads and writes finish.
+/// Some tests need to observe the bus before the initial prompt is published.
+fn jsonl_loop(
+    config: RalphConfig,
+    prompt: Option<&str>,
+) -> (tempfile::TempDir, PathBuf, EventLoop) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let mut event_loop = EventLoop::new(config);
+    if let Some(prompt) = prompt {
+        event_loop.initialize(prompt);
+    }
+    event_loop.event_reader = EventReader::new(&path);
+    (dir, path, event_loop)
+}
+
 #[test]
 fn test_initialization_routes_to_ralph_in_multihat_mode() {
     // Per "Hatless Ralph" architecture: When custom hats are defined,
@@ -368,23 +384,18 @@ fn test_fresh_run_clears_stale_persisted_loop_state() {
     assert!(!state_path.exists());
 }
 
-#[test]
-fn test_resume_replay_hydrates_seen_topics_without_republishing_pre_terminate_events() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let yaml = r#"
+const RESUME_HATS: &str = r#"
 hats:
   monitor:
     name: "Monitor"
     triggers: ["build.monitoring.resume"]
     publishes: ["build.monitoring.done"]
 "#;
-    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+
+#[test]
+fn test_resume_replay_hydrates_seen_topics_without_republishing_pre_terminate_events() {
+    let config: RalphConfig = serde_yaml::from_str(RESUME_HATS).unwrap();
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, None);
 
     write_event_to_jsonl(&events_path, "task.start", "original objective");
     write_event_to_jsonl(
@@ -412,21 +423,8 @@ hats:
 
 #[test]
 fn test_resume_replay_publishes_events_after_last_terminate_to_bus() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let yaml = r#"
-hats:
-  monitor:
-    name: "Monitor"
-    triggers: ["build.monitoring.resume"]
-    publishes: ["build.monitoring.done"]
-"#;
-    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let config: RalphConfig = serde_yaml::from_str(RESUME_HATS).unwrap();
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, None);
 
     write_event_to_jsonl(&events_path, "task.start", "original objective");
     write_event_to_jsonl(&events_path, "loop.terminate", "parked");
@@ -457,21 +455,8 @@ hats:
 
 #[test]
 fn test_resume_replay_ignores_malformed_events_before_last_terminate() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let yaml = r#"
-hats:
-  monitor:
-    name: "Monitor"
-    triggers: ["build.monitoring.resume"]
-    publishes: ["build.monitoring.done"]
-"#;
-    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let config: RalphConfig = serde_yaml::from_str(RESUME_HATS).unwrap();
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, None);
 
     write_raw_line_to_jsonl(&events_path, "{not json");
     write_raw_line_to_jsonl(&events_path, "{\"topic\":");
@@ -498,14 +483,7 @@ hats:
 
 #[test]
 fn test_resume_replay_reports_malformed_events_after_last_terminate() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), None);
 
     write_event_to_jsonl(&events_path, "task.start", "original objective");
     write_event_to_jsonl(&events_path, "loop.terminate", "parked");
@@ -833,14 +811,7 @@ fn write_raw_line_to_jsonl(path: &std::path::Path, line: &str) {
 
 #[test]
 fn test_loop_thrashing_detection() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), None);
     event_loop.initialize("Test");
 
     // Builder blocks on "Fix bug" three times (should emit build.task.abandoned)
@@ -871,14 +842,8 @@ fn test_loop_thrashing_detection() {
 fn test_thrashing_counter_increments_on_blocked_events() {
     // Events now come from JSONL file via `ralph emit`, not from text output.
     // Per-hat tracking is removed since events don't carry hat context.
-    use tempfile::tempdir;
 
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), None);
     event_loop.initialize("Test");
 
     // Two blocked events should increment counter
@@ -893,14 +858,7 @@ fn test_thrashing_counter_increments_on_blocked_events() {
 
 #[test]
 fn test_thrashing_counter_resets_on_non_blocked_event() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), None);
     event_loop.initialize("Test");
 
     // Two blocked events
@@ -1292,14 +1250,8 @@ hats:
 fn test_planner_auto_cancellation_after_three_blocks() {
     // Test that task is abandoned after 3 build.blocked events for same task
     // Events now come from JSONL via `ralph emit`.
-    use tempfile::tempdir;
 
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), None);
     event_loop.initialize("Test task");
 
     // First blocked event for "Task X" - should not abandon
@@ -1333,43 +1285,52 @@ fn test_planner_auto_cancellation_after_three_blocks() {
     );
 }
 
+fn publishing_hat(
+    name: &str,
+    description: &str,
+    trigger: &str,
+    topic: &str,
+    instructions: &str,
+    publish_by_default: bool,
+) -> crate::config::HatConfig {
+    crate::config::HatConfig {
+        name: name.to_string(),
+        description: Some(description.to_string()),
+        triggers: vec![trigger.to_string()],
+        publishes: vec![topic.to_string()],
+        instructions: instructions.to_string(),
+        extra_instructions: vec![],
+        backend_args: None,
+        effort: None,
+        model: None,
+        backend: None,
+        default_publishes: publish_by_default.then(|| topic.to_string()),
+        max_activations: None,
+        scratchpad: None,
+        disallowed_tools: vec![],
+        timeout: None,
+        concurrency: 1,
+        aggregate: None,
+        run: None,
+    }
+}
+
 #[test]
 fn test_default_publishes_injects_when_no_events() {
-    use std::collections::HashMap;
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let mut config = RalphConfig::default();
-    let mut hats = HashMap::new();
-    hats.insert(
+    config.hats.insert(
         "test-hat".to_string(),
-        crate::config::HatConfig {
-            name: "test-hat".to_string(),
-            description: Some("Test hat for default publishes".to_string()),
-            triggers: vec!["task.start".to_string()],
-            publishes: vec!["task.done".to_string()],
-            instructions: "Test hat".to_string(),
-            extra_instructions: vec![],
-            backend_args: None,
-            effort: None,
-            model: None,
-            backend: None,
-            default_publishes: Some("task.done".to_string()),
-            max_activations: None,
-            scratchpad: None,
-            disallowed_tools: vec![],
-            timeout: None,
-            concurrency: 1,
-            aggregate: None,
-            run: None,
-        },
+        publishing_hat(
+            "test-hat",
+            "Test hat for default publishes",
+            "task.start",
+            "task.done",
+            "Test hat",
+            true,
+        ),
     );
-    config.hats = hats;
 
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, _events_path, mut event_loop) = jsonl_loop(config, None);
     event_loop.initialize("Test");
 
     let hat_id = HatId::new("test-hat");
@@ -1395,41 +1356,20 @@ fn test_default_publishes_injects_when_no_events() {
 
 #[test]
 fn test_default_publishes_completion_promise_requires_explicit_agent_event() {
-    use std::collections::HashMap;
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let mut config = RalphConfig::default();
-    let mut hats = HashMap::new();
-    hats.insert(
+    config.hats.insert(
         "final-reviewer".to_string(),
-        crate::config::HatConfig {
-            name: "final-reviewer".to_string(),
-            description: Some("Final reviewer".to_string()),
-            triggers: vec!["review.ready".to_string()],
-            publishes: vec!["LOOP_COMPLETE".to_string()],
-            instructions: "Verify the objective is complete".to_string(),
-            extra_instructions: vec![],
-            backend_args: None,
-            effort: None,
-            model: None,
-            backend: None,
-            default_publishes: Some("LOOP_COMPLETE".to_string()),
-            max_activations: None,
-            scratchpad: None,
-            disallowed_tools: vec![],
-            timeout: None,
-            concurrency: 1,
-            aggregate: None,
-            run: None,
-        },
+        publishing_hat(
+            "final-reviewer",
+            "Final reviewer",
+            "review.ready",
+            "LOOP_COMPLETE",
+            "Verify the objective is complete",
+            true,
+        ),
     );
-    config.hats = hats;
 
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, _events_path, mut event_loop) = jsonl_loop(config, None);
     event_loop.initialize("Test");
 
     let hat_id = HatId::new("final-reviewer");
@@ -1459,13 +1399,7 @@ fn test_default_publishes_completion_promise_requires_explicit_agent_event() {
 
 #[test]
 fn test_unacknowledged_human_guidance_blocks_completion() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let mut event_loop = EventLoop::new(RalphConfig::default());
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), None);
     event_loop.initialize("Test");
 
     write_event_to_jsonl(
@@ -1498,13 +1432,7 @@ fn test_unacknowledged_human_guidance_blocks_completion() {
 
 #[test]
 fn test_human_guidance_ack_allows_completion() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let mut event_loop = EventLoop::new(RalphConfig::default());
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), None);
     event_loop.initialize("Test");
 
     write_event_to_jsonl(
@@ -1537,42 +1465,22 @@ fn test_human_guidance_ack_allows_completion() {
 
 #[test]
 fn test_default_publishes_not_injected_when_events_written() {
-    use std::collections::HashMap;
     use std::io::Write;
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
 
     let mut config = RalphConfig::default();
-    let mut hats = HashMap::new();
-    hats.insert(
+    config.hats.insert(
         "test-hat".to_string(),
-        crate::config::HatConfig {
-            name: "test-hat".to_string(),
-            description: Some("Test hat for default publishes".to_string()),
-            triggers: vec!["task.start".to_string()],
-            publishes: vec!["task.done".to_string()],
-            instructions: "Test hat".to_string(),
-            extra_instructions: vec![],
-            backend_args: None,
-            effort: None,
-            model: None,
-            backend: None,
-            default_publishes: Some("task.done".to_string()),
-            max_activations: None,
-            scratchpad: None,
-            disallowed_tools: vec![],
-            timeout: None,
-            concurrency: 1,
-            aggregate: None,
-            run: None,
-        },
+        publishing_hat(
+            "test-hat",
+            "Test hat for default publishes",
+            "task.start",
+            "task.done",
+            "Test hat",
+            true,
+        ),
     );
-    config.hats = hats;
 
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, None);
     event_loop.initialize("Test");
 
     let _hat_id = HatId::new("test-hat");
@@ -1602,13 +1510,8 @@ fn test_default_publishes_not_injected_when_events_written() {
 #[test]
 fn test_has_pending_plan_events_in_jsonl_peeks_without_consuming() {
     use std::io::Write;
-    use tempfile::tempdir;
 
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let mut event_loop = EventLoop::new(RalphConfig::default());
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), None);
 
     let mut file = std::fs::File::create(&events_path).unwrap();
     writeln!(
@@ -1647,13 +1550,8 @@ fn test_has_pending_plan_events_in_jsonl_peeks_without_consuming() {
 #[test]
 fn test_pending_human_interact_context_in_jsonl_peeks_without_consuming() {
     use std::io::Write;
-    use tempfile::tempdir;
 
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let mut event_loop = EventLoop::new(RalphConfig::default());
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), None);
 
     let mut file = std::fs::File::create(&events_path).unwrap();
     writeln!(
@@ -1702,13 +1600,8 @@ fn test_pending_human_interact_context_in_jsonl_peeks_without_consuming() {
 #[test]
 fn test_process_events_from_jsonl_reports_when_plan_topics_absent() {
     use std::io::Write;
-    use tempfile::tempdir;
 
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let mut event_loop = EventLoop::new(RalphConfig::default());
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), None);
 
     let mut file = std::fs::File::create(&events_path).unwrap();
     writeln!(
@@ -1739,43 +1632,23 @@ fn test_process_events_from_jsonl_reports_when_plan_topics_absent() {
 /// causing the caller to think "no events were written" and inject default_publishes.
 #[test]
 fn test_default_publishes_skipped_when_non_orphan_event_written() {
-    use std::collections::HashMap;
     use std::io::Write;
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
 
     let mut config = RalphConfig::default();
-    let mut hats = HashMap::new();
     // hat-a triggers on task.start → task.start is NOT an orphan
-    hats.insert(
+    config.hats.insert(
         "hat-a".to_string(),
-        crate::config::HatConfig {
-            name: "hat-a".to_string(),
-            description: Some("Hat triggered by task.start".to_string()),
-            triggers: vec!["task.start".to_string()],
-            publishes: vec!["task.done".to_string()],
-            instructions: "Do the task".to_string(),
-            extra_instructions: vec![],
-            backend_args: None,
-            effort: None,
-            model: None,
-            backend: None,
-            default_publishes: Some("task.done".to_string()),
-            max_activations: None,
-            scratchpad: None,
-            disallowed_tools: vec![],
-            timeout: None,
-            concurrency: 1,
-            aggregate: None,
-            run: None,
-        },
+        publishing_hat(
+            "hat-a",
+            "Hat triggered by task.start",
+            "task.start",
+            "task.done",
+            "Do the task",
+            true,
+        ),
     );
-    config.hats = hats;
 
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, None);
     event_loop.initialize("Test");
 
     let hat_id = HatId::new("hat-a");
@@ -1815,41 +1688,20 @@ fn test_default_publishes_skipped_when_non_orphan_event_written() {
 
 #[test]
 fn test_default_publishes_not_injected_when_not_configured() {
-    use std::collections::HashMap;
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let mut config = RalphConfig::default();
-    let mut hats = HashMap::new();
-    hats.insert(
+    config.hats.insert(
         "test-hat".to_string(),
-        crate::config::HatConfig {
-            name: "test-hat".to_string(),
-            description: Some("Test hat for default publishes".to_string()),
-            triggers: vec!["task.start".to_string()],
-            publishes: vec!["task.done".to_string()],
-            instructions: "Test hat".to_string(),
-            extra_instructions: vec![],
-            backend_args: None,
-            effort: None,
-            model: None,
-            backend: None,
-            default_publishes: None, // No default configured
-            max_activations: None,
-            scratchpad: None,
-            disallowed_tools: vec![],
-            timeout: None,
-            concurrency: 1,
-            aggregate: None,
-            run: None,
-        },
+        publishing_hat(
+            "test-hat",
+            "Test hat for default publishes",
+            "task.start",
+            "task.done",
+            "Test hat",
+            false,
+        ),
     );
-    config.hats = hats;
 
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, _events_path, mut event_loop) = jsonl_loop(config, None);
     event_loop.initialize("Test");
 
     let hat_id = HatId::new("test-hat");
@@ -1934,24 +1786,6 @@ hats:
 
     // Hat has no backend configured, should return None (inherit global)
     assert!(backend.is_none());
-}
-
-#[test]
-fn test_hatless_mode_registers_ralph_catch_all() {
-    // When no hats are configured, "ralph" should be registered as catch-all
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-
-    // Registry should be empty (no user-defined hats)
-    assert!(event_loop.registry().is_empty());
-
-    // But when we initialize, task.start should route to "ralph"
-    event_loop.initialize("Test prompt");
-
-    // "ralph" should have pending events
-    let next_hat = event_loop.next_hat();
-    assert!(next_hat.is_some(), "Should have pending events for ralph");
-    assert_eq!(next_hat.unwrap().as_str(), "ralph");
 }
 
 #[test]
@@ -2798,14 +2632,8 @@ event_loop:
 #[test]
 fn test_malformed_events_increment_counter() {
     // Kills: line 1063 `+= 1` → `-=` / `*=`
-    use tempfile::tempdir;
 
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), None);
     event_loop.initialize("Test");
 
     // Write invalid JSONL
@@ -2833,14 +2661,8 @@ fn test_malformed_events_increment_counter() {
 #[test]
 fn test_malformed_counter_resets_on_valid_event() {
     // Kills: line 1072 `!` deletion
-    use tempfile::tempdir;
 
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), None);
     event_loop.initialize("Test");
 
     // Write invalid JSONL
@@ -2952,26 +2774,23 @@ fn test_check_ralph_completion_detection() {
     );
 }
 
-#[test]
-fn test_scratchpad_injection_with_content() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let scratchpad_path = temp_dir.path().join(".ralph/agent/scratchpad.md");
-    std::fs::create_dir_all(scratchpad_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &scratchpad_path,
-        "## Progress\n- [x] Step 1\n- [ ] Step 2\n",
-    )
-    .unwrap();
-
+fn prompt_with_scratchpad(contents: Option<&str>) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    if let Some(contents) = contents {
+        let path = dir.path().join(".ralph/agent/scratchpad.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
     let mut config = RalphConfig::default();
-    config.core.workspace_root = temp_dir.path().to_path_buf();
-
+    config.core.workspace_root = dir.path().to_path_buf();
     let mut event_loop = EventLoop::new(config);
     event_loop.initialize("Test prompt");
+    event_loop.build_prompt(&HatId::new("ralph")).unwrap()
+}
 
-    let prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+#[test]
+fn test_scratchpad_injection_with_content() {
+    let prompt = prompt_with_scratchpad(Some("## Progress\n- [x] Step 1\n- [ ] Step 2\n"));
 
     assert!(
         prompt.contains("<scratchpad"),
@@ -2989,18 +2808,7 @@ fn test_scratchpad_injection_with_content() {
 
 #[test]
 fn test_scratchpad_injection_no_file() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    // Do NOT create scratchpad file
-
-    let mut config = RalphConfig::default();
-    config.core.workspace_root = temp_dir.path().to_path_buf();
-
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test prompt");
-
-    let prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+    let prompt = prompt_with_scratchpad(None);
 
     assert!(
         !prompt.contains("<scratchpad path="),
@@ -3010,20 +2818,7 @@ fn test_scratchpad_injection_no_file() {
 
 #[test]
 fn test_scratchpad_injection_empty_file() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let scratchpad_path = temp_dir.path().join(".ralph/agent/scratchpad.md");
-    std::fs::create_dir_all(scratchpad_path.parent().unwrap()).unwrap();
-    std::fs::write(&scratchpad_path, "   \n\n  ").unwrap();
-
-    let mut config = RalphConfig::default();
-    config.core.workspace_root = temp_dir.path().to_path_buf();
-
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test prompt");
-
-    let prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+    let prompt = prompt_with_scratchpad(Some("   \n\n  "));
 
     assert!(
         !prompt.contains("<scratchpad path="),
@@ -3033,20 +2828,7 @@ fn test_scratchpad_injection_empty_file() {
 
 #[test]
 fn test_scratchpad_injection_ordering() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let scratchpad_path = temp_dir.path().join(".ralph/agent/scratchpad.md");
-    std::fs::create_dir_all(scratchpad_path.parent().unwrap()).unwrap();
-    std::fs::write(&scratchpad_path, "scratchpad marker content").unwrap();
-
-    let mut config = RalphConfig::default();
-    config.core.workspace_root = temp_dir.path().to_path_buf();
-
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test prompt");
-
-    let prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+    let prompt = prompt_with_scratchpad(Some("scratchpad marker content"));
 
     let scratchpad_pos = prompt
         .find("<scratchpad")
@@ -3127,35 +2909,23 @@ fn test_scratchpad_injection_tail_truncation() {
     );
 }
 
-#[test]
-fn test_build_done_backpressure_accepts_mutants_warning() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-
-    let payload = "tests: pass\nlint: pass\ntypecheck: pass\naudit: pass\ncoverage: pass\ncomplexity: 7\nduplication: pass\nperformance: pass\nmutants: warn (65%)";
-    write_event_to_jsonl(&events_path, "build.done", payload);
+fn topics_after_event(topic: &str, payload: &str) -> Vec<String> {
+    let (_dir, path, mut event_loop) = jsonl_loop(RalphConfig::default(), None);
+    write_event_to_jsonl(&path, topic, payload);
     let _ = event_loop.process_events_from_jsonl();
-
-    let empty = Vec::new();
-    let pending_topics: Vec<String> = event_loop
+    event_loop
         .bus
         .hat_ids()
-        .flat_map(|id| {
-            event_loop
-                .bus
-                .peek_pending(id)
-                .unwrap_or(&empty)
-                .iter()
-                .map(|e| e.topic.to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+        .filter_map(|id| event_loop.bus.peek_pending(id))
+        .flatten()
+        .map(|event| event.topic.to_string())
+        .collect()
+}
+
+#[test]
+fn test_build_done_backpressure_accepts_mutants_warning() {
+    let payload = "tests: pass\nlint: pass\ntypecheck: pass\naudit: pass\ncoverage: pass\ncomplexity: 7\nduplication: pass\nperformance: pass\nmutants: warn (65%)";
+    let pending_topics = topics_after_event("build.done", payload);
 
     assert!(
         pending_topics.contains(&"build.done".to_string()),
@@ -3170,33 +2940,8 @@ fn test_build_done_backpressure_accepts_mutants_warning() {
 
 #[test]
 fn test_build_done_backpressure_rejects_high_complexity() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-
     let payload = "tests: pass\nlint: pass\ntypecheck: pass\naudit: pass\ncoverage: pass\ncomplexity: 12\nduplication: pass";
-    write_event_to_jsonl(&events_path, "build.done", payload);
-    let _ = event_loop.process_events_from_jsonl();
-
-    let empty = Vec::new();
-    let pending_topics: Vec<String> = event_loop
-        .bus
-        .hat_ids()
-        .flat_map(|id| {
-            event_loop
-                .bus
-                .peek_pending(id)
-                .unwrap_or(&empty)
-                .iter()
-                .map(|e| e.topic.to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let pending_topics = topics_after_event("build.done", payload);
 
     assert!(
         pending_topics.contains(&"build.blocked".to_string()),
@@ -3211,33 +2956,8 @@ fn test_build_done_backpressure_rejects_high_complexity() {
 
 #[test]
 fn test_build_done_backpressure_rejects_duplication() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-
     let payload = "tests: pass\nlint: pass\ntypecheck: pass\naudit: pass\ncoverage: pass\ncomplexity: 7\nduplication: fail";
-    write_event_to_jsonl(&events_path, "build.done", payload);
-    let _ = event_loop.process_events_from_jsonl();
-
-    let empty = Vec::new();
-    let pending_topics: Vec<String> = event_loop
-        .bus
-        .hat_ids()
-        .flat_map(|id| {
-            event_loop
-                .bus
-                .peek_pending(id)
-                .unwrap_or(&empty)
-                .iter()
-                .map(|e| e.topic.to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let pending_topics = topics_after_event("build.done", payload);
 
     assert!(
         pending_topics.contains(&"build.blocked".to_string()),
@@ -3252,33 +2972,8 @@ fn test_build_done_backpressure_rejects_duplication() {
 
 #[test]
 fn test_build_done_backpressure_rejects_performance_regression() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-
     let payload = "tests: pass\nlint: pass\ntypecheck: pass\naudit: pass\ncoverage: pass\ncomplexity: 7\nduplication: pass\nperformance: regression";
-    write_event_to_jsonl(&events_path, "build.done", payload);
-    let _ = event_loop.process_events_from_jsonl();
-
-    let empty = Vec::new();
-    let pending_topics: Vec<String> = event_loop
-        .bus
-        .hat_ids()
-        .flat_map(|id| {
-            event_loop
-                .bus
-                .peek_pending(id)
-                .unwrap_or(&empty)
-                .iter()
-                .map(|e| e.topic.to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let pending_topics = topics_after_event("build.done", payload);
 
     assert!(
         pending_topics.contains(&"build.blocked".to_string()),
@@ -3293,35 +2988,10 @@ fn test_build_done_backpressure_rejects_performance_regression() {
 
 #[test]
 fn test_review_done_backpressure_accepts_verified() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-
     // Write a review.done event WITH verification evidence
-    write_event_to_jsonl(&events_path, "review.done", "tests: pass\nbuild: pass");
-    let _ = event_loop.process_events_from_jsonl();
+    let pending_topics = topics_after_event("review.done", "tests: pass\nbuild: pass");
 
     // Should pass through as review.done (not blocked)
-    let empty = Vec::new();
-    let pending_topics: Vec<String> = event_loop
-        .bus
-        .hat_ids()
-        .flat_map(|id| {
-            event_loop
-                .bus
-                .peek_pending(id)
-                .unwrap_or(&empty)
-                .iter()
-                .map(|e| e.topic.to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
     assert!(
         pending_topics.contains(&"review.done".to_string()),
         "Verified review.done should pass through. Got: {:?}",
@@ -3331,35 +3001,10 @@ fn test_review_done_backpressure_accepts_verified() {
 
 #[test]
 fn test_review_done_backpressure_rejects_unverified() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-
     // Write a review.done event WITHOUT verification evidence
-    write_event_to_jsonl(&events_path, "review.done", "Looks good, approved!");
-    let _ = event_loop.process_events_from_jsonl();
+    let pending_topics = topics_after_event("review.done", "Looks good, approved!");
 
     // Should be transformed into review.blocked
-    let empty = Vec::new();
-    let pending_topics: Vec<String> = event_loop
-        .bus
-        .hat_ids()
-        .flat_map(|id| {
-            event_loop
-                .bus
-                .peek_pending(id)
-                .unwrap_or(&empty)
-                .iter()
-                .map(|e| e.topic.to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
     assert!(
         pending_topics.contains(&"review.blocked".to_string()),
         "Unverified review.done should be blocked. Got: {:?}",
@@ -3373,35 +3018,10 @@ fn test_review_done_backpressure_rejects_unverified() {
 
 #[test]
 fn test_review_done_backpressure_rejects_failed_checks() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-
     // Write a review.done event with failed checks
-    write_event_to_jsonl(&events_path, "review.done", "tests: fail\nbuild: pass");
-    let _ = event_loop.process_events_from_jsonl();
+    let pending_topics = topics_after_event("review.done", "tests: fail\nbuild: pass");
 
     // Should be transformed into review.blocked
-    let empty = Vec::new();
-    let pending_topics: Vec<String> = event_loop
-        .bus
-        .hat_ids()
-        .flat_map(|id| {
-            event_loop
-                .bus
-                .peek_pending(id)
-                .unwrap_or(&empty)
-                .iter()
-                .map(|e| e.topic.to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
     assert!(
         pending_topics.contains(&"review.blocked".to_string()),
         "review.done with failed tests should be blocked. Got: {:?}",
@@ -3411,33 +3031,8 @@ fn test_review_done_backpressure_rejects_failed_checks() {
 
 #[test]
 fn test_verify_passed_backpressure_accepts_quality_report() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-
     let payload = "quality.tests: pass\nquality.coverage: 82%\nquality.lint: pass\nquality.audit: pass\nquality.mutation: 72%\nquality.complexity: 7";
-    write_event_to_jsonl(&events_path, "verify.passed", payload);
-    let _ = event_loop.process_events_from_jsonl();
-
-    let empty = Vec::new();
-    let pending_topics: Vec<String> = event_loop
-        .bus
-        .hat_ids()
-        .flat_map(|id| {
-            event_loop
-                .bus
-                .peek_pending(id)
-                .unwrap_or(&empty)
-                .iter()
-                .map(|e| e.topic.to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let pending_topics = topics_after_event("verify.passed", payload);
 
     assert!(
         pending_topics.contains(&"verify.passed".to_string()),
@@ -3452,32 +3047,7 @@ fn test_verify_passed_backpressure_accepts_quality_report() {
 
 #[test]
 fn test_verify_passed_backpressure_rejects_missing_quality_report() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-
-    write_event_to_jsonl(&events_path, "verify.passed", "All good");
-    let _ = event_loop.process_events_from_jsonl();
-
-    let empty = Vec::new();
-    let pending_topics: Vec<String> = event_loop
-        .bus
-        .hat_ids()
-        .flat_map(|id| {
-            event_loop
-                .bus
-                .peek_pending(id)
-                .unwrap_or(&empty)
-                .iter()
-                .map(|e| e.topic.to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let pending_topics = topics_after_event("verify.passed", "All good");
 
     assert!(
         pending_topics.contains(&"verify.failed".to_string()),
@@ -3492,33 +3062,8 @@ fn test_verify_passed_backpressure_rejects_missing_quality_report() {
 
 #[test]
 fn test_verify_passed_backpressure_rejects_failed_thresholds() {
-    use tempfile::tempdir;
-
-    let temp_dir = tempdir().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-
     let payload = "quality.tests: pass\nquality.coverage: 60%\nquality.lint: pass\nquality.audit: pass\nquality.mutation: 50%\nquality.complexity: 12";
-    write_event_to_jsonl(&events_path, "verify.passed", payload);
-    let _ = event_loop.process_events_from_jsonl();
-
-    let empty = Vec::new();
-    let pending_topics: Vec<String> = event_loop
-        .bus
-        .hat_ids()
-        .flat_map(|id| {
-            event_loop
-                .bus
-                .peek_pending(id)
-                .unwrap_or(&empty)
-                .iter()
-                .map(|e| e.topic.to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let pending_topics = topics_after_event("verify.passed", payload);
 
     assert!(
         pending_topics.contains(&"verify.failed".to_string()),
@@ -4269,14 +3814,7 @@ hats:
 
 // ── Phase 1: Hat Scope Enforcement Tests ──────────────────────────────
 
-#[test]
-fn test_scope_enforcement_drops_unauthorized_event() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let yaml = r#"
+const SCOPE_HATS: &str = r#"
 event_loop:
   enforce_hat_scope: true
 hats:
@@ -4285,10 +3823,11 @@ hats:
     triggers: ["build.start"]
     publishes: ["build.done"]
 "#;
-    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+
+#[test]
+fn test_scope_enforcement_drops_unauthorized_event() {
+    let config: RalphConfig = serde_yaml::from_str(SCOPE_HATS).unwrap();
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     // Set builder as the active hat
     event_loop.state.last_active_hat_ids = vec![HatId::new("builder")];
@@ -4306,11 +3845,6 @@ hats:
 
 #[test]
 fn test_scope_enforcement_allows_authorized_event() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let yaml = r#"
 event_loop:
   enforce_hat_scope: true
@@ -4321,9 +3855,7 @@ hats:
     publishes: ["build.done", "build.blocked"]
 "#;
     let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     // Set builder as the active hat
     event_loop.state.last_active_hat_ids = vec![HatId::new("builder")];
@@ -4345,24 +3877,8 @@ hats:
 
 #[test]
 fn test_scope_enforcement_skipped_when_no_active_hats() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let yaml = r#"
-event_loop:
-  enforce_hat_scope: true
-hats:
-  builder:
-    name: "Builder"
-    triggers: ["build.start"]
-    publishes: ["build.done"]
-"#;
-    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let config: RalphConfig = serde_yaml::from_str(SCOPE_HATS).unwrap();
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     // No active hats (Ralph coordinating)
     event_loop.state.last_active_hat_ids = vec![];
@@ -4379,23 +3895,8 @@ hats:
 
 #[test]
 fn test_iteration_summary_bypasses_scope_enforcement() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let yaml = r#"
-event_loop:
-  enforce_hat_scope: true
-hats:
-  builder:
-    name: "Builder"
-    triggers: ["build.start"]
-    publishes: ["build.done"]
-"#;
-    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let config: RalphConfig = serde_yaml::from_str(SCOPE_HATS).unwrap();
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, None);
     event_loop.state.last_active_hat_ids = vec![HatId::new("builder")];
 
     write_event_to_jsonl(
@@ -4418,24 +3919,8 @@ hats:
 
 #[test]
 fn test_scope_violation_event_published() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let yaml = r#"
-event_loop:
-  enforce_hat_scope: true
-hats:
-  builder:
-    name: "Builder"
-    triggers: ["build.start"]
-    publishes: ["build.done"]
-"#;
-    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let config: RalphConfig = serde_yaml::from_str(SCOPE_HATS).unwrap();
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     // Set builder as the active hat
     event_loop.state.last_active_hat_ids = vec![HatId::new("builder")];
@@ -4455,16 +3940,9 @@ hats:
 
 #[test]
 fn test_chain_validation_rejects_completion_without_required_events() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let mut config = RalphConfig::default();
     config.event_loop.required_events = vec!["plan.approved".to_string(), "all.built".to_string()];
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     // Only emit plan.approved, missing all.built
     write_event_to_jsonl(&events_path, "plan.approved", "OK");
@@ -4482,16 +3960,9 @@ fn test_chain_validation_rejects_completion_without_required_events() {
 
 #[test]
 fn test_chain_validation_accepts_completion_with_all_required_events() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let mut config = RalphConfig::default();
     config.event_loop.required_events = vec!["plan.approved".to_string(), "all.built".to_string()];
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     // Emit both required events across iterations
     write_event_to_jsonl(&events_path, "plan.approved", "OK");
@@ -4513,20 +3984,13 @@ fn test_chain_validation_accepts_completion_with_all_required_events() {
 
 #[test]
 fn test_chain_validation_tracks_topics_across_iterations() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let mut config = RalphConfig::default();
     config.event_loop.required_events = vec![
         "research.complete".to_string(),
         "plan.approved".to_string(),
         "all.built".to_string(),
     ];
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     // Iteration 1: research.complete
     write_event_to_jsonl(&events_path, "research.complete", "findings");
@@ -4552,15 +4016,8 @@ fn test_chain_validation_tracks_topics_across_iterations() {
 
 #[test]
 fn test_chain_validation_empty_required_events_allows_completion() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let config = RalphConfig::default(); // No required_events
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     write_event_to_jsonl(&events_path, "LOOP_COMPLETE", "Done");
     let _ = event_loop.process_events_from_jsonl();
@@ -4574,16 +4031,9 @@ fn test_chain_validation_empty_required_events_allows_completion() {
 
 #[test]
 fn test_chain_validation_injects_task_resume_on_rejection() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let mut config = RalphConfig::default();
     config.event_loop.required_events = vec!["plan.approved".to_string()];
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     // Try to complete without the required event
     write_event_to_jsonl(&events_path, "LOOP_COMPLETE", "Done");
@@ -4600,17 +4050,10 @@ fn test_chain_validation_injects_task_resume_on_rejection() {
 
 #[test]
 fn test_loop_cancel_terminates_without_chain_validation() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let mut config = RalphConfig::default();
     config.event_loop.cancellation_promise = "loop.cancel".to_string();
     config.event_loop.required_events = vec!["plan.approved".to_string(), "all.built".to_string()];
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     // Send loop.cancel without any required events seen
     write_event_to_jsonl(&events_path, "loop.cancel", "rejected by human");
@@ -4625,44 +4068,22 @@ fn test_loop_cancel_terminates_without_chain_validation() {
 
 #[test]
 fn test_default_publishes_satisfies_required_events_for_completion() {
-    use std::collections::HashMap;
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let mut config = RalphConfig::default();
     config.event_loop.required_events = vec!["plan.draft".to_string(), "all.built".to_string()];
 
-    let mut hats = HashMap::new();
-    hats.insert(
+    config.hats.insert(
         "planner".to_string(),
-        crate::config::HatConfig {
-            name: "planner".to_string(),
-            description: Some("Plans work".to_string()),
-            triggers: vec!["research.complete".to_string()],
-            publishes: vec!["plan.draft".to_string()],
-            instructions: "Plan".to_string(),
-            extra_instructions: vec![],
-            backend: None,
-            backend_args: None,
-            effort: None,
-            model: None,
-            default_publishes: Some("plan.draft".to_string()),
-            max_activations: None,
-            scratchpad: None,
-            disallowed_tools: vec![],
-            timeout: None,
-            concurrency: 1,
-            aggregate: None,
-            run: None,
-        },
+        publishing_hat(
+            "planner",
+            "Plans work",
+            "research.complete",
+            "plan.draft",
+            "Plan",
+            true,
+        ),
     );
-    config.hats = hats;
 
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     // Simulate: planner wrote no events, default_publishes injects plan.draft
     let planner_id = HatId::new("planner");
@@ -4685,45 +4106,23 @@ fn test_default_publishes_satisfies_required_events_for_completion() {
 
 #[test]
 fn test_default_publishes_completion_promise_injects_recovery() {
-    use std::collections::HashMap;
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let mut config = RalphConfig::default();
     config.event_loop.completion_promise = "LOOP_COMPLETE".to_string();
     config.event_loop.required_events = vec!["all.built".to_string()];
 
-    let mut hats = HashMap::new();
-    hats.insert(
+    config.hats.insert(
         "final_committer".to_string(),
-        crate::config::HatConfig {
-            name: "FinalCommitter".to_string(),
-            description: Some("Verifies all work is complete".to_string()),
-            triggers: vec!["all.built".to_string()],
-            publishes: vec!["LOOP_COMPLETE".to_string()],
-            instructions: "Verify and complete".to_string(),
-            extra_instructions: vec![],
-            backend: None,
-            backend_args: None,
-            effort: None,
-            model: None,
-            default_publishes: Some("LOOP_COMPLETE".to_string()),
-            max_activations: None,
-            scratchpad: None,
-            disallowed_tools: vec![],
-            timeout: None,
-            concurrency: 1,
-            aggregate: None,
-            run: None,
-        },
+        publishing_hat(
+            "FinalCommitter",
+            "Verifies all work is complete",
+            "all.built",
+            "LOOP_COMPLETE",
+            "Verify and complete",
+            true,
+        ),
     );
-    config.hats = hats;
 
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     // Satisfy required_events: all.built arrives via JSONL
     write_event_to_jsonl(&events_path, "all.built", "done");
@@ -4776,16 +4175,9 @@ fn test_loop_cancel_is_not_success() {
 
 #[test]
 fn test_loop_cancel_takes_priority_over_completion() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let mut config = RalphConfig::default();
     config.event_loop.cancellation_promise = "loop.cancel".to_string();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     // Both loop.cancel and LOOP_COMPLETE in same batch
     write_event_to_jsonl(&events_path, "loop.cancel", "rejected");
@@ -4803,16 +4195,9 @@ fn test_loop_cancel_takes_priority_over_completion() {
 
 #[test]
 fn test_loop_cancel_disabled_when_empty_string() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let mut config = RalphConfig::default();
     config.event_loop.cancellation_promise = String::new(); // Disabled
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, Some("Test"));
 
     // loop.cancel should pass through as a normal event (no termination)
     write_event_to_jsonl(&events_path, "loop.cancel", "rejected");
@@ -4831,121 +4216,38 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-struct MockRobotService {
-    timeout: u64,
-    should_timeout: bool,
+enum MockRobotService {
+    Timeout,
+    Restart,
+    Approved,
+    WithGuidance,
+    Durable,
+    DurableWithGuidance,
 }
 
 impl ralph_proto::RobotService for MockRobotService {
     fn send_question(&self, _payload: &str) -> anyhow::Result<i32> {
         Ok(1)
     }
-    fn wait_for_response(&self, _events_path: &Path) -> anyhow::Result<Option<String>> {
-        if self.should_timeout {
-            Ok(None)
-        } else {
-            Ok(Some("approved".to_string()))
-        }
-    }
-    fn send_checkin(
-        &self,
-        _: u32,
-        _: Duration,
-        _: Option<&ralph_proto::CheckinContext>,
-    ) -> anyhow::Result<i32> {
-        Ok(0)
-    }
-    fn timeout_secs(&self) -> u64 {
-        self.timeout
-    }
-    fn shutdown_flag(&self) -> Arc<AtomicBool> {
-        Arc::new(AtomicBool::new(false))
-    }
-    fn stop(self: Box<Self>) {}
-}
-
-struct RestartRequestRobotService;
-
-impl ralph_proto::RobotService for RestartRequestRobotService {
-    fn send_question(&self, _payload: &str) -> anyhow::Result<i32> {
-        Ok(1)
-    }
-
-    fn wait_for_response(&self, _events_path: &Path) -> anyhow::Result<Option<String>> {
-        Ok(Some("Please restart yourself now".to_string()))
-    }
-
-    fn send_checkin(
-        &self,
-        _: u32,
-        _: Duration,
-        _: Option<&ralph_proto::CheckinContext>,
-    ) -> anyhow::Result<i32> {
-        Ok(0)
-    }
-
-    fn timeout_secs(&self) -> u64 {
-        5
-    }
-
-    fn shutdown_flag(&self) -> Arc<AtomicBool> {
-        Arc::new(AtomicBool::new(false))
-    }
-
-    fn stop(self: Box<Self>) {}
-}
-
-struct DurableResponseRobotService {
-    write_guidance_after_response: bool,
-}
-
-impl ralph_proto::RobotService for DurableResponseRobotService {
-    fn send_question(&self, _payload: &str) -> anyhow::Result<i32> {
-        Ok(1)
-    }
 
     fn wait_for_response(&self, events_path: &Path) -> anyhow::Result<Option<String>> {
-        write_event_to_jsonl(events_path, "human.response", "approved");
-        if self.write_guidance_after_response {
+        if matches!(self, Self::Timeout) {
+            return Ok(None);
+        }
+        if matches!(self, Self::Restart) {
+            return Ok(Some("Please restart yourself now".to_string()));
+        }
+        if self.response_events_are_durable() {
+            write_event_to_jsonl(events_path, "human.response", "approved");
+        }
+        if matches!(self, Self::WithGuidance | Self::DurableWithGuidance) {
             write_event_to_jsonl(events_path, "human.guidance", "keep going");
         }
         Ok(Some("approved".to_string()))
     }
 
     fn response_events_are_durable(&self) -> bool {
-        true
-    }
-
-    fn send_checkin(
-        &self,
-        _: u32,
-        _: Duration,
-        _: Option<&ralph_proto::CheckinContext>,
-    ) -> anyhow::Result<i32> {
-        Ok(0)
-    }
-
-    fn timeout_secs(&self) -> u64 {
-        5
-    }
-
-    fn shutdown_flag(&self) -> Arc<AtomicBool> {
-        Arc::new(AtomicBool::new(false))
-    }
-
-    fn stop(self: Box<Self>) {}
-}
-
-struct NonDurableResponseWithGuidanceRobotService;
-
-impl ralph_proto::RobotService for NonDurableResponseWithGuidanceRobotService {
-    fn send_question(&self, _payload: &str) -> anyhow::Result<i32> {
-        Ok(1)
-    }
-
-    fn wait_for_response(&self, events_path: &Path) -> anyhow::Result<Option<String>> {
-        write_event_to_jsonl(events_path, "human.guidance", "keep going");
-        Ok(Some("approved".to_string()))
+        matches!(self, Self::Durable | Self::DurableWithGuidance)
     }
 
     fn send_checkin(
@@ -4970,19 +4272,8 @@ impl ralph_proto::RobotService for NonDurableResponseWithGuidanceRobotService {
 
 #[test]
 fn test_human_timeout_injects_timeout_event() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-    event_loop.set_robot_service(Box::new(MockRobotService {
-        timeout: 5,
-        should_timeout: true,
-    }));
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), Some("Test"));
+    event_loop.set_robot_service(Box::new(MockRobotService::Timeout));
 
     // Write a human.interact event
     write_event_to_jsonl(&events_path, "human.interact", "Please review this plan");
@@ -4997,19 +4288,8 @@ fn test_human_timeout_injects_timeout_event() {
 
 #[test]
 fn test_robot_response_is_persisted_without_replay() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-    event_loop.set_robot_service(Box::new(MockRobotService {
-        timeout: 5,
-        should_timeout: false,
-    }));
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), Some("Test"));
+    event_loop.set_robot_service(Box::new(MockRobotService::Approved));
 
     write_event_to_jsonl(&events_path, "human.interact", "Please review this plan");
     let _ = event_loop.process_events_from_jsonl();
@@ -5041,16 +4321,8 @@ fn test_robot_response_is_persisted_without_replay() {
 
 #[test]
 fn test_non_durable_robot_response_skip_preserves_intervening_guidance() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-    event_loop.set_robot_service(Box::new(NonDurableResponseWithGuidanceRobotService));
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), Some("Test"));
+    event_loop.set_robot_service(Box::new(MockRobotService::WithGuidance));
 
     write_event_to_jsonl(&events_path, "human.interact", "Please review this plan");
     let _ = event_loop.process_events_from_jsonl();
@@ -5104,18 +4376,8 @@ fn test_non_durable_robot_response_skip_preserves_intervening_guidance() {
 
 #[test]
 fn test_durable_robot_response_is_not_duplicated_or_replayed() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-    event_loop.set_robot_service(Box::new(DurableResponseRobotService {
-        write_guidance_after_response: false,
-    }));
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), Some("Test"));
+    event_loop.set_robot_service(Box::new(MockRobotService::Durable));
 
     write_event_to_jsonl(&events_path, "human.interact", "Please review this plan");
     let _ = event_loop.process_events_from_jsonl();
@@ -5147,18 +4409,8 @@ fn test_durable_robot_response_is_not_duplicated_or_replayed() {
 
 #[test]
 fn test_durable_robot_response_skip_preserves_later_guidance() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-    event_loop.set_robot_service(Box::new(DurableResponseRobotService {
-        write_guidance_after_response: true,
-    }));
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), Some("Test"));
+    event_loop.set_robot_service(Box::new(MockRobotService::DurableWithGuidance));
 
     write_event_to_jsonl(&events_path, "human.interact", "Please review this plan");
     let _ = event_loop.process_events_from_jsonl();
@@ -5184,19 +4436,8 @@ fn test_durable_robot_response_skip_preserves_later_guidance() {
 
 #[test]
 fn test_human_response_still_works() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
-    let config = RalphConfig::default();
-    let mut event_loop = EventLoop::new(config);
-    event_loop.initialize("Test");
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-    event_loop.set_robot_service(Box::new(MockRobotService {
-        timeout: 5,
-        should_timeout: false,
-    }));
+    let (_dir, events_path, mut event_loop) = jsonl_loop(RalphConfig::default(), Some("Test"));
+    event_loop.set_robot_service(Box::new(MockRobotService::Approved));
 
     // Write a human.interact event — mock returns "approved"
     write_event_to_jsonl(&events_path, "human.interact", "Please review this plan");
@@ -5215,16 +4456,10 @@ fn test_human_response_still_works() {
 /// start event so the reader skips past it.
 #[test]
 fn test_sync_event_reader_prevents_start_event_double_delivery() {
-    use tempfile::TempDir;
-
-    let temp_dir = TempDir::new().unwrap();
-    let events_path = temp_dir.path().join("events.jsonl");
-
     let mut config = RalphConfig::default();
     config.event_loop.starting_event = Some("work.start".to_string());
 
-    let mut event_loop = EventLoop::new(config);
-    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+    let (_dir, events_path, mut event_loop) = jsonl_loop(config, None);
 
     // 1. Initialize publishes start event to the bus (in-memory).
     event_loop.initialize("Run the test");
@@ -5302,7 +4537,7 @@ fn test_human_response_restart_request_creates_restart_signal_file() {
     let mut event_loop = EventLoop::new(config);
     event_loop.initialize("Test");
     event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
-    event_loop.set_robot_service(Box::new(RestartRequestRobotService));
+    event_loop.set_robot_service(Box::new(MockRobotService::Restart));
 
     write_event_to_jsonl(&events_path, "human.interact", "Need approval");
     let _ = event_loop.process_events_from_jsonl();

@@ -1554,17 +1554,7 @@ fn current_branch(cwd: &std::path::Path) -> Option<String> {
 }
 
 fn git_output(cwd: &std::path::Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-
-    if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        None
-    }
+    git_output_checked(cwd, args).ok()
 }
 
 fn git_output_checked(cwd: &std::path::Path, args: &[&str]) -> Result<String> {
@@ -1785,32 +1775,23 @@ fn resolve_loop(cwd: &std::path::Path, id: &str) -> Result<(String, Option<Strin
     }
 
     // Try partial match (e.g., "a3f2" matches "ralph-20250124-143052-a3f2")
-    if let Ok(entries) = registry.list() {
-        for entry in entries {
-            if entry.id.ends_with(id) || entry.id.contains(id) {
-                return Ok((entry.id, entry.worktree_path));
-            }
+    for entry in registry.list().unwrap_or_default() {
+        if entry.id.contains(id) {
+            return Ok((entry.id, entry.worktree_path));
         }
     }
 
-    // Try merge queue
-    if let Ok(Some(entry)) = merge_queue.get_entry(id) {
-        return Ok((
-            entry.loop_id.clone(),
-            find_loop_worktree_path_string(cwd, &entry.loop_id),
-        ));
-    }
-
-    // Try partial match in merge queue
-    if let Ok(entries) = merge_queue.list() {
-        for entry in entries {
-            if entry.loop_id.ends_with(id) || entry.loop_id.contains(id) {
-                return Ok((
-                    entry.loop_id.clone(),
-                    find_loop_worktree_path_string(cwd, &entry.loop_id),
-                ));
-            }
-        }
+    // Try an exact queue match before partial matches.
+    let queued = merge_queue.get_entry(id).ok().flatten().or_else(|| {
+        merge_queue
+            .list()
+            .ok()?
+            .into_iter()
+            .find(|entry| entry.loop_id.contains(id))
+    });
+    if let Some(entry) = queued {
+        let path = find_loop_worktree_path_string(cwd, &entry.loop_id);
+        return Ok((entry.loop_id, path));
     }
 
     // Try worktrees directly
@@ -1820,7 +1801,7 @@ fn resolve_loop(cwd: &std::path::Path, id: &str) -> Result<(String, Option<Strin
 
     let worktrees = list_ralph_worktrees(cwd).unwrap_or_default();
     for wt in worktrees {
-        if wt.branch.ends_with(id) || wt.branch.contains(id) {
+        if wt.branch.contains(id) {
             let loop_id = wt.branch.trim_start_matches("ralph/").to_string();
             return Ok((loop_id, Some(wt.path.to_string_lossy().to_string())));
         }
@@ -1839,6 +1820,31 @@ mod tests {
         HookPhaseEvent, HookSuspendMode, LoopLock, SuspendStateRecord, SuspendStateStore,
     };
     use std::process::Command;
+
+    // Caller holds the cwd guard for the fixture workspace.
+    fn init_test_repo() {
+        Command::new("git")
+            .args(["init", "-q"])
+            .status()
+            .expect("git init");
+        Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .status()
+            .expect("git config email");
+        Command::new("git")
+            .args(["config", "user.name", "Test User"])
+            .status()
+            .expect("git config name");
+        std::fs::write("README.md", "# Test").expect("write README");
+        Command::new("git")
+            .args(["add", "."])
+            .status()
+            .expect("git add");
+        Command::new("git")
+            .args(["commit", "-m", "Initial commit", "--quiet"])
+            .status()
+            .expect("git commit");
+    }
 
     fn write_suspend_state(store: &SuspendStateStore, loop_id: &str) {
         let state = SuspendStateRecord::new(
@@ -2203,27 +2209,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let _cwd = CwdGuard::set(temp_dir.path());
 
-        Command::new("git")
-            .args(["init", "-q"])
-            .status()
-            .expect("git init");
-        Command::new("git")
-            .args(["config", "user.email", "test@example.com"])
-            .status()
-            .expect("git config email");
-        Command::new("git")
-            .args(["config", "user.name", "Test User"])
-            .status()
-            .expect("git config name");
-        std::fs::write("README.md", "# Test").expect("write README");
-        Command::new("git")
-            .args(["add", "."])
-            .status()
-            .expect("git add");
-        Command::new("git")
-            .args(["commit", "-m", "Initial commit", "--quiet"])
-            .status()
-            .expect("git commit");
+        init_test_repo();
 
         Command::new("git")
             .args(["branch", "ralph/loop-missing-worktree-1"])
@@ -2273,27 +2259,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let _cwd = CwdGuard::set(temp_dir.path());
 
-        Command::new("git")
-            .args(["init", "-q"])
-            .status()
-            .expect("git init");
-        Command::new("git")
-            .args(["config", "user.email", "test@example.com"])
-            .status()
-            .expect("git config email");
-        Command::new("git")
-            .args(["config", "user.name", "Test User"])
-            .status()
-            .expect("git config name");
-        std::fs::write("README.md", "# Test").expect("write README");
-        Command::new("git")
-            .args(["add", "."])
-            .status()
-            .expect("git add");
-        Command::new("git")
-            .args(["commit", "-m", "Initial commit", "--quiet"])
-            .status()
-            .expect("git commit");
+        init_test_repo();
 
         Command::new("git")
             .args(["branch", "ralph/loop-no-worktree-path-1"])
@@ -2518,27 +2484,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let _cwd = CwdGuard::set(temp_dir.path());
 
-        Command::new("git")
-            .args(["init", "-q"])
-            .status()
-            .expect("git init");
-        Command::new("git")
-            .args(["config", "user.email", "test@example.com"])
-            .status()
-            .expect("git config email");
-        Command::new("git")
-            .args(["config", "user.name", "Test User"])
-            .status()
-            .expect("git config name");
-        std::fs::write("README.md", "# Test").expect("write README");
-        Command::new("git")
-            .args(["add", "."])
-            .status()
-            .expect("git add");
-        Command::new("git")
-            .args(["commit", "-m", "Initial commit", "--quiet"])
-            .status()
-            .expect("git commit");
+        init_test_repo();
 
         let registry = LoopRegistry::new(temp_dir.path());
         let entry = LoopEntry::with_id(

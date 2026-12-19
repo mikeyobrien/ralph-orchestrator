@@ -871,9 +871,10 @@ mod tests {
         // After cancel the writer gets EPIPE on its next write (standard
         // dead-consumer behavior, same as `producer | head`): the run's
         // stderr has no consumer anymore. Nothing hangs either way.
-        assert!(
-            write_end.write_all(b"more").is_err(),
-            "writes after cancel must fail fast, not block"
+        assert_eq!(
+            write_end.write_all(b"more").unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "writes after cancel must fail with EPIPE"
         );
     }
 

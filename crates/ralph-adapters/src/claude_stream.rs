@@ -5,6 +5,7 @@
 //! and processing these events.
 
 use crate::stream_handler::SessionResult;
+use crate::stream_handler::truncate_stream_line as truncate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -251,22 +252,6 @@ impl ClaudeStreamParser {
                 None
             }
         }
-    }
-}
-
-/// Truncates a string to a maximum length, adding "..." if truncated.
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        // Find the last valid char boundary at or before max_len
-        let boundary = s
-            .char_indices()
-            .take_while(|(i, _)| *i < max_len)
-            .last()
-            .map(|(i, c)| i + c.len_utf8())
-            .unwrap_or(0);
-        format!("{}...", &s[..boundary])
     }
 }
 

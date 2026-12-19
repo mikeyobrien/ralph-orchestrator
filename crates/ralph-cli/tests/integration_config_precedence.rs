@@ -70,6 +70,51 @@ fn hats_only_config(hat_name: &str, completion_promise: Option<&str>) -> String 
     )
 }
 
+fn run_config(
+    combined: &str,
+    extra_flags: &[&str],
+    hats: Option<&str>,
+    args: &[&str],
+) -> std::process::Output {
+    let dir = TempDir::new().expect("temp dir");
+    let config_path = dir.path().join("ralph.yml");
+    fs::write(&config_path, combined).expect("write combined config");
+    let mut cmd = common::ralph_command();
+    cmd.args(["--color", "never", "--config"])
+        .arg(config_path)
+        .args(extra_flags);
+    if let Some(hats) = hats {
+        let hats_path = dir.path().join("hats.yml");
+        fs::write(&hats_path, hats).expect("write hats file");
+        cmd.arg("--hats").arg(hats_path);
+    }
+    cmd.args(args)
+        .current_dir(dir.path())
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("execute ralph")
+}
+
+fn dry_run(prompt: &str) -> [&str; 8] {
+    [
+        "run",
+        "--dry-run",
+        "--skip-preflight",
+        "--prompt",
+        prompt,
+        "--backend",
+        "claude",
+        "--no-tui",
+    ]
+}
+
+fn parse_hats(stdout: &str) -> serde_json::Value {
+    let json_start = stdout.find('[').expect("no JSON array start in stdout");
+    let json_end = stdout.rfind(']').expect("no JSON array end in stdout");
+    let json_str = &stdout[json_start..=json_end];
+    serde_json::from_str(json_str).expect("expected valid JSON from 'hats list --format json'")
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -78,33 +123,12 @@ fn hats_only_config(hat_name: &str, completion_promise: Option<&str>) -> String 
 /// errors.  This verifies the single-file combined config path is healthy.
 #[test]
 fn test_combined_config_dry_run_succeeds() {
-    let dir = TempDir::new().expect("temp dir");
-    let config_path = dir.path().join("ralph.yml");
-    fs::write(
-        &config_path,
-        combined_config("mybuilder", "LOOP_COMPLETE", "./specs/"),
-    )
-    .expect("write combined config");
-
-    let out = common::ralph_command()
-        .args([
-            "--color",
-            "never",
-            "--config",
-            config_path.to_str().unwrap(),
-            "run",
-            "--dry-run",
-            "--skip-preflight",
-            "--prompt",
-            "hello combined",
-            "--backend",
-            "claude",
-            "--no-tui",
-        ])
-        .current_dir(dir.path())
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("execute ralph");
+    let out = run_config(
+        &combined_config("mybuilder", "LOOP_COMPLETE", "./specs/"),
+        &[],
+        None,
+        &dry_run("hello combined"),
+    );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -123,37 +147,12 @@ fn test_combined_config_dry_run_succeeds() {
 /// embedded hats are replaced).
 #[test]
 fn test_hats_file_overrides_combined_config_hats() {
-    let dir = TempDir::new().expect("temp dir");
-    let config_path = dir.path().join("ralph.yml");
-    let hats_path = dir.path().join("hats.yml");
-
-    // Combined config embeds "mybuilder"
-    fs::write(
-        &config_path,
-        combined_config("mybuilder", "LOOP_COMPLETE", "./specs/"),
-    )
-    .expect("write combined config");
-
-    // Hats file defines "myreviewer"
-    fs::write(&hats_path, hats_only_config("myreviewer", None)).expect("write hats file");
-
-    let out = common::ralph_command()
-        .args([
-            "--color",
-            "never",
-            "--config",
-            config_path.to_str().unwrap(),
-            "--hats",
-            hats_path.to_str().unwrap(),
-            "hats",
-            "list",
-            "--format",
-            "json",
-        ])
-        .current_dir(dir.path())
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("execute ralph");
+    let out = run_config(
+        &combined_config("mybuilder", "LOOP_COMPLETE", "./specs/"),
+        &[],
+        Some(&hats_only_config("myreviewer", None)),
+        &["hats", "list", "--format", "json"],
+    );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -163,11 +162,7 @@ fn test_hats_file_overrides_combined_config_hats() {
     );
 
     // Parse the JSON array
-    let json_start = stdout.find('[').expect("no JSON array start in stdout");
-    let json_end = stdout.rfind(']').expect("no JSON array end in stdout");
-    let json_str = &stdout[json_start..=json_end];
-    let hats: serde_json::Value =
-        serde_json::from_str(json_str).expect("expected valid JSON from 'hats list --format json'");
+    let hats = parse_hats(&stdout);
     let names: Vec<&str> = hats
         .as_array()
         .expect("hats JSON should be an array")
@@ -189,45 +184,12 @@ fn test_hats_file_overrides_combined_config_hats() {
 /// takes precedence over the one embedded in the combined `-c`.
 #[test]
 fn test_hats_file_event_loop_completion_promise_overrides_combined_config() {
-    let dir = TempDir::new().expect("temp dir");
-    let config_path = dir.path().join("ralph.yml");
-    let hats_path = dir.path().join("hats.yml");
-
-    // Combined config says COMBINED_DONE
-    fs::write(
-        &config_path,
-        combined_config("mybuilder", "COMBINED_DONE", "./specs/"),
-    )
-    .expect("write combined config");
-
-    // Hats file overrides to HATS_DONE
-    fs::write(
-        &hats_path,
-        hats_only_config("myreviewer", Some("HATS_DONE")),
-    )
-    .expect("write hats file");
-
-    let out = common::ralph_command()
-        .args([
-            "--color",
-            "never",
-            "--config",
-            config_path.to_str().unwrap(),
-            "--hats",
-            hats_path.to_str().unwrap(),
-            "run",
-            "--dry-run",
-            "--skip-preflight",
-            "--prompt",
-            "test promise override",
-            "--backend",
-            "claude",
-            "--no-tui",
-        ])
-        .current_dir(dir.path())
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("execute ralph");
+    let out = run_config(
+        &combined_config("mybuilder", "COMBINED_DONE", "./specs/"),
+        &[],
+        Some(&hats_only_config("myreviewer", Some("HATS_DONE"))),
+        &dry_run("test promise override"),
+    );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -250,12 +212,7 @@ fn test_hats_file_event_loop_completion_promise_overrides_combined_config() {
 /// override workflow keys like completion promise, but not runtime caps.
 #[test]
 fn test_hats_file_does_not_override_runtime_limits_from_combined_config() {
-    let dir = TempDir::new().expect("temp dir");
-    let config_path = dir.path().join("ralph.yml");
-    let hats_path = dir.path().join("hats.yml");
-
-    fs::write(
-        &config_path,
+    let out = run_config(
         r#"cli:
   backend: claude
 event_loop:
@@ -275,12 +232,9 @@ hats:
     instructions: |
       Core hat
 "#,
-    )
-    .expect("write combined config");
-
-    fs::write(
-        &hats_path,
-        r#"event_loop:
+        &[],
+        Some(
+            r#"event_loop:
   starting_event: "design.start"
   completion_promise: "HATS_DONE"
   max_iterations: 150
@@ -295,30 +249,9 @@ hats:
     instructions: |
       Hats hat
 "#,
-    )
-    .expect("write hats file");
-
-    let out = common::ralph_command()
-        .args([
-            "--color",
-            "never",
-            "--config",
-            config_path.to_str().unwrap(),
-            "--hats",
-            hats_path.to_str().unwrap(),
-            "run",
-            "--dry-run",
-            "--skip-preflight",
-            "--prompt",
-            "test runtime precedence",
-            "--backend",
-            "claude",
-            "--no-tui",
-        ])
-        .current_dir(dir.path())
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("execute ralph");
+        ),
+        &dry_run("test runtime precedence"),
+    );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -344,42 +277,12 @@ hats:
 /// and `-H` are merged), overriding whatever value was in the combined config.
 #[test]
 fn test_core_specs_dir_cli_override_applies_last() {
-    let dir = TempDir::new().expect("temp dir");
-    let config_path = dir.path().join("ralph.yml");
-    let hats_path = dir.path().join("hats.yml");
-
-    // Combined config sets specs_dir to ./original-specs/
-    fs::write(
-        &config_path,
-        combined_config("mybuilder", "LOOP_COMPLETE", "./original-specs/"),
-    )
-    .expect("write combined config");
-
-    fs::write(&hats_path, hats_only_config("myreviewer", None)).expect("write hats file");
-
-    let out = common::ralph_command()
-        .args([
-            "--color",
-            "never",
-            "--config",
-            config_path.to_str().unwrap(),
-            "--config",
-            "core.specs_dir=./custom-specs/",
-            "--hats",
-            hats_path.to_str().unwrap(),
-            "run",
-            "--dry-run",
-            "--skip-preflight",
-            "--prompt",
-            "test specs_dir override",
-            "--backend",
-            "claude",
-            "--no-tui",
-        ])
-        .current_dir(dir.path())
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("execute ralph");
+    let out = run_config(
+        &combined_config("mybuilder", "LOOP_COMPLETE", "./original-specs/"),
+        &["--config", "core.specs_dir=./custom-specs/"],
+        Some(&hats_only_config("myreviewer", None)),
+        &dry_run("test specs_dir override"),
+    );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -401,33 +304,12 @@ fn test_core_specs_dir_cli_override_applies_last() {
 /// like a file-based hats source does.
 #[test]
 fn test_builtin_hats_source_overrides_combined_config_hats() {
-    let dir = TempDir::new().expect("temp dir");
-    let config_path = dir.path().join("ralph.yml");
-
-    // Combined config embeds a "myplanner" hat
-    fs::write(
-        &config_path,
-        combined_config("myplanner", "LOOP_COMPLETE", "./specs/"),
-    )
-    .expect("write combined config");
-
-    let out = common::ralph_command()
-        .args([
-            "--color",
-            "never",
-            "--config",
-            config_path.to_str().unwrap(),
-            "--hats",
-            "builtin:code-assist",
-            "hats",
-            "list",
-            "--format",
-            "json",
-        ])
-        .current_dir(dir.path())
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("execute ralph");
+    let out = run_config(
+        &combined_config("myplanner", "LOOP_COMPLETE", "./specs/"),
+        &["--hats", "builtin:code-assist"],
+        None,
+        &["hats", "list", "--format", "json"],
+    );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -436,11 +318,7 @@ fn test_builtin_hats_source_overrides_combined_config_hats() {
         "expected success; stderr: {stderr}\nstdout: {stdout}"
     );
 
-    let json_start = stdout.find('[').expect("no JSON array start in stdout");
-    let json_end = stdout.rfind(']').expect("no JSON array end in stdout");
-    let json_str = &stdout[json_start..=json_end];
-    let hats: serde_json::Value =
-        serde_json::from_str(json_str).expect("expected valid JSON from 'hats list --format json'");
+    let hats = parse_hats(&stdout);
     let names: Vec<&str> = hats
         .as_array()
         .expect("hats JSON should be an array")

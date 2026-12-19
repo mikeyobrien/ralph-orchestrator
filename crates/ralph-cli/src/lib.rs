@@ -2,80 +2,88 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
 
-mod colors {
-    pub const DIM: &str = "\x1b[2m";
+/// ANSI color codes for terminal output.
+pub mod colors {
     pub const RESET: &str = "\x1b[0m";
-    pub const CYAN: &str = "\x1b[36m";
+    pub const BOLD: &str = "\x1b[1m";
+    pub const BOLD_CYAN: &str = "\x1b[1m\x1b[36m";
+    pub const DIM: &str = "\x1b[2m";
     pub const GREEN: &str = "\x1b[32m";
+    pub const YELLOW: &str = "\x1b[33m";
+    pub const RED: &str = "\x1b[31m";
+    pub const CYAN: &str = "\x1b[36m";
+    pub const BLUE: &str = "\x1b[34m";
+    pub const MAGENTA: &str = "\x1b[35m";
 }
 
-/// Clean diagnostic logs from .ralph/diagnostics directory
+/// Paint only the formatted value so alignment and precision ignore ANSI bytes.
+pub struct Styled<T>(pub bool, pub &'static str, pub T);
+
+impl<T: std::fmt::Display> std::fmt::Display for Styled<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.0 {
+            return self.2.fmt(f);
+        }
+        f.write_str(self.1)?;
+        self.2.fmt(f)?;
+        f.write_str(colors::RESET)
+    }
+}
+
+/// Print a color-aware confirmation. Plain output omits the check mark.
+pub fn print_success(use_colors: bool, message: impl std::fmt::Display) {
+    if use_colors {
+        println!("{} {message}", Styled(true, colors::GREEN, "✓"));
+    } else {
+        println!("{message}");
+    }
+}
+
+/// Clean diagnostic logs from .ralph/diagnostics directory.
 pub fn clean_diagnostics(workspace_root: &Path, use_colors: bool, dry_run: bool) -> Result<()> {
-    let diagnostics_dir = workspace_root.join(".ralph/diagnostics");
-
-    // Check if directory exists
-    if !diagnostics_dir.exists() {
-        if use_colors {
-            println!(
-                "{}Nothing to clean:{} Directory '{}' does not exist",
-                colors::DIM,
-                colors::RESET,
-                diagnostics_dir.display()
-            );
-        } else {
-            println!(
-                "Nothing to clean: Directory '{}' does not exist",
-                diagnostics_dir.display()
-            );
+    let path = workspace_root.join(".ralph/diagnostics");
+    clean_directory(&path, use_colors, dry_run, || {
+        if let Ok(entries) = fs::read_dir(&path) {
+            println!("  ({} session directories)", entries.count());
         }
+        Ok(())
+    })
+}
+
+/// Clean a workspace directory, running the command's preview only for a dry run.
+pub fn clean_directory(
+    path: &Path,
+    use_colors: bool,
+    dry_run: bool,
+    preview: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if !path.exists() {
+        println!(
+            "{} Directory '{}' does not exist",
+            Styled(use_colors, colors::DIM, "Nothing to clean:"),
+            path.display()
+        );
         return Ok(());
     }
-
-    // Dry run mode - list what would be deleted
     if dry_run {
-        if use_colors {
-            println!(
-                "{}Dry run mode:{} Would delete directory and all contents:",
-                colors::CYAN,
-                colors::RESET
-            );
-        } else {
-            println!("Dry run mode: Would delete directory and all contents:");
-        }
-        println!("  {}", diagnostics_dir.display());
-
-        // List directory contents (simplified for lib - just show count)
-        if let Ok(entries) = fs::read_dir(&diagnostics_dir) {
-            let count = entries.count();
-            println!("  ({} session directories)", count);
-        }
-
-        return Ok(());
+        println!(
+            "{} Would delete directory and all contents:",
+            Styled(use_colors, colors::CYAN, "Dry run mode:")
+        );
+        println!("  {}", path.display());
+        return preview();
     }
 
-    // Perform actual deletion
-    fs::remove_dir_all(&diagnostics_dir).with_context(|| {
+    fs::remove_dir_all(path).with_context(|| {
         format!(
             "Failed to delete directory '{}'. Check permissions and try again.",
-            diagnostics_dir.display()
+            path.display()
         )
     })?;
-
-    // Success message
-    if use_colors {
-        println!(
-            "{}✓{} Cleaned: Deleted '{}' and all contents",
-            colors::GREEN,
-            colors::RESET,
-            diagnostics_dir.display()
-        );
-    } else {
-        println!(
-            "Cleaned: Deleted '{}' and all contents",
-            diagnostics_dir.display()
-        );
-    }
-
+    print_success(
+        use_colors,
+        format_args!("Cleaned: Deleted '{}' and all contents", path.display()),
+    );
     Ok(())
 }
 
@@ -109,61 +117,36 @@ pub fn clean_events(workspace_root: &Path, use_colors: bool, dry_run: bool) -> R
     let targets = event_artifacts(workspace_root);
 
     if targets.is_empty() {
-        if use_colors {
-            println!(
-                "{}Nothing to clean:{} No event files found in '{}'",
-                colors::DIM,
-                colors::RESET,
-                workspace_root.join(".ralph").display()
-            );
-        } else {
-            println!(
-                "Nothing to clean: No event files found in '{}'",
-                workspace_root.join(".ralph").display()
-            );
-        }
+        println!(
+            "{} No event files found in '{}'",
+            Styled(use_colors, colors::DIM, "Nothing to clean:"),
+            workspace_root.join(".ralph").display()
+        );
         return Ok(());
     }
 
     if dry_run {
-        if use_colors {
-            println!(
-                "{}Dry run mode:{} Would delete event files:",
-                colors::CYAN,
-                colors::RESET
-            );
-        } else {
-            println!("Dry run mode: Would delete event files:");
-        }
-        for path in &targets {
-            println!("  {}", path.display());
-        }
-        return Ok(());
-    }
-
-    for path in &targets {
-        fs::remove_file(path).with_context(|| {
-            format!(
-                "Failed to delete '{}'. Check permissions and try again.",
-                path.display()
-            )
-        })?;
-    }
-
-    if use_colors {
         println!(
-            "{}✓{} Cleaned: Deleted {} event file(s)",
-            colors::GREEN,
-            colors::RESET,
-            targets.len()
+            "{} Would delete event files:",
+            Styled(use_colors, colors::CYAN, "Dry run mode:")
         );
     } else {
-        println!("Cleaned: Deleted {} event file(s)", targets.len());
+        for path in &targets {
+            fs::remove_file(path).with_context(|| {
+                format!(
+                    "Failed to delete '{}'. Check permissions and try again.",
+                    path.display()
+                )
+            })?;
+        }
+        print_success(
+            use_colors,
+            format_args!("Cleaned: Deleted {} event file(s)", targets.len()),
+        );
     }
     for path in &targets {
         println!("  {}", path.display());
     }
-
     Ok(())
 }
 

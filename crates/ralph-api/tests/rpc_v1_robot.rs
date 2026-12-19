@@ -1,106 +1,10 @@
-use std::fs;
-use std::time::Duration;
+pub mod common;
 
 use anyhow::Result;
-use futures::StreamExt;
-use reqwest::Client;
+use common::{TestServer, recv_topic_event, rpc_request};
+use ralph_api::ApiConfig;
 use serde_json::{Value, json};
-use tempfile::TempDir;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
-
-use ralph_api::{ApiConfig, RpcRuntime, serve_with_listener};
-
-type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-struct TestServer {
-    base_url: String,
-    shutdown: Option<oneshot::Sender<()>>,
-    join: tokio::task::JoinHandle<anyhow::Result<()>>,
-    runtime: RpcRuntime,
-    workspace: TempDir,
-}
-
-impl TestServer {
-    async fn start(mut config: ApiConfig) -> Self {
-        let workspace = tempfile::tempdir().expect("workspace tempdir should be created");
-        config.workspace_root = workspace.path().to_path_buf();
-
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener should bind");
-        let local_addr = listener
-            .local_addr()
-            .expect("listener local addr should exist");
-        let runtime = RpcRuntime::new(config).expect("runtime should initialize");
-        let runtime_handle = runtime.clone();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-
-        let join = tokio::spawn(async move {
-            serve_with_listener(listener, runtime, async move {
-                let _ = shutdown_rx.await;
-            })
-            .await
-        });
-
-        Self {
-            base_url: format!("http://{local_addr}"),
-            shutdown: Some(shutdown_tx),
-            join,
-            runtime: runtime_handle,
-            workspace,
-        }
-    }
-
-    fn path(&self, relative: &str) -> std::path::PathBuf {
-        self.workspace.path().join(relative)
-    }
-
-    fn ws_url(&self) -> String {
-        self.base_url.replacen("http://", "ws://", 1)
-    }
-
-    async fn stop(mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-        let result = self.join.await.expect("server task should join");
-        result.expect("server should shutdown cleanly");
-    }
-}
-
-async fn post_rpc(client: &Client, server: &TestServer, body: &Value) -> Result<(u16, Value)> {
-    let response = client
-        .post(format!("{}/rpc/v1", server.base_url))
-        .header("content-type", "application/json")
-        .json(body)
-        .send()
-        .await?;
-
-    let status = response.status().as_u16();
-    let payload = response.json::<Value>().await?;
-    Ok((status, payload))
-}
-
-fn rpc_request(id: &str, method: &str, params: Value, idempotency_key: Option<&str>) -> Value {
-    let mut request = json!({
-        "apiVersion": "v1",
-        "id": id,
-        "method": method,
-        "params": params,
-    });
-
-    if let Some(idempotency_key) = idempotency_key {
-        request["meta"] = json!({
-            "idempotencyKey": idempotency_key,
-        });
-    }
-
-    request
-}
+use std::fs;
 
 fn write_json(path: &std::path::Path, value: &Value) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -110,50 +14,17 @@ fn write_json(path: &std::path::Path, value: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn open_stream(server: &TestServer, subscription_id: &str) -> Result<WsStream> {
-    let url = format!(
-        "{}/rpc/v1/stream?subscriptionId={subscription_id}",
-        server.ws_url()
-    );
-    let (stream, _) = connect_async(url).await?;
-    Ok(stream)
-}
-
-async fn recv_topic_event(stream: &mut WsStream, topic: &str) -> Value {
-    loop {
-        let maybe_message = timeout(Duration::from_secs(4), stream.next())
-            .await
-            .expect("timed out waiting for websocket message");
-
-        let Some(message) = maybe_message else {
-            panic!("websocket closed before receiving expected topic");
-        };
-
-        let message = message.expect("websocket message should be ok");
-        let Message::Text(text) = message else {
-            continue;
-        };
-
-        let payload: Value =
-            serde_json::from_str(&text).expect("websocket event should be valid json");
-        if payload["topic"] == topic {
-            return payload;
-        }
-    }
-}
-
 #[tokio::test]
 async fn robot_question_and_checkin_return_null_or_file_payload() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     let question = rpc_request("robot-question-empty", "robot.question", json!({}), None);
-    let (status, payload) = post_rpc(&client, &server, &question).await?;
+    let (status, payload) = server.post_rpc(&question).await?;
     assert_eq!(status, 200);
     assert!(payload["result"]["question"].is_null());
 
     let checkin = rpc_request("robot-checkin-empty", "robot.checkin", json!({}), None);
-    let (status, payload) = post_rpc(&client, &server, &checkin).await?;
+    let (status, payload) = server.post_rpc(&checkin).await?;
     assert_eq!(status, 200);
     assert!(payload["result"]["checkin"].is_null());
 
@@ -177,12 +48,12 @@ async fn robot_question_and_checkin_return_null_or_file_payload() -> Result<()> 
         }),
     )?;
 
-    let (status, payload) = post_rpc(&client, &server, &question).await?;
+    let (status, payload) = server.post_rpc(&question).await?;
     assert_eq!(status, 200);
     assert_eq!(payload["result"]["question"]["id"], 7);
     assert_eq!(payload["result"]["question"]["response_token"], "token-7");
 
-    let (status, payload) = post_rpc(&client, &server, &checkin).await?;
+    let (status, payload) = server.post_rpc(&checkin).await?;
     assert_eq!(status, 200);
     assert_eq!(payload["result"]["checkin"]["iteration"], 3);
 
@@ -193,7 +64,6 @@ async fn robot_question_and_checkin_return_null_or_file_payload() -> Result<()> 
 #[tokio::test]
 async fn robot_respond_writes_web_robot_compatible_response_and_replays() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     let request = rpc_request(
         "robot-respond-1",
@@ -207,7 +77,7 @@ async fn robot_respond_writes_web_robot_compatible_response_and_replays() -> Res
         Some("idem-robot-respond-1"),
     );
 
-    let (status, payload) = post_rpc(&client, &server, &request).await?;
+    let (status, payload) = server.post_rpc(&request).await?;
     assert_eq!(status, 200);
     assert_eq!(payload["result"]["questionId"], 7);
     assert_eq!(payload["result"]["response"], "Approved");
@@ -220,7 +90,7 @@ async fn robot_respond_writes_web_robot_compatible_response_and_replays() -> Res
     assert_eq!(response_file["response"], "Approved");
 
     fs::remove_file(server.path(".ralph/api/robot-response.json"))?;
-    let (replay_status, replay_payload) = post_rpc(&client, &server, &request).await?;
+    let (replay_status, replay_payload) = server.post_rpc(&request).await?;
     assert_eq!(replay_status, status);
     assert_eq!(replay_payload, payload);
     assert!(
@@ -235,7 +105,6 @@ async fn robot_respond_writes_web_robot_compatible_response_and_replays() -> Res
 #[tokio::test]
 async fn robot_guidance_appends_to_current_events_and_replays() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     fs::create_dir_all(server.path(".ralph"))?;
     fs::write(
@@ -250,7 +119,7 @@ async fn robot_guidance_appends_to_current_events_and_replays() -> Result<()> {
         Some("idem-robot-guidance-1"),
     );
 
-    let (status, payload) = post_rpc(&client, &server, &request).await?;
+    let (status, payload) = server.post_rpc(&request).await?;
     assert_eq!(status, 200);
     assert_eq!(payload["result"]["text"], "Focus on cancellation");
 
@@ -261,7 +130,7 @@ async fn robot_guidance_appends_to_current_events_and_replays() -> Result<()> {
     assert_eq!(event["topic"], "human.guidance");
     assert_eq!(event["payload"], "Focus on cancellation");
 
-    let (replay_status, replay_payload) = post_rpc(&client, &server, &request).await?;
+    let (replay_status, replay_payload) = server.post_rpc(&request).await?;
     assert_eq!(replay_status, status);
     assert_eq!(replay_payload, payload);
     let replay_events = fs::read_to_string(server.path(".ralph/events-active.jsonl"))?;
@@ -278,7 +147,6 @@ async fn robot_guidance_appends_to_current_events_and_replays() -> Result<()> {
 #[tokio::test]
 async fn robot_guidance_rejects_parent_dir_current_events_marker() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     fs::create_dir_all(server.path(".ralph"))?;
     fs::write(server.path(".ralph/current-events"), "../outside.jsonl")?;
@@ -290,7 +158,7 @@ async fn robot_guidance_rejects_parent_dir_current_events_marker() -> Result<()>
         Some("idem-robot-guidance-traversal"),
     );
 
-    let (status, payload) = post_rpc(&client, &server, &request).await?;
+    let (status, payload) = server.post_rpc(&request).await?;
     assert_eq!(status, 400);
     assert_eq!(payload["error"]["code"], "INVALID_PARAMS");
     assert!(
@@ -305,7 +173,6 @@ async fn robot_guidance_rejects_parent_dir_current_events_marker() -> Result<()>
 #[tokio::test]
 async fn robot_methods_require_idempotency_for_mutations() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     let respond = rpc_request(
         "robot-respond-no-idem",
@@ -318,7 +185,7 @@ async fn robot_methods_require_idempotency_for_mutations() -> Result<()> {
         }),
         None,
     );
-    let (status, payload) = post_rpc(&client, &server, &respond).await?;
+    let (status, payload) = server.post_rpc(&respond).await?;
     assert_eq!(status, 400);
     assert_eq!(payload["error"]["code"], "INVALID_PARAMS");
 
@@ -328,7 +195,7 @@ async fn robot_methods_require_idempotency_for_mutations() -> Result<()> {
         json!({ "text": "Keep going" }),
         None,
     );
-    let (status, payload) = post_rpc(&client, &server, &guidance).await?;
+    let (status, payload) = server.post_rpc(&guidance).await?;
     assert_eq!(status, 400);
     assert_eq!(payload["error"]["code"], "INVALID_PARAMS");
 
@@ -339,7 +206,6 @@ async fn robot_methods_require_idempotency_for_mutations() -> Result<()> {
 #[tokio::test]
 async fn robot_stream_topics_accept_rpc_side_effects_and_internal_publish() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     let subscribe = rpc_request(
         "robot-stream-sub",
@@ -347,12 +213,12 @@ async fn robot_stream_topics_accept_rpc_side_effects_and_internal_publish() -> R
         json!({ "topics": ["robot.response.received", "robot.question.asked"] }),
         None,
     );
-    let (status, subscribe_payload) = post_rpc(&client, &server, &subscribe).await?;
+    let (status, subscribe_payload) = server.post_rpc(&subscribe).await?;
     assert_eq!(status, 200);
     let subscription_id = subscribe_payload["result"]["subscriptionId"]
         .as_str()
         .unwrap();
-    let mut stream = open_stream(&server, subscription_id).await?;
+    let mut stream = server.open_stream(subscription_id).await?;
 
     let respond = rpc_request(
         "robot-stream-respond",
@@ -365,7 +231,7 @@ async fn robot_stream_topics_accept_rpc_side_effects_and_internal_publish() -> R
         }),
         Some("idem-robot-stream-respond"),
     );
-    let (status, response) = post_rpc(&client, &server, &respond).await?;
+    let (status, response) = server.post_rpc(&respond).await?;
     assert_eq!(status, 200);
     assert_eq!(response["result"]["questionId"], 9);
 
@@ -407,7 +273,6 @@ async fn robot_stream_topics_accept_rpc_side_effects_and_internal_publish() -> R
 #[tokio::test]
 async fn robot_internal_publish_is_not_public_http_method() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     let request = rpc_request(
         "robot-stream-internal-public",
@@ -420,7 +285,7 @@ async fn robot_internal_publish_is_not_public_http_method() -> Result<()> {
         }),
         None,
     );
-    let (status, payload) = post_rpc(&client, &server, &request).await?;
+    let (status, payload) = server.post_rpc(&request).await?;
 
     assert_eq!(status, 404);
     assert_eq!(payload["error"]["code"], "METHOD_NOT_FOUND");

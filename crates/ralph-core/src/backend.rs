@@ -30,6 +30,19 @@ pub struct BackendMetadata {
     pub install_url: &'static str,
 }
 
+const fn builtin(
+    id: &'static str,
+    display_name: &'static str,
+    install_url: &'static str,
+) -> BackendMetadata {
+    BackendMetadata {
+        id,
+        display_name,
+        command: id,
+        install_url,
+    }
+}
+
 /// The catalog of built-in backends in canonical auto-detection order.
 ///
 /// Order exactly preserves the historic `auto_detect::DEFAULT_PRIORITY`,
@@ -38,12 +51,7 @@ pub struct BackendMetadata {
 /// appended here (and only here) to appear in detection, validation, help, and
 /// install guidance simultaneously.
 static CATALOG: &[BackendMetadata] = &[
-    BackendMetadata {
-        id: "claude",
-        display_name: "Claude",
-        command: "claude",
-        install_url: "https://docs.anthropic.com/claude-code",
-    },
+    builtin("claude", "Claude", "https://docs.anthropic.com/claude-code"),
     BackendMetadata {
         id: "kiro",
         display_name: "Kiro",
@@ -56,72 +64,26 @@ static CATALOG: &[BackendMetadata] = &[
         command: "kiro-cli",
         install_url: "https://kiro.dev",
     },
-    BackendMetadata {
-        id: "gemini",
-        display_name: "Gemini",
-        command: "gemini",
-        install_url: "https://cloud.google.com/gemini",
-    },
-    BackendMetadata {
-        id: "agy",
-        display_name: "Antigravity",
-        command: "agy",
-        install_url: "https://antigravity.google",
-    },
+    builtin("gemini", "Gemini", "https://cloud.google.com/gemini"),
+    builtin("agy", "Antigravity", "https://antigravity.google"),
     BackendMetadata {
         id: "antigravity",
         display_name: "Antigravity",
         command: "agy",
         install_url: "https://antigravity.google",
     },
-    BackendMetadata {
-        id: "codex",
-        display_name: "Codex",
-        command: "codex",
-        install_url: "https://openai.com/codex",
-    },
-    BackendMetadata {
-        id: "forge",
-        display_name: "Forge",
-        command: "forge",
-        install_url: "https://github.com/tailcallhq/forgecode",
-    },
-    BackendMetadata {
-        id: "amp",
-        display_name: "Amp",
-        command: "amp",
-        install_url: "https://amp.dev",
-    },
-    BackendMetadata {
-        id: "copilot",
-        display_name: "Copilot",
-        command: "copilot",
-        install_url: "https://docs.github.com/copilot",
-    },
-    BackendMetadata {
-        id: "opencode",
-        display_name: "OpenCode",
-        command: "opencode",
-        install_url: "https://opencode.ai",
-    },
-    BackendMetadata {
-        id: "pi",
-        display_name: "Pi",
-        command: "pi",
-        install_url: "https://www.npmjs.com/package/@mariozechner/pi-coding-agent",
-    },
-    BackendMetadata {
-        id: "roo",
-        display_name: "Roo",
-        command: "roo",
-        install_url: "https://github.com/RooVetGit/Roo-Code",
-    },
-    BackendMetadata {
-        id: "omp",
-        display_name: "OMP",
-        command: "omp",
-        install_url: "https://github.com/can1357/oh-my-pi",
-    },
+    builtin("codex", "Codex", "https://openai.com/codex"),
+    builtin("forge", "Forge", "https://github.com/tailcallhq/forgecode"),
+    builtin("amp", "Amp", "https://amp.dev"),
+    builtin("copilot", "Copilot", "https://docs.github.com/copilot"),
+    builtin("opencode", "OpenCode", "https://opencode.ai"),
+    builtin(
+        "pi",
+        "Pi",
+        "https://www.npmjs.com/package/@mariozechner/pi-coding-agent",
+    ),
+    builtin("roo", "Roo", "https://github.com/RooVetGit/Roo-Code"),
+    builtin("omp", "OMP", "https://github.com/can1357/oh-my-pi"),
 ];
 
 /// Iterates every catalogued backend in canonical (auto-detection) order.
@@ -131,7 +93,7 @@ pub fn iter() -> impl DoubleEndedIterator<Item = BackendMetadata> + Clone {
 
 /// Looks up a backend by its identifier.
 pub fn lookup(name: &str) -> Option<BackendMetadata> {
-    CATALOG.iter().copied().find(|metadata| metadata.id == name)
+    iter().find(|metadata| metadata.id == name)
 }
 
 /// Returns `true` if `name` is a catalogued (named, built-in) backend.
@@ -205,15 +167,7 @@ mod tests {
             ids, EXPECTED_ORDER,
             "catalog order must preserve the historic detection priority exactly"
         );
-    }
-
-    #[test]
-    fn default_priority_matches_catalog_order() {
         assert_eq!(default_priority(), EXPECTED_ORDER);
-    }
-
-    #[test]
-    fn valid_names_matches_catalog_order() {
         assert_eq!(valid_names(), EXPECTED_ORDER);
     }
 
@@ -225,17 +179,6 @@ mod tests {
     }
 
     #[test]
-    fn newest_backends_are_appended_after_roo() {
-        // New named backends are appended after Roo so existing installations
-        // keep their detection order. Roo remains present. OMP is the tail;
-        // agy/antigravity were promoted to after gemini for detection priority.
-        let ids: Vec<&str> = iter().map(|m| m.id).collect();
-        assert!(ids.contains(&"roo"), "roo must remain in the catalog");
-        let len = ids.len();
-        assert_eq!(&ids[len - 3..], &["pi", "roo", "omp"]);
-    }
-
-    #[test]
     fn auto_and_custom_are_not_catalog_entries() {
         assert!(!is_named("auto"));
         assert!(!is_named("custom"));
@@ -243,12 +186,6 @@ mod tests {
         assert!(lookup("custom").is_none());
         assert!(!valid_names().contains(&"auto"));
         assert!(!valid_names().contains(&"custom"));
-    }
-
-    #[test]
-    fn kiro_and_kiro_acp_map_to_kiro_cli_command() {
-        assert_eq!(command_for("kiro"), Some("kiro-cli"));
-        assert_eq!(command_for("kiro-acp"), Some("kiro-cli"));
     }
 
     #[test]

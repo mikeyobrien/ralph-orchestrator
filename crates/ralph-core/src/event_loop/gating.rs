@@ -46,6 +46,22 @@ impl EventLoop {
     /// Returns the blocked event that replaces it when the gate fails, and
     /// `None` when there is no gate or every requirement passes.
     pub(super) fn gate_event(&mut self, topic: &str, payload: &str) -> Option<Event> {
+        if let Some(blocked) = self.project_gate(topic, payload) {
+            return Some(blocked);
+        }
+        let hat = self
+            .state
+            .last_active_hat_ids
+            .first()
+            .map_or("", |id| id.as_str());
+        self.review
+            .as_mut()?
+            .observe(hat, topic, payload)
+            .err()
+            .map(|event| *event)
+    }
+
+    fn project_gate(&mut self, topic: &str, payload: &str) -> Option<Event> {
         let gate = self.config.gates.iter().find(|gate| gate.event == topic)?;
 
         // Events processed before any iteration recorded HEAD cannot prove a

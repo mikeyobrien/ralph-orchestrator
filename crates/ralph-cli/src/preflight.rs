@@ -2,9 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::{ArgAction, Parser, ValueEnum};
-use ralph_core::{
-    CheckResult, CheckStatus, HatConfig, PreflightReport, PreflightRunner, RalphConfig,
-};
+use ralph_core::{CheckStatus, HatConfig, PreflightReport, PreflightRunner, RalphConfig};
 use serde_yaml::{Mapping, Value};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -64,7 +62,10 @@ pub async fn execute(
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         PreflightFormat::Human => {
-            print_human_report(&report, &source_label, use_colors, args.strict);
+            print_checks("Preflight", &report, &source_label, use_colors);
+            if args.strict && report.warnings > 0 {
+                println!("Note: strict mode treats warnings as failures.");
+            }
         }
     }
 
@@ -107,27 +108,37 @@ fn validate_checks(runner: &PreflightRunner, checks: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn print_human_report(report: &PreflightReport, source: &str, use_colors: bool, strict: bool) {
-    use crate::display::colors;
+pub(crate) fn print_checks(label: &str, report: &PreflightReport, source: &str, use_colors: bool) {
+    use crate::display::{Styled, colors, print_verdict};
 
-    println!("Preflight checks for {}", source);
-    println!();
-
-    let name_width = report
+    println!("{label} checks for {source}\n");
+    let width = report
         .checks
         .iter()
         .map(|check| check.name.len())
         .max()
         .unwrap_or(4)
         .max(4);
-
     for check in &report.checks {
-        print_check_line(check, name_width, use_colors);
+        let (status, color) = match check.status {
+            CheckStatus::Pass => ("OK", colors::GREEN),
+            CheckStatus::Warn => ("WARN", colors::YELLOW),
+            CheckStatus::Fail => ("FAIL", colors::RED),
+        };
+        println!(
+            "  {:<4} {:<width$} {}",
+            Styled(use_colors, color, status),
+            check.name,
+            check.label
+        );
+        if let Some(message) = &check.message {
+            for line in message.lines() {
+                println!("      {line}");
+            }
+        }
     }
-
     println!();
 
-    let result = if report.passed { "PASS" } else { "FAIL" };
     let mut details = Vec::new();
     if report.failures > 0 {
         details.push(format!("{} failure(s)", report.failures));
@@ -135,66 +146,12 @@ fn print_human_report(report: &PreflightReport, source: &str, use_colors: bool, 
     if report.warnings > 0 {
         details.push(format!("{} warning(s)", report.warnings));
     }
-
-    let detail_text = if details.is_empty() {
+    let detail = if details.is_empty() {
         String::new()
     } else {
         format!(" ({})", details.join(", "))
     };
-
-    if use_colors {
-        let color = if report.passed {
-            colors::GREEN
-        } else {
-            colors::RED
-        };
-        println!(
-            "Result: {color}{result}{reset}{detail}",
-            reset = colors::RESET,
-            detail = detail_text
-        );
-    } else {
-        println!("Result: {result}{detail}", detail = detail_text);
-    }
-
-    if strict && report.warnings > 0 {
-        println!("Note: strict mode treats warnings as failures.");
-    }
-}
-
-fn print_check_line(check: &CheckResult, name_width: usize, use_colors: bool) {
-    use crate::display::colors;
-
-    let (status_text, color) = match check.status {
-        CheckStatus::Pass => ("OK", colors::GREEN),
-        CheckStatus::Warn => ("WARN", colors::YELLOW),
-        CheckStatus::Fail => ("FAIL", colors::RED),
-    };
-
-    let status_padded = format!("{status_text:<4}");
-    let status_display = if use_colors {
-        format!(
-            "{color}{status}{reset}",
-            status = status_padded,
-            reset = colors::RESET
-        )
-    } else {
-        status_padded
-    };
-
-    println!(
-        "  {status} {name:<width$} {label}",
-        status = status_display,
-        name = check.name,
-        width = name_width,
-        label = check.label
-    );
-
-    if let Some(message) = &check.message {
-        for line in message.lines() {
-            println!("      {line}");
-        }
-    }
+    print_verdict(report.passed, &detail, use_colors);
 }
 
 pub(crate) async fn load_config_for_preflight(
@@ -205,6 +162,7 @@ pub(crate) async fn load_config_for_preflight(
 
     validate_core_config_shape(&core_value, &core_label)?;
 
+    let mut preset_gates = Vec::<String>::new();
     if let Some(source) = hats_source {
         if let Some(mapping) = core_value.as_mapping()
             && (mapping_get(mapping, "hats").is_some() || mapping_get(mapping, "events").is_some())
@@ -228,12 +186,23 @@ pub(crate) async fn load_config_for_preflight(
 
         let hats_value = load_hats_value(source).await?;
         validate_hats_config_shape(&hats_value, &source.label())?;
+        // Astra opts into a mandatory QA gate. Keep the existing overlay
+        // policy for other collections and never replace project gates.
+        if matches!(source, HatsSource::Builtin(name) if name == "code-assist-astra") {
+            preset_gates =
+                serde_yaml::from_value(hats_value["event_loop"]["required_events"].clone())?;
+        }
         core_value = merge_hats_overlay(core_value, hats_value)?;
     }
 
     let mut config: RalphConfig = serde_yaml::from_value(core_value)
         .with_context(|| format!("Failed to parse merged core config from {}", core_label))?;
 
+    for gate in preset_gates {
+        if !config.event_loop.required_events.contains(&gate) {
+            config.event_loop.required_events.push(gate);
+        }
+    }
     config.normalize();
     config.core.workspace_root =
         std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
@@ -274,6 +243,24 @@ pub(crate) fn config_source_label(
     } else {
         core_label
     }
+}
+
+async fn fetch_config_value(url: &str, kind: &str) -> Result<Value> {
+    info!("Fetching {kind} config from {url}");
+    let response = reqwest::get(url)
+        .await
+        .with_context(|| format!("Failed to fetch {kind} config from {url}"))?;
+    if !response.status().is_success() {
+        anyhow::bail!(
+            "Failed to fetch {kind} config from {url}: HTTP {}",
+            response.status()
+        );
+    }
+    let content = response
+        .text()
+        .await
+        .with_context(|| format!("Failed to read {kind} config content from {url}"))?;
+    config_resolution::parse_yaml_value(&content, url)
 }
 
 async fn load_core_value(
@@ -320,26 +307,12 @@ async fn load_core_value(
                 );
             }
             ConfigSource::Remote(url) => {
-                info!("Fetching core config from {}", url);
-                let response = reqwest::get(url)
-                    .await
-                    .with_context(|| format!("Failed to fetch core config from {}", url))?;
-
-                if !response.status().is_success() {
-                    anyhow::bail!(
-                        "Failed to fetch core config from {}: HTTP {}",
-                        url,
-                        response.status()
-                    );
-                }
-
-                let content = response
-                    .text()
-                    .await
-                    .with_context(|| format!("Failed to read core config content from {}", url))?;
-
-                let value = config_resolution::parse_yaml_value(&content, url)?;
-                reject_hat_imports_in_config_value(&value, url, UnsupportedImportSource::Remote)?;
+                let value = fetch_config_value(url, "core").await?;
+                reject_hat_imports_in_hats_source_value(
+                    &value,
+                    url,
+                    UnsupportedImportSource::Remote,
+                )?;
                 (Some(value), url.clone(), false)
             }
             ConfigSource::Override { .. } => unreachable!("Partitioned out overrides"),
@@ -439,29 +412,11 @@ async fn load_hats_value(source: &HatsSource) -> Result<Value> {
             let label = path.display().to_string();
             let value = config_resolution::parse_yaml_value(&content, &label)?;
             let mut value = normalize_hats_source_value(value, &label)?;
-            resolve_hat_imports_in_hats_source_value(&mut value, source_base_dir(path), &label)?;
+            resolve_imports(&mut value, source_base_dir(path), &label, "Hats config")?;
             Ok(value)
         }
         HatsSource::Remote(url) => {
-            info!("Fetching hats config from {}", url);
-            let response = reqwest::get(url)
-                .await
-                .with_context(|| format!("Failed to fetch hats config from {}", url))?;
-
-            if !response.status().is_success() {
-                anyhow::bail!(
-                    "Failed to fetch hats config from {}: HTTP {}",
-                    url,
-                    response.status()
-                );
-            }
-
-            let content = response
-                .text()
-                .await
-                .with_context(|| format!("Failed to read hats config content from {}", url))?;
-
-            let value = config_resolution::parse_yaml_value(&content, url)?;
+            let value = fetch_config_value(url, "hats").await?;
             let value = normalize_hats_source_value(value, url)?;
             reject_hat_imports_in_hats_source_value(&value, url, UnsupportedImportSource::Remote)?;
             Ok(value)
@@ -565,39 +520,22 @@ fn source_base_dir(path: &Path) -> &Path {
 fn resolve_hat_imports_in_config_value(
     value: &mut Value,
     base_dir: &Path,
-    source_label: &str,
+    label: &str,
 ) -> Result<()> {
-    let Some(mapping) = value.as_mapping_mut() else {
-        return Ok(());
-    };
-
-    let Some(hats_value) = mapping_get_mut(mapping, "hats") else {
-        return Ok(());
-    };
-
-    let hats = hats_value
-        .as_mapping_mut()
-        .ok_or_else(|| anyhow::anyhow!("Config '{}' hats must be a YAML mapping", source_label))?;
-    resolve_hat_imports(hats, base_dir, source_label)
+    resolve_imports(value, base_dir, label, "Config")
 }
 
-fn resolve_hat_imports_in_hats_source_value(
-    value: &mut Value,
-    base_dir: &Path,
-    source_label: &str,
-) -> Result<()> {
-    let Some(mapping) = value.as_mapping_mut() else {
+fn resolve_imports(value: &mut Value, base_dir: &Path, label: &str, kind: &str) -> Result<()> {
+    let Some(hats) = value
+        .as_mapping_mut()
+        .and_then(|m| mapping_get_mut(m, "hats"))
+    else {
         return Ok(());
     };
-
-    let Some(hats_value) = mapping_get_mut(mapping, "hats") else {
-        return Ok(());
-    };
-
-    let hats = hats_value.as_mapping_mut().ok_or_else(|| {
-        anyhow::anyhow!("Hats config '{}' hats must be a YAML mapping", source_label)
-    })?;
-    resolve_hat_imports(hats, base_dir, source_label)
+    let hats = hats
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow::anyhow!("{kind} '{label}' hats must be a YAML mapping"))?;
+    resolve_hat_imports(hats, base_dir, label)
 }
 
 fn resolve_hat_imports(hats: &mut Mapping, base_dir: &Path, source_label: &str) -> Result<()> {
@@ -701,45 +639,18 @@ enum UnsupportedImportSource {
     PresetDir,
 }
 
-fn reject_hat_imports_in_config_value(
-    value: &Value,
-    source_label: &str,
-    source: UnsupportedImportSource,
-) -> Result<()> {
-    let Some(mapping) = value.as_mapping() else {
-        return Ok(());
-    };
-    let Some(hats_value) = mapping_get(mapping, "hats") else {
-        return Ok(());
-    };
-    let Some(hats) = hats_value.as_mapping() else {
-        return Ok(());
-    };
-    reject_hat_imports_in_mapping(hats, source_label, source)
-}
-
 fn reject_hat_imports_in_hats_source_value(
     value: &Value,
     source_label: &str,
     source: UnsupportedImportSource,
 ) -> Result<()> {
-    let Some(mapping) = value.as_mapping() else {
+    let Some(hats) = value
+        .as_mapping()
+        .and_then(|m| mapping_get(m, "hats"))
+        .and_then(Value::as_mapping)
+    else {
         return Ok(());
     };
-    let Some(hats_value) = mapping_get(mapping, "hats") else {
-        return Ok(());
-    };
-    let Some(hats) = hats_value.as_mapping() else {
-        return Ok(());
-    };
-    reject_hat_imports_in_mapping(hats, source_label, source)
-}
-
-fn reject_hat_imports_in_mapping(
-    hats: &Mapping,
-    source_label: &str,
-    source: UnsupportedImportSource,
-) -> Result<()> {
     for (hat_key, hat_value) in hats {
         let Some(hat) = hat_value.as_mapping() else {
             continue;
@@ -1609,6 +1520,88 @@ fragments:
         let hats: Value = serde_yaml::from_str("fragments: []").unwrap();
         let err = merge_hats_overlay(core, hats).unwrap_err();
         assert!(err.to_string().contains("core 'fragments'"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn astra_routes_builds_and_requires_independent_signoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = dir.path().join("ralph.yml");
+        std::fs::write(&core, "event_loop: {required_events: [project.checked]}").unwrap();
+        let source = HatsSource::Builtin("code-assist-astra".into());
+        let config = load_config_for_preflight(&[ConfigSource::File(core)], Some(&source))
+            .await
+            .unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config.event_loop.required_events,
+            ["project.checked", "qa.signed"]
+        );
+        assert_eq!(
+            config.event_loop.starting_event.as_deref(),
+            Some("build.start")
+        );
+        let hats = &config.hats;
+        for (id, command, args) in [
+            (
+                "owner",
+                "codex",
+                &[
+                    "-m",
+                    "gpt-6.3-astra",
+                    "-c",
+                    r#"model_reasoning_effort="high""#,
+                ][..],
+            ),
+            (
+                "finalizer",
+                "codex",
+                &[
+                    "-m",
+                    "gpt-6.3-astra",
+                    "-c",
+                    r#"model_reasoning_effort="medium""#,
+                ],
+            ),
+            (
+                "qa",
+                "agy",
+                &["--model", "gemini-4-neon-high", "--mode", "auto", "--print"],
+            ),
+        ] {
+            let backend =
+                ralph_adapters::CliBackend::from_hat_backend(hats[id].backend.as_ref().unwrap())
+                    .unwrap();
+            assert_eq!(backend.command, command);
+            assert_eq!(
+                &backend.args[backend.args.len() - args.len()..],
+                args,
+                "{id}"
+            );
+        }
+        assert_eq!(hats.len(), 3);
+        assert_eq!(hats["owner"].triggers, ["build.start", "qa.rejected"]);
+        assert_eq!(hats["qa"].triggers, ["qa.ready"]);
+        assert_eq!(hats["finalizer"].triggers, ["qa.signed"]);
+        let registry = ralph_core::HatRegistry::from_config(&config);
+        for (sender, topic, recipient) in [
+            ("owner", "qa.ready", "qa"),
+            ("qa", "qa.rejected", "owner"),
+            ("qa", "qa.signed", "finalizer"),
+            ("finalizer", "qa.rejected", "owner"),
+        ] {
+            assert!(registry.can_publish(&ralph_proto::HatId::new(sender), topic));
+            let subscribers = registry.subscribers(&ralph_proto::Topic::new(topic));
+            assert_eq!(subscribers.len(), 1, "{topic}");
+            assert_eq!(subscribers[0].id.as_str(), recipient, "{topic}");
+        }
+        for (id, hat) in hats {
+            assert_eq!(hat.timeout, Some(1800));
+            assert_eq!(hat.publishes.iter().any(|e| e == "qa.signed"), id == "qa");
+            assert_eq!(
+                hat.publishes.iter().any(|e| e == "LOOP_COMPLETE"),
+                matches!(id.as_str(), "qa" | "finalizer")
+            );
+        }
     }
 
     #[tokio::test]

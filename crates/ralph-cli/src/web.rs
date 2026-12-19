@@ -831,40 +831,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn check_tsx_version_blocks_known_bad_release() {
-        let temp_dir = TempDir::new().expect("temp dir");
-        let backend_dir = temp_dir.path().join("server");
-        std::fs::create_dir_all(&backend_dir).expect("backend dir");
-        let npx_path = write_fake_executable(temp_dir.path(), "npx", "echo 4.20.0");
-        let err =
-            check_tsx_version_with(&backend_dir, npx_path.as_os_str()).expect_err("tsx error");
-        let msg = format!("{err}");
-        assert!(msg.contains("tsx 4.20.0"), "msg: {msg}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn check_tsx_version_blocks_known_bad_release_with_v_prefix() {
-        let temp_dir = TempDir::new().expect("temp dir");
-        let backend_dir = temp_dir.path().join("server");
-        std::fs::create_dir_all(&backend_dir).expect("backend dir");
-        let npx_path = write_fake_executable(temp_dir.path(), "npx", "echo v4.20.0");
-        let err =
-            check_tsx_version_with(&backend_dir, npx_path.as_os_str()).expect_err("tsx error");
-        let msg = format!("{err}");
-        assert!(msg.contains("tsx 4.20.0"), "msg: {msg}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn check_tsx_version_blocks_known_bad_release_with_label() {
-        let temp_dir = TempDir::new().expect("temp dir");
-        let backend_dir = temp_dir.path().join("server");
-        std::fs::create_dir_all(&backend_dir).expect("backend dir");
-        let npx_path = write_fake_executable(temp_dir.path(), "npx", "echo tsx v4.20.0");
-        let err =
-            check_tsx_version_with(&backend_dir, npx_path.as_os_str()).expect_err("tsx error");
-        let msg = format!("{err}");
-        assert!(msg.contains("tsx 4.20.0"), "msg: {msg}");
+        for version in ["4.20.0", "v4.20.0", "tsx v4.20.0"] {
+            let temp_dir = TempDir::new().expect("temp dir");
+            let backend_dir = temp_dir.path().join("server");
+            std::fs::create_dir_all(&backend_dir).expect("backend dir");
+            let npx_path =
+                write_fake_executable(temp_dir.path(), "npx", &format!("echo {version}"));
+            let err =
+                check_tsx_version_with(&backend_dir, npx_path.as_os_str()).expect_err("tsx error");
+            assert!(err.to_string().contains("tsx 4.20.0"), "{version}: {err}");
+        }
     }
 
     #[cfg(unix)]

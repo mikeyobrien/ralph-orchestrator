@@ -27,7 +27,7 @@ use crate::copilot_stream::{
     CopilotStreamParser, CopilotStreamState, dispatch_copilot_stream_event,
 };
 use crate::pi_family::PiFamilySessionState;
-use crate::stream_handler::{SessionResult, StreamHandler};
+use crate::stream_handler::{QuietStreamHandler, SessionResult, StreamHandler};
 #[cfg(unix)]
 use nix::sys::signal::{Signal, kill};
 #[cfg(unix)]
@@ -205,6 +205,7 @@ impl Default for CtrlCState {
 
 /// Executor for running prompts in a pseudo-terminal.
 pub struct PtyExecutor {
+    deadline: Option<Instant>,
     backend: CliBackend,
     config: PtyConfig,
     // Channel ends for TUI integration
@@ -228,6 +229,19 @@ pub struct PtyExecutor {
 }
 
 impl PtyExecutor {
+    /// Reset the wall-clock deadline when this executor starts a new turn.
+    pub fn set_wall_limit(&mut self, limit: Duration) {
+        self.deadline = Some(Instant::now() + limit);
+    }
+
+    fn remaining(&self, idle: Option<Duration>, activity: Instant) -> Option<Duration> {
+        idle.map(|duration| activity + duration)
+            .into_iter()
+            .chain(self.deadline)
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
     /// Creates a new PTY executor with the given backend and configuration.
     pub fn new(backend: CliBackend, config: PtyConfig) -> Self {
         let (output_tx, output_rx) = mpsc::unbounded_channel();
@@ -236,6 +250,7 @@ impl PtyExecutor {
         let (terminated_tx, terminated_rx) = watch::channel(false);
 
         Self {
+            deadline: None,
             backend,
             config,
             output_tx,
@@ -358,6 +373,67 @@ impl PtyExecutor {
         Ok((pair, child, stdin_input, temp_file))
     }
 
+    // A blocking read must not delay the interrupt/timeout select loop.
+    // Mirror bytes to the TUI before sending them to the bounded output queue.
+    fn spawn_output_reader(
+        &self,
+        mut reader: Box<dyn Read + Send>,
+        stop: &Arc<AtomicBool>,
+        mode: ReaderMode,
+    ) -> mpsc::Receiver<OutputEvent> {
+        let (output_tx, output_rx) = mpsc::channel::<OutputEvent>(256);
+        let stop = Arc::clone(stop);
+        let tui_output_tx = self.tui_mode.then(|| self.output_tx.clone());
+        let delay = match mode {
+            ReaderMode::Observe => Duration::from_millis(10),
+            ReaderMode::Interactive => Duration::from_millis(1),
+        };
+
+        debug!(?mode, "Spawning PTY output reader thread");
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    debug!("PTY reader: termination requested");
+                    break;
+                }
+
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        debug!("PTY reader: EOF");
+                        let _ = output_tx.blocking_send(OutputEvent::Eof);
+                        break;
+                    }
+                    Ok(n) => {
+                        let data = buf[..n].to_vec();
+                        // Send to TUI channel if connected
+                        if let Some(ref tx) = tui_output_tx {
+                            let _ = tx.send(data.clone());
+                        }
+                        // Send to main loop
+                        if output_tx.blocking_send(OutputEvent::Data(data)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(delay);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        match mode {
+                            ReaderMode::Observe => debug!(error = %e, "PTY reader error"),
+                            ReaderMode::Interactive => warn!("PTY output reader: error - {}", e),
+                        }
+                        let _ = output_tx.blocking_send(OutputEvent::Error(e.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+        output_rx
+    }
+
     /// Runs in observe mode (output-only, no input forwarding).
     ///
     /// This is an async function that listens for interrupt signals via the shared
@@ -377,8 +453,43 @@ impl PtyExecutor {
     pub async fn run_observe(
         &self,
         prompt: &str,
-        mut interrupt_rx: tokio::sync::watch::Receiver<bool>,
+        interrupt_rx: tokio::sync::watch::Receiver<bool>,
     ) -> io::Result<PtyExecutionResult> {
+        self.observe::<QuietStreamHandler>(prompt, interrupt_rx, None)
+            .await
+    }
+
+    /// Runs in observe mode with streaming event handling for JSON output.
+    ///
+    /// When the backend's output format is `StreamJson`, this method parses
+    /// NDJSON lines and dispatches events to the provided handler for real-time
+    /// display. For `Text` format, behaves identically to `run_observe`.
+    ///
+    /// # Arguments
+    /// * `prompt` - The prompt to execute
+    /// * `interrupt_rx` - Watch channel receiver for interrupt signals
+    /// * `handler` - Handler to receive streaming events
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if PTY allocation fails, the command cannot be spawned,
+    /// or an I/O error occurs during output handling.
+    pub async fn run_observe_streaming<H: StreamHandler>(
+        &self,
+        prompt: &str,
+        interrupt_rx: tokio::sync::watch::Receiver<bool>,
+        handler: &mut H,
+    ) -> io::Result<PtyExecutionResult> {
+        self.observe(prompt, interrupt_rx, Some(handler)).await
+    }
+
+    async fn observe<H: StreamHandler>(
+        &self,
+        prompt: &str,
+        mut interrupt_rx: watch::Receiver<bool>,
+        handler: Option<&mut H>,
+    ) -> io::Result<PtyExecutionResult> {
+        let mut stream = handler.map(|handler| PtyStream::new(self, handler));
         // Keep temp_file alive for the duration of execution (large prompts use temp files)
         let (pair, mut child, stdin_input, _temp_file) = self.spawn_pty(prompt)?;
 
@@ -404,324 +515,6 @@ impl PtyExecutor {
         drop(pair.slave);
 
         let mut output = Vec::new();
-        let timeout_duration = if !self.config.interactive || self.config.idle_timeout_secs == 0 {
-            None
-        } else {
-            Some(Duration::from_secs(u64::from(
-                self.config.idle_timeout_secs,
-            )))
-        };
-
-        let mut termination = TerminationType::Natural;
-        let mut last_activity = Instant::now();
-
-        // Flag for termination request (shared with reader thread)
-        let should_terminate = Arc::new(AtomicBool::new(false));
-
-        // Spawn blocking reader thread that sends output via channel
-        let (output_tx, mut output_rx) = mpsc::channel::<OutputEvent>(256);
-        let should_terminate_reader = Arc::clone(&should_terminate);
-        // Check if TUI is handling output (output_rx taken by handle())
-        let tui_connected = self.tui_mode;
-        let tui_output_tx = if tui_connected {
-            Some(self.output_tx.clone())
-        } else {
-            None
-        };
-
-        debug!("Spawning PTY output reader thread (observe mode)");
-        std::thread::spawn(move || {
-            let mut reader = reader;
-            let mut buf = [0u8; 4096];
-
-            loop {
-                if should_terminate_reader.load(Ordering::SeqCst) {
-                    debug!("PTY reader: termination requested");
-                    break;
-                }
-
-                match reader.read(&mut buf) {
-                    Ok(0) => {
-                        debug!("PTY reader: EOF");
-                        let _ = output_tx.blocking_send(OutputEvent::Eof);
-                        break;
-                    }
-                    Ok(n) => {
-                        let data = buf[..n].to_vec();
-                        // Send to TUI channel if connected
-                        if let Some(ref tx) = tui_output_tx {
-                            let _ = tx.send(data.clone());
-                        }
-                        // Send to main loop
-                        if output_tx.blocking_send(OutputEvent::Data(data)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => {
-                        debug!(error = %e, "PTY reader error");
-                        let _ = output_tx.blocking_send(OutputEvent::Error(e.to_string()));
-                        break;
-                    }
-                }
-            }
-        });
-
-        // Main event loop using tokio::select! for interruptibility
-        loop {
-            // Calculate timeout for idle check
-            let idle_timeout = timeout_duration.map(|d| {
-                let elapsed = last_activity.elapsed();
-                if elapsed >= d {
-                    Duration::from_millis(1) // Trigger immediately
-                } else {
-                    d.saturating_sub(elapsed)
-                }
-            });
-
-            tokio::select! {
-                // Check for interrupt signal from event loop
-                _ = interrupt_rx.changed() => {
-                    if *interrupt_rx.borrow() {
-                        debug!("Interrupt received in observe mode, terminating");
-                        termination = TerminationType::UserInterrupt;
-                        should_terminate.store(true, Ordering::SeqCst);
-                        let _ = self.terminate_child(&mut child, true).await;
-                        break;
-                    }
-                }
-
-                // Check for output from reader thread
-                event = output_rx.recv() => {
-                    match event {
-                        Some(OutputEvent::Data(data)) => {
-                            // Only write to stdout if TUI is NOT handling output
-                            if !tui_connected {
-                                io::stdout().write_all(&data)?;
-                                io::stdout().flush()?;
-                            }
-                            output.extend_from_slice(&data);
-                            last_activity = Instant::now();
-                        }
-                        Some(OutputEvent::Eof) | None => {
-                            debug!("Output channel closed, process likely exited");
-                            break;
-                        }
-                        Some(OutputEvent::Error(e)) => {
-                            debug!(error = %e, "Reader thread reported error");
-                            break;
-                        }
-                    }
-                }
-
-                // Check for idle timeout
-                _ = async {
-                    if let Some(timeout) = idle_timeout {
-                        tokio::time::sleep(timeout).await;
-                    } else {
-                        // No timeout configured, wait forever
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    warn!(
-                        timeout_secs = self.config.idle_timeout_secs,
-                        "Idle timeout triggered"
-                    );
-                    termination = TerminationType::IdleTimeout;
-                    should_terminate.store(true, Ordering::SeqCst);
-                    self.terminate_child(&mut child, true).await?;
-                    break;
-                }
-            }
-
-            // Check if child has exited
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|e| io::Error::other(e.to_string()))?
-            {
-                let exit_code = status.exit_code() as i32;
-                debug!(exit_status = ?status, exit_code, "Child process exited");
-
-                // Drain any remaining output from channel
-                while let Ok(event) = output_rx.try_recv() {
-                    if let OutputEvent::Data(data) = event {
-                        if !tui_connected {
-                            io::stdout().write_all(&data)?;
-                            io::stdout().flush()?;
-                        }
-                        output.extend_from_slice(&data);
-                    }
-                }
-
-                // Give the reader thread a brief window to flush any final bytes/EOF.
-                // This avoids races where fast-exiting commands can drop tail output.
-                let drain_deadline = Instant::now() + Duration::from_millis(200);
-                loop {
-                    let remaining = drain_deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    match tokio::time::timeout(remaining, output_rx.recv()).await {
-                        Ok(Some(OutputEvent::Data(data))) => {
-                            if !tui_connected {
-                                io::stdout().write_all(&data)?;
-                                io::stdout().flush()?;
-                            }
-                            output.extend_from_slice(&data);
-                        }
-                        Ok(Some(OutputEvent::Eof) | None) => break,
-                        Ok(Some(OutputEvent::Error(e))) => {
-                            debug!(error = %e, "PTY read error after exit");
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-
-                let final_termination = resolve_termination_type(exit_code, termination);
-                // run_observe doesn't parse JSON, so extracted_text is empty
-                return Ok(build_result(
-                    &output,
-                    status.success(),
-                    Some(exit_code),
-                    final_termination,
-                    String::new(),
-                    None,
-                ));
-            }
-        }
-
-        // Signal reader thread to stop
-        should_terminate.store(true, Ordering::SeqCst);
-
-        // Wait for child to fully exit (interruptible + bounded)
-        let status = self
-            .wait_for_exit(&mut child, Some(Duration::from_secs(2)), &mut interrupt_rx)
-            .await?;
-
-        let (success, exit_code, final_termination) = match status {
-            Some(s) => {
-                let code = s.exit_code() as i32;
-                (
-                    s.success(),
-                    Some(code),
-                    resolve_termination_type(code, termination),
-                )
-            }
-            None => {
-                warn!("Timed out waiting for child to exit after termination");
-                (false, None, termination)
-            }
-        };
-
-        // run_observe doesn't parse JSON, so extracted_text is empty
-        Ok(build_result(
-            &output,
-            success,
-            exit_code,
-            final_termination,
-            String::new(),
-            None,
-        ))
-    }
-
-    /// Runs in observe mode with streaming event handling for JSON output.
-    ///
-    /// When the backend's output format is `StreamJson`, this method parses
-    /// NDJSON lines and dispatches events to the provided handler for real-time
-    /// display. For `Text` format, behaves identically to `run_observe`.
-    ///
-    /// # Arguments
-    /// * `prompt` - The prompt to execute
-    /// * `interrupt_rx` - Watch channel receiver for interrupt signals
-    /// * `handler` - Handler to receive streaming events
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if PTY allocation fails, the command cannot be spawned,
-    /// or an I/O error occurs during output handling.
-    pub async fn run_observe_streaming<H: StreamHandler>(
-        &self,
-        prompt: &str,
-        mut interrupt_rx: tokio::sync::watch::Receiver<bool>,
-        handler: &mut H,
-    ) -> io::Result<PtyExecutionResult> {
-        // Check output format to decide parsing strategy
-        let output_format = self.backend.output_format;
-
-        // StreamJson format uses NDJSON line parsing (Claude)
-        // CopilotStreamJson format uses JSONL line parsing (Copilot prompt mode)
-        // PiStreamJson / OmpStreamJson share one NDJSON processor (Pi family)
-        // Text format streams raw output directly to handler
-        let is_stream_json = output_format == OutputFormat::StreamJson;
-        let is_copilot_stream = output_format == OutputFormat::CopilotStreamJson;
-        // Pi-family (Pi + OMP) shares one NDJSON processor; both flavors route
-        // through the same parse branches and finalization below.
-        let is_pi_family_stream = matches!(
-            output_format,
-            OutputFormat::PiStreamJson | OutputFormat::OmpStreamJson
-        );
-        // Pi-family thinking deltas are noisy for plain console output but useful in TUI.
-        let show_pi_thinking = is_pi_family_stream && self.tui_mode;
-        // Presentation label derived from the output flavor (not the command) so
-        // a command override keeps the correct Pi/OMP identity (design §5).
-        let pi_family_label: &'static str = match output_format {
-            OutputFormat::OmpStreamJson => "OMP",
-            OutputFormat::PiStreamJson => "Pi",
-            _ => "Pi-family",
-        };
-        let is_agy_stream = output_format == OutputFormat::AgyStreamJson;
-
-        if is_pi_family_stream {
-            let configured_provider =
-                extract_cli_flag_value(&self.backend.args, "--provider", "-p")
-                    .unwrap_or_else(|| "auto".to_string());
-            let configured_model = extract_cli_flag_value(&self.backend.args, "--model", "-m")
-                .unwrap_or_else(|| "default".to_string());
-            handler.on_text(&format!(
-                "{pi_family_label} configured: provider={configured_provider}, model={configured_model}\n"
-            ));
-        }
-
-        // Keep temp_file alive for the duration of execution
-        let (pair, mut child, stdin_input, _temp_file) = self.spawn_pty(prompt)?;
-
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| io::Error::other(e.to_string()))?;
-
-        // Write stdin input if present (for stdin prompt mode)
-        if let Some(ref input) = stdin_input {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let mut writer = pair
-                .master
-                .take_writer()
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            writer.write_all(input.as_bytes())?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
-        }
-
-        drop(pair.slave);
-
-        let mut output = Vec::new();
-        let mut line_buffer = String::new();
-        // Accumulate extracted text from NDJSON for event parsing
-        let mut extracted_text = String::new();
-        // Pi-family session state for accumulating cost/turns (wall-clock for duration)
-        let mut family_state = PiFamilySessionState::new();
-        family_state.flavor_label = pi_family_label;
-        let mut copilot_state = CopilotStreamState::new();
-        // Claude session state: peak input/cache tokens across turns, plus a
-        // cumulative output_tokens sum (see `ClaudeSessionMetrics` for rationale).
-        let mut claude_state = ClaudeSessionMetrics::default();
-        let mut agy_state = AgySessionState::new();
-        let mut completion: Option<SessionResult> = None;
-        let context_window = self.context_window;
         let start_time = Instant::now();
         let timeout_duration = if !self.config.interactive || self.config.idle_timeout_secs == 0 {
             None
@@ -735,436 +528,90 @@ impl PtyExecutor {
         let mut last_activity = Instant::now();
 
         let should_terminate = Arc::new(AtomicBool::new(false));
+        let mut output_rx =
+            self.spawn_output_reader(reader, &should_terminate, ReaderMode::Observe);
 
-        // Spawn blocking reader thread
-        let (output_tx, mut output_rx) = mpsc::channel::<OutputEvent>(256);
-        let should_terminate_reader = Arc::clone(&should_terminate);
-        let tui_connected = self.tui_mode;
-        let tui_output_tx = if tui_connected {
-            Some(self.output_tx.clone())
-        } else {
-            None
-        };
-
-        debug!("Spawning PTY output reader thread (streaming mode)");
-        std::thread::spawn(move || {
-            let mut reader = reader;
-            let mut buf = [0u8; 4096];
-
-            loop {
-                if should_terminate_reader.load(Ordering::SeqCst) {
-                    debug!("PTY reader: termination requested");
-                    break;
-                }
-
-                match reader.read(&mut buf) {
-                    Ok(0) => {
-                        debug!("PTY reader: EOF");
-                        let _ = output_tx.blocking_send(OutputEvent::Eof);
-                        break;
-                    }
-                    Ok(n) => {
-                        let data = buf[..n].to_vec();
-                        if let Some(ref tx) = tui_output_tx {
-                            let _ = tx.send(data.clone());
-                        }
-                        if output_tx.blocking_send(OutputEvent::Data(data)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => {
-                        debug!(error = %e, "PTY reader error");
-                        let _ = output_tx.blocking_send(OutputEvent::Error(e.to_string()));
-                        break;
-                    }
-                }
-            }
-        });
-
-        // Main event loop with JSON line parsing
-        loop {
-            let idle_timeout = timeout_duration.map(|d| {
-                let elapsed = last_activity.elapsed();
-                if elapsed >= d {
-                    Duration::from_millis(1)
-                } else {
-                    d.saturating_sub(elapsed)
-                }
-            });
-
+        let status = loop {
+            let idle_timeout = self.remaining(timeout_duration, last_activity);
             tokio::select! {
                 _ = interrupt_rx.changed() => {
                     if *interrupt_rx.borrow() {
-                        debug!("Interrupt received in streaming observe mode, terminating");
+                        debug!("Interrupt received in observe mode, terminating");
                         termination = TerminationType::UserInterrupt;
                         should_terminate.store(true, Ordering::SeqCst);
                         let _ = self.terminate_child(&mut child, true).await;
-                        break;
+                        break None;
                     }
                 }
-
-                event = output_rx.recv() => {
-                    match event {
-                        Some(OutputEvent::Data(data)) => {
+                event = output_rx.recv() => match event {
+                    Some(OutputEvent::Data(data)) => {
+                        if let Some(stream) = &mut stream {
                             output.extend_from_slice(&data);
                             last_activity = Instant::now();
-
-                            if let Ok(text) = std::str::from_utf8(&data) {
-                                if is_stream_json {
-                                    // StreamJson format: Parse JSON lines from the data
-                                    line_buffer.push_str(text);
-
-                                    // Process complete lines
-                                    while let Some(newline_pos) = line_buffer.find('\n') {
-                                        let line = line_buffer[..newline_pos].to_string();
-                                        line_buffer = line_buffer[newline_pos + 1..].to_string();
-
-                                        if let Some(event) = ClaudeStreamParser::parse_line(&line)
-                                            && let Some(session_result) = dispatch_stream_event(
-                                                event,
-                                                handler,
-                                                &mut extracted_text,
-                                                &mut claude_state,
-                                                context_window,
-                                            )
-                                        {
-                                            completion = Some(session_result);
-                                        }
-                                    }
-                                } else if is_copilot_stream {
-                                    line_buffer.push_str(text);
-
-                                    while let Some(newline_pos) = line_buffer.find('\n') {
-                                        let line = line_buffer[..newline_pos].to_string();
-                                        line_buffer = line_buffer[newline_pos + 1..].to_string();
-
-                                        if let Some(session_result) = handle_copilot_stream_line(
-                                            &line,
-                                            handler,
-                                            &mut extracted_text,
-                                            &mut copilot_state,
-                                        ) {
-                                            completion = Some(session_result);
-                                        }
-                                    }
-                                } else if is_pi_family_stream {
-                                    // PiStreamJson format: Parse NDJSON lines from pi
-                                    line_buffer.push_str(text);
-
-                                    while let Some(newline_pos) = line_buffer.find('\n') {
-                                        let line = line_buffer[..newline_pos].to_string();
-                                        line_buffer = line_buffer[newline_pos + 1..].to_string();
-
-                                        family_state.process_line(&line, handler, show_pi_thinking);
-                                    }
-                                } else if is_agy_stream {
-                                    // AgyStreamJson format: Parse NDJSON lines from agy
-                                    line_buffer.push_str(text);
-
-                                    while let Some(newline_pos) = line_buffer.find('\n') {
-                                        let line = line_buffer[..newline_pos].to_string();
-                                        line_buffer = line_buffer[newline_pos + 1..].to_string();
-
-                                        if let Some(event) = AgyStreamParser::parse_line(&line)
-                                            && let Some(session_result) = dispatch_agy_stream_event(
-                                                event,
-                                                handler,
-                                                &mut extracted_text,
-                                                &mut agy_state,
-                                                context_window,
-                                            )
-                                        {
-                                            completion = Some(session_result);
-                                        }
-                                    }
-                                } else {
-                                    // Text format: Stream raw output directly to handler
-                                    // This preserves ANSI escape codes for TUI rendering
-                                    handler.on_text(text);
-                                }
-                            }
-                        }
-                        Some(OutputEvent::Eof) | None => {
-                            debug!("Output channel closed");
-                            // Process any remaining content in buffer
-                            if is_stream_json && !line_buffer.is_empty()
-                                && let Some(event) = ClaudeStreamParser::parse_line(&line_buffer)
-                            {
-                                if let Some(session_result) = dispatch_stream_event(
-                                    event,
-                                    handler,
-                                    &mut extracted_text,
-                                    &mut claude_state,
-                                    context_window,
-                                ) {
-                                    completion = Some(session_result);
-                                }
-                            } else if is_copilot_stream && !line_buffer.is_empty() {
-                                if let Some(session_result) = handle_copilot_stream_line(
-                                    &line_buffer,
-                                    handler,
-                                    &mut extracted_text,
-                                    &mut copilot_state,
-                                ) {
-                                    completion = Some(session_result);
-                                }
-                            } else if is_pi_family_stream && !line_buffer.is_empty() {
-                                family_state
-                                    .process_line(&line_buffer, handler, show_pi_thinking);
-                            } else if is_agy_stream && !line_buffer.is_empty()
-                                && let Some(event) = AgyStreamParser::parse_line(&line_buffer)
-                                && let Some(session_result) = dispatch_agy_stream_event(
-                                    event,
-                                    handler,
-                                    &mut extracted_text,
-                                    &mut agy_state,
-                                    context_window,
-                                ) {
-                                completion = Some(session_result);
-                            }
-                            break;
-                        }
-                        Some(OutputEvent::Error(e)) => {
-                            debug!(error = %e, "Reader thread reported error");
-                            handler.on_error(&e);
-                            break;
+                            stream.push(&data, ReadPhase::Normal);
+                        } else {
+                            append_raw_output(&mut output, &data, self.tui_mode)?;
+                            last_activity = Instant::now();
                         }
                     }
-                }
-
+                    Some(OutputEvent::Eof) | None => {
+                        debug!("Output channel closed");
+                        if let Some(stream) = &mut stream {
+                            stream.flush_line();
+                        }
+                        break None;
+                    }
+                    Some(OutputEvent::Error(e)) => {
+                        debug!(error = %e, "Reader thread reported error");
+                        if let Some(stream) = &mut stream {
+                            stream.handler.on_error(&e);
+                        }
+                        break None;
+                    }
+                },
                 _ = async {
-                    if let Some(timeout) = idle_timeout {
-                        tokio::time::sleep(timeout).await;
-                    } else {
-                        std::future::pending::<()>().await;
+                    match idle_timeout {
+                        Some(timeout) => tokio::time::sleep(timeout).await,
+                        None => std::future::pending::<()>().await,
                     }
                 } => {
-                    warn!(
-                        timeout_secs = self.config.idle_timeout_secs,
-                        "Idle timeout triggered"
-                    );
+                    warn!(timeout_secs = self.config.idle_timeout_secs, "Idle timeout triggered");
                     termination = TerminationType::IdleTimeout;
                     should_terminate.store(true, Ordering::SeqCst);
                     self.terminate_child(&mut child, true).await?;
-                    break;
+                    break None;
                 }
             }
 
-            // Check if child has exited
             if let Some(status) = child
                 .try_wait()
                 .map_err(|e| io::Error::other(e.to_string()))?
             {
-                let exit_code = status.exit_code() as i32;
-                debug!(exit_status = ?status, exit_code, "Child process exited");
-
-                // Drain remaining output
-                while let Ok(event) = output_rx.try_recv() {
-                    if let OutputEvent::Data(data) = event {
-                        output.extend_from_slice(&data);
-                        if let Ok(text) = std::str::from_utf8(&data) {
-                            if is_stream_json {
-                                // StreamJson: parse JSON lines
-                                line_buffer.push_str(text);
-                                while let Some(newline_pos) = line_buffer.find('\n') {
-                                    let line = line_buffer[..newline_pos].to_string();
-                                    line_buffer = line_buffer[newline_pos + 1..].to_string();
-                                    if let Some(event) = ClaudeStreamParser::parse_line(&line)
-                                        && let Some(session_result) = dispatch_stream_event(
-                                            event,
-                                            handler,
-                                            &mut extracted_text,
-                                            &mut claude_state,
-                                            context_window,
-                                        )
-                                    {
-                                        completion = Some(session_result);
-                                    }
-                                }
-                            } else if is_copilot_stream {
-                                line_buffer.push_str(text);
-                                while let Some(newline_pos) = line_buffer.find('\n') {
-                                    let line = line_buffer[..newline_pos].to_string();
-                                    line_buffer = line_buffer[newline_pos + 1..].to_string();
-                                    if let Some(session_result) = handle_copilot_stream_line(
-                                        &line,
-                                        handler,
-                                        &mut extracted_text,
-                                        &mut copilot_state,
-                                    ) {
-                                        completion = Some(session_result);
-                                    }
-                                }
-                            } else if is_pi_family_stream {
-                                // PiStreamJson: parse NDJSON lines
-                                line_buffer.push_str(text);
-                                while let Some(newline_pos) = line_buffer.find('\n') {
-                                    let line = line_buffer[..newline_pos].to_string();
-                                    line_buffer = line_buffer[newline_pos + 1..].to_string();
-                                    family_state.process_line(&line, handler, show_pi_thinking);
-                                }
-                            } else {
-                                // Text: stream raw output to handler
-                                handler.on_text(text);
-                            }
-                        }
+                debug!(exit_status = ?status, exit_code = status.exit_code(), "Child process exited");
+                drain_output(&mut output_rx, |data, phase| {
+                    if let Some(stream) = &mut stream {
+                        output.extend_from_slice(data);
+                        stream.push(data, phase);
+                        Ok(())
+                    } else {
+                        append_raw_output(&mut output, data, self.tui_mode)
                     }
+                })
+                .await?;
+                if let Some(stream) = &mut stream {
+                    stream.flush_line();
                 }
-
-                // Give the reader thread a brief window to flush any final bytes/EOF.
-                // This avoids races where fast-exiting commands can drop tail output.
-                let drain_deadline = Instant::now() + Duration::from_millis(200);
-                loop {
-                    let remaining = drain_deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    match tokio::time::timeout(remaining, output_rx.recv()).await {
-                        Ok(Some(OutputEvent::Data(data))) => {
-                            output.extend_from_slice(&data);
-                            if let Ok(text) = std::str::from_utf8(&data) {
-                                if is_stream_json {
-                                    // StreamJson: parse JSON lines
-                                    line_buffer.push_str(text);
-                                    while let Some(newline_pos) = line_buffer.find('\n') {
-                                        let line = line_buffer[..newline_pos].to_string();
-                                        line_buffer = line_buffer[newline_pos + 1..].to_string();
-                                        if let Some(event) = ClaudeStreamParser::parse_line(&line)
-                                            && let Some(session_result) = dispatch_stream_event(
-                                                event,
-                                                handler,
-                                                &mut extracted_text,
-                                                &mut claude_state,
-                                                context_window,
-                                            )
-                                        {
-                                            completion = Some(session_result);
-                                        }
-                                    }
-                                } else if is_copilot_stream {
-                                    line_buffer.push_str(text);
-                                    while let Some(newline_pos) = line_buffer.find('\n') {
-                                        let line = line_buffer[..newline_pos].to_string();
-                                        line_buffer = line_buffer[newline_pos + 1..].to_string();
-                                        handle_copilot_stream_line(
-                                            &line,
-                                            handler,
-                                            &mut extracted_text,
-                                            &mut copilot_state,
-                                        );
-                                    }
-                                } else if is_pi_family_stream {
-                                    // PiStreamJson: parse NDJSON lines
-                                    line_buffer.push_str(text);
-                                    while let Some(newline_pos) = line_buffer.find('\n') {
-                                        let line = line_buffer[..newline_pos].to_string();
-                                        line_buffer = line_buffer[newline_pos + 1..].to_string();
-                                        family_state.process_line(&line, handler, show_pi_thinking);
-                                    }
-                                } else {
-                                    // Text: stream raw output to handler
-                                    handler.on_text(text);
-                                }
-                            }
-                        }
-                        Ok(Some(OutputEvent::Eof) | None) => break,
-                        Ok(Some(OutputEvent::Error(e))) => {
-                            debug!(error = %e, "PTY read error after exit");
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-
-                // Process final buffer content
-                if is_stream_json
-                    && !line_buffer.is_empty()
-                    && let Some(event) = ClaudeStreamParser::parse_line(&line_buffer)
-                    && let Some(session_result) = dispatch_stream_event(
-                        event,
-                        handler,
-                        &mut extracted_text,
-                        &mut claude_state,
-                        context_window,
-                    )
-                {
-                    completion = Some(session_result);
-                } else if is_copilot_stream && !line_buffer.is_empty() {
-                    if let Some(session_result) = handle_copilot_stream_line(
-                        &line_buffer,
-                        handler,
-                        &mut extracted_text,
-                        &mut copilot_state,
-                    ) {
-                        completion = Some(session_result);
-                    }
-                } else if is_pi_family_stream && !line_buffer.is_empty() {
-                    family_state.process_line(&line_buffer, handler, show_pi_thinking);
-                }
-
-                let final_termination = resolve_termination_type(exit_code, termination);
-
-                // Finalize Pi-family sessions through the single shared helper
-                // (applies the mandatory final-text fallback + the two-case
-                // protocol-mismatch check). pi has no dedicated result event, so
-                // on_complete + completion are synthesized from the summary and
-                // `success` reflects any mismatch / stream error.
-                let mut pi_protocol_error: Option<String> = None;
-                let mut pi_success = status.success();
-                if is_pi_family_stream {
-                    let stream_provider =
-                        family_state.stream_provider.as_deref().unwrap_or("unknown");
-                    let stream_model = family_state.stream_model.as_deref().unwrap_or("unknown");
-                    handler.on_text(&format!(
-                        "{pi_family_label} stream: provider={stream_provider}, model={stream_model}\n"
-                    ));
-                    // Snapshot delta-only text before finalize applies the
-                    // mandatory turn_end fallback, so recovered text is surfaced
-                    // to the display only when deltas were swallowed (parity with
-                    // the no-TUI executor — never double-written).
-                    let delta_only = family_state.extracted_text().to_string();
-                    let summary = family_state.finalize(status.success(), start_time.elapsed());
-                    pi_success = !summary.session_result.is_error;
-                    if delta_only.is_empty() && !summary.extracted_text.is_empty() {
-                        handler.on_text(&summary.extracted_text);
-                    }
-                    if let Some(ref reason) = summary.protocol_error {
-                        handler.on_error(reason);
-                    }
-                    handler.on_complete(&summary.session_result);
-                    completion = Some(summary.session_result.clone());
-                    pi_protocol_error = summary.protocol_error;
-                }
-
-                // Pi-family processor owns the extracted text; the loop-local
-                // `extracted_text` only accumulates Claude/Copilot NDJSON.
-                let result_text = if is_pi_family_stream {
-                    family_state.extracted_text.clone()
-                } else {
-                    extracted_text
-                };
-                let mut result = build_result(
-                    &output,
-                    pi_success,
-                    Some(exit_code),
-                    final_termination,
-                    result_text,
-                    completion.as_ref(),
-                );
-                result.protocol_error = pi_protocol_error;
-                return Ok(result);
+                break Some(status);
             }
-        }
+        };
 
-        should_terminate.store(true, Ordering::SeqCst);
-
-        let status = self
-            .wait_for_exit(&mut child, Some(Duration::from_secs(2)), &mut interrupt_rx)
-            .await?;
+        let status = if status.is_some() {
+            status
+        } else {
+            should_terminate.store(true, Ordering::SeqCst);
+            self.wait_for_exit(&mut child, Some(Duration::from_secs(2)), &mut interrupt_rx)
+                .await?
+        };
 
         let (success, exit_code, final_termination) = match status {
             Some(s) => {
@@ -1181,52 +628,19 @@ impl PtyExecutor {
             }
         };
 
-        // Finalize Pi-family sessions through the single shared helper (applies
-        // the mandatory final-text fallback + the two-case protocol-mismatch
-        // check). pi has no dedicated result event, so on_complete + completion
-        // are synthesized from the summary and `success` reflects any mismatch.
-        let mut pi_protocol_error: Option<String> = None;
-        let mut pi_success = success;
-        if is_pi_family_stream {
-            let stream_provider = family_state.stream_provider.as_deref().unwrap_or("unknown");
-            let stream_model = family_state.stream_model.as_deref().unwrap_or("unknown");
-            handler.on_text(&format!(
-                "{pi_family_label} stream: provider={stream_provider}, model={stream_model}\n"
-            ));
-            // Snapshot delta-only text before finalize applies the mandatory
-            // turn_end fallback, so recovered text is surfaced to the display
-            // only when deltas were swallowed (parity with the no-TUI executor).
-            let delta_only = family_state.extracted_text().to_string();
-            let summary = family_state.finalize(success, start_time.elapsed());
-            pi_success = !summary.session_result.is_error;
-            if delta_only.is_empty() && !summary.extracted_text.is_empty() {
-                handler.on_text(&summary.extracted_text);
+        match stream {
+            Some(stream) => {
+                Ok(stream.finish(&output, success, exit_code, final_termination, start_time))
             }
-            if let Some(ref reason) = summary.protocol_error {
-                handler.on_error(reason);
-            }
-            handler.on_complete(&summary.session_result);
-            completion = Some(summary.session_result.clone());
-            pi_protocol_error = summary.protocol_error;
+            None => Ok(build_result(
+                &output,
+                success,
+                exit_code,
+                final_termination,
+                String::new(),
+                None,
+            )),
         }
-
-        // Pi-family processor owns the extracted text; the loop-local
-        // `extracted_text` only accumulates Claude/Copilot NDJSON.
-        let result_text = if is_pi_family_stream {
-            family_state.extracted_text.clone()
-        } else {
-            extracted_text
-        };
-        let mut result = build_result(
-            &output,
-            pi_success,
-            exit_code,
-            final_termination,
-            result_text,
-            completion.as_ref(),
-        );
-        result.protocol_error = pi_protocol_error;
-        Ok(result)
     }
 
     /// Runs in interactive mode (bidirectional I/O).
@@ -1291,64 +705,9 @@ impl PtyExecutor {
         // Flag for termination request (shared with spawned tasks)
         let should_terminate = Arc::new(AtomicBool::new(false));
 
-        // Spawn output reading task (blocking read wrapped in spawn_blocking via channel)
-        let (output_tx, mut output_rx) = mpsc::channel::<OutputEvent>(256);
-        let should_terminate_output = Arc::clone(&should_terminate);
-        // Check if TUI is handling output (output_rx taken by handle())
         let tui_connected = self.tui_mode;
-        let tui_output_tx = if tui_connected {
-            Some(self.output_tx.clone())
-        } else {
-            None
-        };
-
-        debug!("Spawning PTY output reader thread");
-        std::thread::spawn(move || {
-            debug!("PTY output reader thread started");
-            let mut reader = reader;
-            let mut buf = [0u8; 4096];
-
-            loop {
-                if should_terminate_output.load(Ordering::SeqCst) {
-                    debug!("PTY output reader: termination requested");
-                    break;
-                }
-
-                match reader.read(&mut buf) {
-                    Ok(0) => {
-                        // EOF - PTY closed
-                        debug!("PTY output reader: EOF received");
-                        let _ = output_tx.blocking_send(OutputEvent::Eof);
-                        break;
-                    }
-                    Ok(n) => {
-                        let data = buf[..n].to_vec();
-                        // Send to TUI channel if connected
-                        if let Some(ref tx) = tui_output_tx {
-                            let _ = tx.send(data.clone());
-                        }
-                        // Send to main loop
-                        if output_tx.blocking_send(OutputEvent::Data(data)).is_err() {
-                            debug!("PTY output reader: channel closed");
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        // Non-blocking mode: no data available, yield briefly
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        // Interrupted by signal, retry
-                    }
-                    Err(e) => {
-                        warn!("PTY output reader: error - {}", e);
-                        let _ = output_tx.blocking_send(OutputEvent::Error(e.to_string()));
-                        break;
-                    }
-                }
-            }
-            debug!("PTY output reader thread exiting");
-        });
+        let mut output_rx =
+            self.spawn_output_reader(reader, &should_terminate, ReaderMode::Interactive);
 
         // Spawn input reading task - ONLY when TUI is NOT connected
         // In TUI mode (observation mode), user input should not be captured from stdin.
@@ -1413,41 +772,10 @@ impl PtyExecutor {
                 let exit_code = status.exit_code() as i32;
                 debug!(exit_status = ?status, exit_code, "Child process exited");
 
-                // Drain remaining output already buffered.
-                while let Ok(event) = output_rx.try_recv() {
-                    if let OutputEvent::Data(data) = event {
-                        if !tui_connected {
-                            io::stdout().write_all(&data)?;
-                            io::stdout().flush()?;
-                        }
-                        output.extend_from_slice(&data);
-                    }
-                }
-
-                // Give the reader thread a brief window to flush any final bytes/EOF.
-                // This avoids races where fast-exiting commands drop output before we return.
-                let drain_deadline = Instant::now() + Duration::from_millis(200);
-                loop {
-                    let remaining = drain_deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    match tokio::time::timeout(remaining, output_rx.recv()).await {
-                        Ok(Some(OutputEvent::Data(data))) => {
-                            if !tui_connected {
-                                io::stdout().write_all(&data)?;
-                                io::stdout().flush()?;
-                            }
-                            output.extend_from_slice(&data);
-                        }
-                        Ok(Some(OutputEvent::Eof) | None) => break,
-                        Ok(Some(OutputEvent::Error(e))) => {
-                            debug!(error = %e, "PTY read error after exit");
-                            break;
-                        }
-                        Err(_) => break, // timeout
-                    }
-                }
+                drain_output(&mut output_rx, |data, _| {
+                    append_raw_output(&mut output, data, tui_connected)
+                })
+                .await?;
 
                 should_terminate.store(true, Ordering::SeqCst);
                 // Signal TUI that PTY has terminated
@@ -1466,16 +794,10 @@ impl PtyExecutor {
             }
 
             // Build the timeout future (or a never-completing one if disabled)
+            let remaining = self.remaining(timeout_duration, last_activity);
             let timeout_future = async {
-                match timeout_duration {
-                    Some(d) => {
-                        let elapsed = last_activity.elapsed();
-                        if elapsed >= d {
-                            tokio::time::sleep(Duration::ZERO).await
-                        } else {
-                            tokio::time::sleep(d.saturating_sub(elapsed)).await
-                        }
-                    }
+                match remaining {
+                    Some(d) => tokio::time::sleep(d).await,
                     None => std::future::pending::<()>().await,
                 }
             };
@@ -1485,13 +807,7 @@ impl PtyExecutor {
                 output_event = output_rx.recv() => {
                     match output_event {
                         Some(OutputEvent::Data(data)) => {
-                            // Only write to stdout if TUI is NOT handling output
-                            if !tui_connected {
-                                io::stdout().write_all(&data)?;
-                                io::stdout().flush()?;
-                            }
-                            output.extend_from_slice(&data);
-
+                            append_raw_output(&mut output, &data, tui_connected)?;
                             last_activity = Instant::now();
                         }
                         Some(OutputEvent::Eof) => {
@@ -1793,6 +1109,233 @@ impl PtyExecutor {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ReaderMode {
+    Observe,
+    Interactive,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadPhase {
+    Normal,
+    TimedDrain,
+}
+
+fn append_raw_output(output: &mut Vec<u8>, data: &[u8], tui_connected: bool) -> io::Result<()> {
+    if !tui_connected {
+        io::stdout().write_all(data)?;
+        io::stdout().flush()?;
+    }
+    output.extend_from_slice(data);
+    Ok(())
+}
+
+/// A fast child can exit before its reader delivers the last bytes. Process the
+/// entire backlog before starting the bounded wait for any remaining output.
+async fn drain_output(
+    rx: &mut mpsc::Receiver<OutputEvent>,
+    mut consume: impl FnMut(&[u8], ReadPhase) -> io::Result<()>,
+) -> io::Result<()> {
+    while let Ok(event) = rx.try_recv() {
+        if let OutputEvent::Data(data) = event {
+            consume(&data, ReadPhase::Normal)?;
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(OutputEvent::Data(data))) => consume(&data, ReadPhase::TimedDrain)?,
+            Ok(Some(OutputEvent::Error(e))) => {
+                debug!(error = %e, "PTY read error after exit");
+                break;
+            }
+            Ok(Some(OutputEvent::Eof) | None) | Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// Stream state lives for the whole PTY session, including the post-exit drain.
+struct PtyStream<'a, H> {
+    handler: &'a mut H,
+    format: OutputFormat,
+    context_window: u64,
+    tui_mode: bool,
+    line_buffer: String,
+    extracted_text: String,
+    completion: Option<SessionResult>,
+    claude: ClaudeSessionMetrics,
+    agy: AgySessionState,
+    copilot: CopilotStreamState,
+    family: PiFamilySessionState,
+}
+
+impl<'a, H: StreamHandler> PtyStream<'a, H> {
+    fn new(executor: &PtyExecutor, handler: &'a mut H) -> Self {
+        let backend = &executor.backend;
+        let mut family = PiFamilySessionState::new();
+        if matches!(
+            backend.output_format,
+            OutputFormat::PiStreamJson | OutputFormat::OmpStreamJson
+        ) {
+            // Command overrides must keep the configured output identity.
+            family.flavor_label = if backend.output_format == OutputFormat::OmpStreamJson {
+                "OMP"
+            } else {
+                "Pi"
+            };
+            let provider = extract_cli_flag_value(&backend.args, "--provider", "-p")
+                .unwrap_or_else(|| "auto".to_string());
+            let model = extract_cli_flag_value(&backend.args, "--model", "-m")
+                .unwrap_or_else(|| "default".to_string());
+            handler.on_text(&format!(
+                "{} configured: provider={provider}, model={model}\n",
+                family.flavor_label
+            ));
+        }
+        Self {
+            handler,
+            format: backend.output_format,
+            context_window: executor.context_window,
+            tui_mode: executor.tui_mode,
+            line_buffer: String::new(),
+            extracted_text: String::new(),
+            completion: None,
+            claude: ClaudeSessionMetrics::default(),
+            agy: AgySessionState::new(),
+            copilot: CopilotStreamState::new(),
+            family,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8], phase: ReadPhase) {
+        let Ok(mut text) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        if matches!(self.format, OutputFormat::Text | OutputFormat::Acp) {
+            self.handler.on_text(text);
+            return;
+        }
+
+        // Reuse one buffer even if a read spans many NDJSON records.
+        let mut line = std::mem::take(&mut self.line_buffer);
+        while let Some((fragment, rest)) = text.split_once('\n') {
+            line.push_str(fragment);
+            self.process_line(&line, phase);
+            line.clear();
+            text = rest;
+        }
+        line.push_str(text);
+        self.line_buffer = line;
+    }
+
+    fn flush_line(&mut self) {
+        if !self.line_buffer.is_empty() {
+            let line = std::mem::take(&mut self.line_buffer);
+            self.process_line(&line, ReadPhase::Normal);
+        }
+    }
+
+    fn process_line(&mut self, line: &str, phase: ReadPhase) {
+        let result = match self.format {
+            OutputFormat::StreamJson => ClaudeStreamParser::parse_line(line).and_then(|event| {
+                dispatch_stream_event(
+                    event,
+                    self.handler,
+                    &mut self.extracted_text,
+                    &mut self.claude,
+                    self.context_window,
+                )
+            }),
+            OutputFormat::AgyStreamJson => AgyStreamParser::parse_line(line).and_then(|event| {
+                dispatch_agy_stream_event(
+                    event,
+                    self.handler,
+                    &mut self.extracted_text,
+                    &mut self.agy,
+                    self.context_window,
+                )
+            }),
+            OutputFormat::CopilotStreamJson => {
+                let result = handle_copilot_stream_line(
+                    line,
+                    self.handler,
+                    &mut self.extracted_text,
+                    &mut self.copilot,
+                );
+                // Late Copilot records still reach the handler, but historically
+                // do not replace the session metrics during the timed drain.
+                if phase == ReadPhase::TimedDrain {
+                    return;
+                }
+                result
+            }
+            OutputFormat::PiStreamJson | OutputFormat::OmpStreamJson => {
+                self.family.process_line(line, self.handler, self.tui_mode);
+                None
+            }
+            OutputFormat::Text | OutputFormat::Acp => {
+                unreachable!("raw text bypasses line parsing")
+            }
+        };
+        if result.is_some() {
+            self.completion = result;
+        }
+    }
+
+    fn finish(
+        mut self,
+        output: &[u8],
+        mut success: bool,
+        exit_code: Option<i32>,
+        termination: TerminationType,
+        start_time: Instant,
+    ) -> PtyExecutionResult {
+        let mut protocol_error = None;
+        if matches!(
+            self.format,
+            OutputFormat::PiStreamJson | OutputFormat::OmpStreamJson
+        ) {
+            let provider = self.family.stream_provider.as_deref().unwrap_or("unknown");
+            let model = self.family.stream_model.as_deref().unwrap_or("unknown");
+            self.handler.on_text(&format!(
+                "{} stream: provider={provider}, model={model}\n",
+                self.family.flavor_label
+            ));
+
+            // Only display final turn text if no deltas were displayed.
+            let no_deltas = self.family.extracted_text().is_empty();
+            let summary = self.family.finalize(success, start_time.elapsed());
+            success = !summary.session_result.is_error;
+            if no_deltas && !summary.extracted_text.is_empty() {
+                self.handler.on_text(&summary.extracted_text);
+            }
+            if let Some(reason) = &summary.protocol_error {
+                self.handler.on_error(reason);
+            }
+            self.handler.on_complete(&summary.session_result);
+            self.completion = Some(summary.session_result);
+            self.extracted_text = summary.extracted_text;
+            protocol_error = summary.protocol_error;
+        }
+        let mut result = build_result(
+            output,
+            success,
+            exit_code,
+            termination,
+            self.extracted_text,
+            self.completion.as_ref(),
+        );
+        result.protocol_error = protocol_error;
+        result
+    }
+}
+
 fn handle_copilot_stream_line<H: StreamHandler>(
     line: &str,
     handler: &mut H,
@@ -2012,7 +1555,7 @@ mod tests {
     use crate::claude_stream::{AssistantMessage, UserMessage};
     #[cfg(unix)]
     use crate::cli_backend::PromptMode;
-    use crate::stream_handler::{SessionResult, StreamHandler};
+    use crate::stream_handler::RecordingHandler;
     #[cfg(unix)]
     use tempfile::TempDir;
 
@@ -2257,41 +1800,9 @@ mod tests {
         assert_eq!(extract_cli_flag_value(&args, "--foo", "-f"), None);
     }
 
-    #[derive(Default)]
-    struct CapturingHandler {
-        texts: Vec<String>,
-        tool_calls: Vec<(String, String, serde_json::Value)>,
-        tool_results: Vec<(String, String)>,
-        errors: Vec<String>,
-        completions: Vec<SessionResult>,
-    }
-
-    impl StreamHandler for CapturingHandler {
-        fn on_text(&mut self, text: &str) {
-            self.texts.push(text.to_string());
-        }
-
-        fn on_tool_call(&mut self, name: &str, id: &str, input: &serde_json::Value) {
-            self.tool_calls
-                .push((name.to_string(), id.to_string(), input.clone()));
-        }
-
-        fn on_tool_result(&mut self, id: &str, output: &str) {
-            self.tool_results.push((id.to_string(), output.to_string()));
-        }
-
-        fn on_error(&mut self, error: &str) {
-            self.errors.push(error.to_string());
-        }
-
-        fn on_complete(&mut self, result: &SessionResult) {
-            self.completions.push(result.clone());
-        }
-    }
-
     #[test]
     fn test_dispatch_stream_event_routes_text_and_tool_calls() {
-        let mut handler = CapturingHandler::default();
+        let mut handler = RecordingHandler::default();
         let mut extracted_text = String::new();
         let mut claude_state = ClaudeSessionMetrics::default();
 
@@ -2328,7 +1839,7 @@ mod tests {
 
     #[test]
     fn test_dispatch_stream_event_routes_tool_results_and_completion() {
-        let mut handler = CapturingHandler::default();
+        let mut handler = RecordingHandler::default();
         let mut extracted_text = String::new();
         let mut claude_state = ClaudeSessionMetrics::default();
 
@@ -2376,7 +1887,7 @@ mod tests {
 
     #[test]
     fn test_dispatch_stream_event_system_noop() {
-        let mut handler = CapturingHandler::default();
+        let mut handler = RecordingHandler::default();
         let mut extracted_text = String::new();
         let mut claude_state = ClaudeSessionMetrics::default();
 
@@ -2420,7 +1931,7 @@ mod tests {
     fn test_fixture_driven_peak_not_sum() {
         let fixture = include_str!("../tests/fixtures/claude_stream_peak.jsonl");
 
-        let mut handler = CapturingHandler::default();
+        let mut handler = RecordingHandler::default();
         let mut extracted_text = String::new();
         let mut claude_state = ClaudeSessionMetrics::default();
         let mut last_session: Option<SessionResult> = None;
@@ -2465,7 +1976,7 @@ mod tests {
             r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"num_turns":1,"total_cost_usd":0.1,"modelUsage":{"claude-haiku-5-5":{"contextWindow":200000},"claude-opus-5-5":{"contextWindow":1000000}}}"#,
         ];
 
-        let mut handler = CapturingHandler::default();
+        let mut handler = RecordingHandler::default();
         let mut extracted_text = String::new();
         let mut claude_state = ClaudeSessionMetrics::default();
         let mut completion = None;
@@ -2502,57 +2013,6 @@ mod tests {
             None,
         );
         assert_eq!(truncated.context_window, 0);
-    }
-
-    /// Regression test: TUI mode should not spawn stdin reader thread
-    ///
-    /// Bug: In TUI mode, Ctrl+C required double-press to exit because the stdin
-    /// reader thread (which captures byte 0x03) raced with the signal handler.
-    /// The stdin reader would win, triggering "double Ctrl+C" logic instead of
-    /// clean exit via interrupt_rx.
-    ///
-    /// Fix: When tui_connected=true, skip spawning stdin reader entirely.
-    /// TUI mode is observation-only; user input should not be captured from stdin.
-    /// The TUI has its own input handling (Ctrl+a q), and raw Ctrl+C goes directly
-    /// to the signal handler (interrupt_rx) without racing.
-    ///
-    /// This test documents the expected behavior. The actual fix is in
-    /// run_interactive() where `let mut input_rx = if !tui_connected { ... }`.
-    #[test]
-    fn test_tui_mode_stdin_reader_bypass() {
-        // The tui_connected flag is now determined by the explicit tui_mode field,
-        // set via set_tui_mode(true) when TUI is connected.
-        // Previously used output_rx.is_none() which broke after streaming refactor.
-
-        // Simulate TUI connected scenario (tui_mode = true)
-        let tui_mode = true;
-        let tui_connected = tui_mode;
-
-        // When TUI is connected, stdin reader is skipped
-        // (verified by: input_rx becomes None instead of Some(channel))
-        assert!(
-            tui_connected,
-            "When tui_mode is true, stdin reader must be skipped"
-        );
-
-        // In non-TUI mode, stdin reader is spawned
-        let tui_mode_disabled = false;
-        let tui_connected_non_tui = tui_mode_disabled;
-        assert!(
-            !tui_connected_non_tui,
-            "When tui_mode is false, stdin reader must be spawned"
-        );
-    }
-
-    #[test]
-    fn test_tui_mode_default_is_false() {
-        // Create a PtyExecutor and verify tui_mode defaults to false
-        let backend = CliBackend::claude();
-        let config = PtyConfig::default();
-        let executor = PtyExecutor::new(backend, config);
-
-        // tui_mode should default to false
-        assert!(!executor.tui_mode, "tui_mode should default to false");
     }
 
     #[test]
@@ -2605,14 +2065,43 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_run_observe_executes_arg_prompt() {
-        let temp_dir = TempDir::new().expect("temp dir");
+    async fn wall_limit_stops_active_output_in_both_executors() {
+        let backend = CliBackend {
+            command: "sh".to_string(),
+            args: vec!["-c".into()],
+            prompt_mode: PromptMode::Arg,
+            prompt_flag: None,
+            output_format: OutputFormat::Text,
+            env_vars: vec![],
+        };
+        let prompt = "for n in 1 2 3 4 5 6 7 8 9 10; do echo active; sleep 0.1; done";
+        let limit = Duration::from_millis(250);
+        let mut cli = crate::CliExecutor::new(backend.clone());
+        cli.set_wall_limit(limit);
+        assert!(cli.execute_capture(prompt).await.unwrap().timed_out);
+        let mut pty = PtyExecutor::new(
+            backend,
+            PtyConfig {
+                interactive: false,
+                ..Default::default()
+            },
+        );
+        pty.set_wall_limit(limit);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        assert_eq!(
+            pty.run_observe(prompt, rx).await.unwrap().termination,
+            TerminationType::IdleTimeout
+        );
+    }
+
+    #[cfg(unix)]
+    fn shell_observer(temp_dir: &TempDir, output_format: OutputFormat) -> PtyExecutor {
         let backend = CliBackend {
             command: "sh".to_string(),
             args: vec!["-c".to_string()],
             prompt_mode: PromptMode::Arg,
             prompt_flag: None,
-            output_format: OutputFormat::Text,
+            output_format,
             env_vars: vec![],
         };
         let config = PtyConfig {
@@ -2622,7 +2111,81 @@ mod tests {
             rows: 24,
             workspace_root: temp_dir.path().to_path_buf(),
         };
-        let executor = PtyExecutor::new(backend, config);
+        PtyExecutor::new(backend, config)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_pty_reassembles_records_across_reads_and_flushes_the_last_line_once() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        // Longer than the reader buffer.
+        let text = "abc".repeat(1800);
+        let turn_end = serde_json::json!({
+            "type": "turn_end",
+            "message": {
+                "content": [{"type": "text", "text": text}],
+                "stopReason": "stop",
+                "usage": {"input": 9, "output": 8}
+            }
+        });
+        let copilot = serde_json::json!({"type":"assistant.message","data":{"content":text}});
+        for (format, record) in [
+            (OutputFormat::PiStreamJson, &turn_end),
+            (OutputFormat::OmpStreamJson, &turn_end),
+            (OutputFormat::CopilotStreamJson, &copilot),
+        ] {
+            let executor = shell_observer(&temp_dir, format);
+            let (_tx, rx) = watch::channel(false);
+            let mut handler = RecordingHandler::default();
+            let script = format!("printf '%s\\n' '{record}'");
+            let result = executor
+                .run_observe_streaming(&script, rx, &mut handler)
+                .await
+                .unwrap();
+            assert!(result.success, "{format:?}: {:?}", handler.errors);
+            assert_eq!(result.extracted_text.trim(), text, "{format:?}");
+            assert_eq!(
+                handler.texts.join("").matches(&text).count(),
+                1,
+                "{format:?}"
+            );
+            if format != OutputFormat::CopilotStreamJson {
+                assert_eq!(handler.completions.len(), 1, "{format:?}");
+                assert_eq!((result.input_tokens, result.output_tokens), (9, 8));
+            }
+
+            // Exercise EOF without a trailing newline deterministically. Some
+            // PTYs report EIO instead of EOF when the slave closes.
+            let mut handler = RecordingHandler::default();
+            let mut stream = PtyStream::new(&executor, &mut handler);
+            let raw = record.to_string();
+            for chunk in raw.as_bytes().chunks(71) {
+                stream.push(chunk, ReadPhase::Normal);
+            }
+            stream.flush_line();
+            stream.flush_line();
+            let result = stream.finish(
+                raw.as_bytes(),
+                true,
+                Some(0),
+                TerminationType::Natural,
+                Instant::now(),
+            );
+            assert!(result.success, "{format:?}: {:?}", handler.errors);
+            assert_eq!(result.extracted_text.trim(), text, "{format:?}");
+            assert_eq!(
+                handler.texts.join("").matches(&text).count(),
+                1,
+                "{format:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_run_observe_executes_arg_prompt() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let executor = shell_observer(&temp_dir, OutputFormat::Text);
         let (_tx, rx) = tokio::sync::watch::channel(false);
 
         let result = executor
@@ -2761,24 +2324,9 @@ mod tests {
     #[tokio::test]
     async fn test_run_observe_streaming_text_routes_output() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = shell_observer(&temp_dir, OutputFormat::Text);
         let (_tx, rx) = tokio::sync::watch::channel(false);
-        let mut handler = CapturingHandler::default();
+        let mut handler = RecordingHandler::default();
 
         let result = executor
             .run_observe_streaming("printf 'alpha\\nbeta\\n'", rx, &mut handler)
@@ -2797,24 +2345,9 @@ mod tests {
     #[tokio::test]
     async fn test_run_observe_streaming_parses_stream_json() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::StreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = shell_observer(&temp_dir, OutputFormat::StreamJson);
         let (_tx, rx) = tokio::sync::watch::channel(false);
-        let mut handler = CapturingHandler::default();
+        let mut handler = RecordingHandler::default();
 
         let script = r#"printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Hello stream"}]}}' '{"type":"result","duration_ms":1,"total_cost_usd":0.0,"num_turns":1,"is_error":false}'"#;
         let result = executor

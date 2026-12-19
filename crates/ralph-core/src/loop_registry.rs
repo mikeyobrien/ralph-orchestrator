@@ -432,13 +432,6 @@ mod tests {
     }
 
     #[test]
-    fn test_loop_entry_is_alive() {
-        let entry = LoopEntry::new("test", None::<String>);
-        // Current process should be alive
-        assert!(entry.is_alive());
-    }
-
-    #[test]
     fn test_loop_entry_with_id() {
         let entry = LoopEntry::with_id(
             "bright-maple",

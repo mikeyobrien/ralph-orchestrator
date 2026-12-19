@@ -1,14 +1,8 @@
-//! E2E scenario tests for event-loop redesign.
-//!
-//! Tests cover:
-//! - Solo mode (Ralph with no hats)
-//! - Multi-hat delegation
-//! - Orphaned event handling
-//! - Default publishes fallback
-//! - Mixed backends
+//! Validate the scripted responses in the scenario fixtures. ScenarioRunner
+//! drives a mock backend, so this checks the script rather than hat routing.
 
-use ralph_core::RalphConfig;
 use ralph_core::testing::{MockBackend, Scenario, ScenarioRunner};
+use ralph_core::{EventParser, RalphConfig};
 use serde::Deserialize;
 use std::fs;
 
@@ -21,24 +15,21 @@ struct ScenarioYaml {
     expected: ExpectedYaml,
 }
 
-#[allow(dead_code)] // Test infrastructure - fields used for YAML deserialization
 #[derive(Debug, Deserialize)]
 struct ConfigYaml {
     prompt_file: String,
     max_iterations: u32,
-    #[serde(default)]
-    hats: serde_yaml::Value,
 }
 
-#[allow(dead_code)] // Test infrastructure - fields used for YAML deserialization
 #[derive(Debug, Deserialize)]
 struct ExpectedYaml {
     iterations: usize,
     events: Vec<EventYaml>,
     completion: bool,
+    #[serde(default)]
+    injected_events: Vec<String>,
 }
 
-#[allow(dead_code)] // Test infrastructure - fields used for YAML deserialization
 #[derive(Debug, Deserialize)]
 struct EventYaml {
     topic: String,
@@ -50,62 +41,53 @@ fn load_scenario(path: &str) -> ScenarioYaml {
     serde_yaml::from_str(&content).unwrap_or_else(|e| panic!("Failed to parse {}: {}", path, e))
 }
 
-fn run_scenario(yaml: ScenarioYaml) {
-    let backend = MockBackend::new(yaml.mock_responses);
-    let runner = ScenarioRunner::new(backend.clone());
-
-    let mut config = RalphConfig::default();
-    config.max_iterations = Some(yaml.config.max_iterations);
-    config.prompt_file = Some(yaml.config.prompt_file);
-
-    let scenario =
-        Scenario::new(yaml.name.clone(), config).with_iterations(yaml.expected.iterations);
-
-    let trace = runner.run(&scenario);
-
-    // Verify iteration count
-    assert_eq!(
-        trace.iterations, yaml.expected.iterations,
-        "{}: Expected {} iterations, got {}",
-        yaml.name, yaml.expected.iterations, trace.iterations
-    );
-
-    // Verify backend was called
-    assert!(
-        backend.execution_count() > 0,
-        "{}: Backend should have been called",
-        yaml.name
-    );
-
-    println!("✓ {} passed", yaml.description);
-}
-
 #[test]
-fn test_solo_mode() {
-    let yaml = load_scenario("tests/scenarios/solo_mode.yml");
-    run_scenario(yaml);
-}
+fn scenario_fixtures_replay_the_declared_events() {
+    let parser = EventParser::new();
+    for name in [
+        "solo_mode",
+        "multi_hat",
+        "orphaned_events",
+        "default_publishes",
+        "mixed_backends",
+    ] {
+        let yaml = load_scenario(&format!("tests/scenarios/{name}.yml"));
+        assert_eq!(yaml.name, name);
+        assert!(!yaml.description.is_empty(), "{name}");
+        let turns = yaml.mock_responses.len();
+        assert!(
+            turns > 0 && turns <= yaml.config.max_iterations as usize,
+            "{name}"
+        );
 
-#[test]
-fn test_multi_hat() {
-    let yaml = load_scenario("tests/scenarios/multi_hat.yml");
-    run_scenario(yaml);
-}
+        let mut config = RalphConfig::default();
+        config.max_iterations = Some(yaml.config.max_iterations);
+        config.prompt_file = Some(yaml.config.prompt_file);
+        let scenario = Scenario::new(name, config).with_iterations(turns);
+        let backend = MockBackend::new(yaml.mock_responses);
+        let trace = ScenarioRunner::new(backend.clone()).run(&scenario);
+        assert_eq!(trace.iterations, yaml.expected.iterations, "{name}");
+        assert_eq!(backend.execution_count(), turns, "{name}");
 
-#[test]
-fn test_orphaned_events() {
-    let yaml = load_scenario("tests/scenarios/orphaned_events.yml");
-    run_scenario(yaml);
-}
-
-#[test]
-fn test_default_publishes() {
-    let yaml = load_scenario("tests/scenarios/default_publishes.yml");
-    run_scenario(yaml);
-}
-
-#[test]
-fn test_mixed_backends() {
-    let yaml = load_scenario("tests/scenarios/mixed_backends.yml");
-    run_scenario(yaml);
+        // Injected events come from the orchestrator, not the scripted backend.
+        let expected: Vec<_> = yaml
+            .expected
+            .events
+            .into_iter()
+            .map(|event| event.topic)
+            .filter(|topic| !yaml.expected.injected_events.contains(topic))
+            .collect();
+        let topics: Vec<_> = backend
+            .executions()
+            .iter()
+            .flat_map(|call| parser.parse(&call.response))
+            .map(|event| event.topic.as_str().to_owned())
+            .collect();
+        assert_eq!(topics, expected, "{name}");
+        assert_eq!(
+            topics.last().is_some_and(|topic| topic == "LOOP_COMPLETE"),
+            yaml.expected.completion,
+            "{name}"
+        );
+    }
 }

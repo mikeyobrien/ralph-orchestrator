@@ -10,6 +10,7 @@
 
 use std::collections::HashSet;
 
+use crate::stream_handler::truncate_stream_line as truncate;
 use crate::stream_handler::{SessionResult, StreamHandler};
 use serde_json::Value;
 
@@ -552,60 +553,14 @@ fn extract_content_text(value: &Value) -> Option<String> {
     }
 }
 
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        let boundary = s
-            .char_indices()
-            .take_while(|(i, _)| *i < max_len)
-            .last()
-            .map(|(i, c)| i + c.len_utf8())
-            .unwrap_or(0);
-        format!("{}...", &s[..boundary])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         CopilotLiveChunk, CopilotStreamEvent, CopilotStreamParser, CopilotStreamState,
         dispatch_copilot_stream_event,
     };
-    use crate::stream_handler::{SessionResult, StreamHandler};
+    use crate::stream_handler::RecordingHandler;
     use serde_json::{Value, json};
-
-    #[derive(Default)]
-    struct RecordingHandler {
-        texts: Vec<String>,
-        tool_calls: Vec<(String, String, serde_json::Value)>,
-        tool_results: Vec<(String, String)>,
-        errors: Vec<String>,
-        completions: Vec<SessionResult>,
-    }
-
-    impl StreamHandler for RecordingHandler {
-        fn on_text(&mut self, text: &str) {
-            self.texts.push(text.to_string());
-        }
-
-        fn on_tool_call(&mut self, name: &str, id: &str, input: &serde_json::Value) {
-            self.tool_calls
-                .push((name.to_string(), id.to_string(), input.clone()));
-        }
-
-        fn on_tool_result(&mut self, id: &str, output: &str) {
-            self.tool_results.push((id.to_string(), output.to_string()));
-        }
-
-        fn on_error(&mut self, error: &str) {
-            self.errors.push(error.to_string());
-        }
-
-        fn on_complete(&mut self, result: &SessionResult) {
-            self.completions.push(result.clone());
-        }
-    }
 
     #[test]
     fn test_parse_assistant_message_content() {

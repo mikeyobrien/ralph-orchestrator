@@ -10,6 +10,8 @@
 //! 4. Fallback to `.ralph/events.jsonl` when no marker exists
 
 mod common;
+#[path = "common/run.rs"]
+mod run;
 
 use anyhow::Result;
 use std::fs;
@@ -53,55 +55,10 @@ fn test_fresh_run_creates_marker_file() -> Result<()> {
 
     create_test_config(temp_path)?;
 
-    // Run ralph
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
-
-    // Verify .ralph/current-events marker file exists
-    let marker_path = temp_path.join(".ralph/current-events");
-    assert!(
-        marker_path.exists(),
-        ".ralph/current-events marker file should exist after fresh run"
-    );
-
-    // Verify marker content points to a timestamped events file
-    let marker_content = fs::read_to_string(&marker_path)?;
-    let events_path = marker_content.trim();
-
-    assert!(
-        events_path.starts_with(".ralph/events-"),
-        "Marker should point to timestamped events file, got: {}",
-        events_path
-    );
-    assert!(
-        std::path::Path::new(events_path)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl")),
-        "Events file should have .jsonl extension, got: {}",
-        events_path
-    );
-
-    Ok(())
-}
-
-#[test]
-fn test_marker_file_contains_timestamped_path() -> Result<()> {
-    let temp_dir = TempDir::new()?;
-    let temp_path = temp_dir.path();
-
-    create_test_config(temp_path)?;
-
-    // Run ralph
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let ralph_dir = temp_path.join(".ralph");
+    assert!(!ralph_dir.exists());
+    let _output = run::with_config(temp_path, &[])?;
+    assert!(ralph_dir.is_dir());
 
     // Read the marker to find the events file path
     let marker_content = fs::read_to_string(temp_path.join(".ralph/current-events"))?;
@@ -127,12 +84,7 @@ fn test_ralph_emit_creates_timestamped_events_file() -> Result<()> {
     create_test_config(temp_path)?;
 
     // Run ralph to create marker file
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let _output = run::with_config(temp_path, &[])?;
 
     // Read the marker to find the events file path
     let marker_content = fs::read_to_string(temp_path.join(".ralph/current-events"))?;
@@ -190,12 +142,7 @@ fn test_consecutive_runs_get_isolated_marker_paths() -> Result<()> {
     create_test_config(temp_path)?;
 
     // First run
-    let _output1 = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let _output1 = run::with_config(temp_path, &[])?;
 
     // Read first run's events path from marker
     let marker1_content = fs::read_to_string(temp_path.join(".ralph/current-events"))?;
@@ -205,12 +152,7 @@ fn test_consecutive_runs_get_isolated_marker_paths() -> Result<()> {
     thread::sleep(Duration::from_secs(1));
 
     // Second run
-    let _output2 = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let _output2 = run::with_config(temp_path, &[])?;
 
     // Read second run's events path from marker
     let marker2_content = fs::read_to_string(temp_path.join(".ralph/current-events"))?;
@@ -251,12 +193,7 @@ fn test_ralph_emit_writes_to_marker_specified_file() -> Result<()> {
     create_test_config(temp_path)?;
 
     // Run ralph to create marker file
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let _output = run::with_config(temp_path, &[])?;
 
     // Read the marker to find the events file path
     let marker_content = fs::read_to_string(temp_path.join(".ralph/current-events"))?;
@@ -382,12 +319,7 @@ fn test_continue_uses_existing_marker_file() -> Result<()> {
     create_test_config(temp_path)?;
 
     // First: run ralph to create marker file
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let _output = run::with_config(temp_path, &[])?;
 
     // Read the marker from first run
     let marker_content_after_run = fs::read_to_string(temp_path.join(".ralph/current-events"))?;
@@ -402,13 +334,7 @@ fn test_continue_uses_existing_marker_file() -> Result<()> {
     )?;
 
     // Continue - should NOT create a new marker/events file
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--continue")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let _output = run::with_config(temp_path, &["--continue"])?;
 
     // Read the marker after continue
     let marker_content_after_continue =
@@ -419,57 +345,6 @@ fn test_continue_uses_existing_marker_file() -> Result<()> {
     assert_eq!(
         events_path_after_run, events_path_after_continue,
         "Continue should use the same events file as the original run.\nAfter run: {}\nAfter continue: {}",
-        events_path_after_run, events_path_after_continue
-    );
-
-    Ok(())
-}
-
-#[test]
-fn test_continue_preserves_marker_path() -> Result<()> {
-    let temp_dir = TempDir::new()?;
-    let temp_path = temp_dir.path();
-
-    create_test_config(temp_path)?;
-
-    // First: run ralph
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
-
-    // Read the marker path from first run
-    let marker_content = fs::read_to_string(temp_path.join(".ralph/current-events"))?;
-    let events_path_after_run = marker_content.trim().to_string();
-
-    // Create scratchpad for continue
-    let agent_dir = temp_path.join(".agent");
-    fs::create_dir_all(&agent_dir)?;
-    fs::write(
-        agent_dir.join("scratchpad.md"),
-        "# Tasks\n- [ ] Test task\n",
-    )?;
-
-    // Continue
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--continue")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
-
-    // Read the marker path after continue
-    let marker_content_after_continue =
-        fs::read_to_string(temp_path.join(".ralph/current-events"))?;
-    let events_path_after_continue = marker_content_after_continue.trim().to_string();
-
-    // Continue should preserve the same marker path (not create a new one)
-    assert_eq!(
-        events_path_after_run, events_path_after_continue,
-        "Continue should preserve the marker path.\nAfter run: {}\nAfter continue: {}",
         events_path_after_run, events_path_after_continue
     );
 
@@ -507,12 +382,7 @@ fn test_stale_events_dont_pollute_new_runs() -> Result<()> {
     )?;
 
     // Now run ralph fresh - it should create a NEW events file
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let _output = run::with_config(temp_path, &[])?;
 
     // Read the new marker
     let new_marker_content = fs::read_to_string(temp_path.join(".ralph/current-events"))?;
@@ -570,12 +440,7 @@ fn test_new_run_ignores_stale_marker() -> Result<()> {
     fs::write(temp_path.join(".ralph/events-old.jsonl"), "{}")?;
 
     // Run ralph fresh
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let _output = run::with_config(temp_path, &[])?;
 
     // Read the new marker
     let new_marker_content = fs::read_to_string(temp_path.join(".ralph/current-events"))?;
@@ -642,12 +507,7 @@ features:
     );
 
     // Run ralph fresh
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let _output = run::with_config(temp_path, &[])?;
 
     // The custom scratchpad should have been cleared
     assert!(
@@ -712,12 +572,7 @@ features:
 
     // Run ralph fresh (exit code doesn't matter — max_iterations=1 exits non-zero,
     // but scratchpad cleanup happens before the loop starts)
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let _output = run::with_config(temp_path, &[])?;
 
     // All scratchpads should have been cleared
     assert!(
@@ -731,42 +586,6 @@ features:
     assert!(
         !builder_scratchpad.exists(),
         "Fresh run should clear the builder hat scratchpad"
-    );
-
-    Ok(())
-}
-
-// =============================================================================
-// Directory Structure Tests
-// =============================================================================
-
-#[test]
-fn test_ralph_directory_created() -> Result<()> {
-    let temp_dir = TempDir::new()?;
-    let temp_path = temp_dir.path();
-
-    create_test_config(temp_path)?;
-
-    // Verify .ralph does not exist before run
-    let ralph_dir = temp_path.join(".ralph");
-    assert!(!ralph_dir.exists(), ".ralph should not exist before run");
-
-    // Run ralph
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
-
-    // Verify .ralph directory was created
-    assert!(
-        ralph_dir.exists(),
-        ".ralph directory should be created by run"
-    );
-    assert!(
-        ralph_dir.is_dir(),
-        ".ralph should be a directory, not a file"
     );
 
     Ok(())

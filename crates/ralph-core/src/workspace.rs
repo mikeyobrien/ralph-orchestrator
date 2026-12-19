@@ -469,40 +469,17 @@ impl WorkspaceManager {
 
     /// Rotates old workspaces, keeping only the last N.
     pub fn rotate_workspaces(&self, keep_last_n: usize) -> Result<(), WorkspaceError> {
-        if !self.base_dir.exists() {
-            return Ok(());
+        // list_workspaces is newest first. Only entries with parseable
+        // timestamps count toward retention or qualify for deletion.
+        for workspace in self
+            .list_workspaces()?
+            .into_iter()
+            .filter(|w| w.timestamp.is_some())
+            .skip(keep_last_n)
+        {
+            tracing::debug!("Rotating old workspace: {}", workspace.path.display());
+            fs::remove_dir_all(workspace.path)?;
         }
-
-        // Find all ralph-bench-* directories
-        let mut workspaces: Vec<(PathBuf, u64)> = Vec::new();
-
-        for entry in fs::read_dir(&self.base_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.starts_with("ralph-bench-") {
-                continue;
-            }
-            if let Some(ts) = extract_timestamp(name) {
-                workspaces.push((path, ts));
-            }
-        }
-
-        // Sort by timestamp (newest first)
-        workspaces.sort_by_key(|b| std::cmp::Reverse(b.1));
-
-        // Delete workspaces beyond keep_last_n
-        for (path, _) in workspaces.into_iter().skip(keep_last_n) {
-            tracing::debug!("Rotating old workspace: {}", path.display());
-            fs::remove_dir_all(&path)?;
-        }
-
         Ok(())
     }
 
@@ -617,14 +594,8 @@ fn extract_timestamp(dir_name: &str) -> Option<u64> {
 ///
 /// Format: `ralph-bench-{task_name}-{timestamp}`
 fn extract_task_name(dir_name: &str) -> Option<String> {
-    let stripped = dir_name.strip_prefix("ralph-bench-")?;
-    // Find the last dash before the timestamp
-    let parts: Vec<&str> = stripped.rsplitn(2, '-').collect();
-    if parts.len() == 2 {
-        Some(parts[1].to_string())
-    } else {
-        None
-    }
+    let (name, _) = dir_name.strip_prefix("ralph-bench-")?.rsplit_once('-')?;
+    Some(name.to_string())
 }
 
 #[cfg(test)]

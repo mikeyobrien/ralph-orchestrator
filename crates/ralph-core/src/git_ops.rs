@@ -47,6 +47,26 @@ pub enum GitOpsError {
     ConfigMissing(String),
 }
 
+impl GitOpsError {
+    fn context(self, action: &str) -> Self {
+        match self {
+            Self::Git(stderr) => Self::Git(format!("Failed to {action}: {stderr}")),
+            error => error,
+        }
+    }
+}
+
+/// Run a non-interactive Git command, preserving raw whitespace for line-oriented output.
+fn git_stdout(path: &Path, args: &[&str]) -> Result<String, GitOpsError> {
+    let output = Command::new("git").args(args).current_dir(path).output()?;
+    if !output.status.success() {
+        return Err(GitOpsError::Git(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 /// Check if the working directory has uncommitted changes.
 ///
 /// Returns true if there are:
@@ -58,20 +78,9 @@ pub enum GitOpsError {
 ///
 /// * `path` - Path to the git repository (or worktree)
 pub fn has_uncommitted_changes(path: impl AsRef<Path>) -> Result<bool, GitOpsError> {
-    let path = path.as_ref();
-
-    let output = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(path)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GitOpsError::Git(stderr.to_string()));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(!stdout.trim().is_empty())
+    Ok(!git_stdout(path.as_ref(), &["status", "--porcelain"])?
+        .trim()
+        .is_empty())
 }
 
 /// Whether an untracked path (relative to the workspace) is a Ralph run artifact
@@ -208,23 +217,14 @@ pub fn auto_commit_changes(
     // Create the commit
     let commit_message = format!("chore: auto-commit before merge (loop {})", loop_id);
 
-    let output = Command::new("git")
-        .args(["commit", "-m", &commit_message])
-        .current_dir(path)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        // Check if the failure is due to missing git config
-        if stderr.contains("user.email") || stderr.contains("user.name") {
-            return Err(GitOpsError::ConfigMissing(
-                "user.name or user.email not configured".to_string(),
-            ));
+    git_stdout(path, &["commit", "-m", &commit_message]).map_err(|error| match error {
+        GitOpsError::Git(stderr)
+            if stderr.contains("user.email") || stderr.contains("user.name") =>
+        {
+            GitOpsError::ConfigMissing("user.name or user.email not configured".to_string())
         }
-
-        return Err(GitOpsError::Git(format!("Failed to commit: {}", stderr)));
-    }
+        error => error.context("commit"),
+    })?;
 
     // Get the commit SHA
     let commit_sha = get_head_sha(path)?;
@@ -238,34 +238,15 @@ pub fn auto_commit_changes(
 
 /// Count the number of files staged for commit.
 fn count_staged_files(path: &Path) -> Result<usize, GitOpsError> {
-    let output = Command::new("git")
-        .args(["diff", "--cached", "--name-only"])
-        .current_dir(path)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GitOpsError::Git(stderr.to_string()));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.lines().filter(|line| !line.is_empty()).count())
+    let files = git_stdout(path, &["diff", "--cached", "--name-only"])?;
+    Ok(files.lines().filter(|line| !line.is_empty()).count())
 }
 
 /// Get the HEAD commit SHA.
 pub fn get_head_sha(path: impl AsRef<Path>) -> Result<String, GitOpsError> {
-    let path = path.as_ref();
-    let output = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(path)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GitOpsError::Git(stderr.to_string()));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(git_stdout(path.as_ref(), &["rev-parse", "HEAD"])?
+        .trim()
+        .to_owned())
 }
 
 /// Get the current branch name.
@@ -277,25 +258,11 @@ pub fn get_head_sha(path: impl AsRef<Path>) -> Result<String, GitOpsError> {
 ///
 /// * `path` - Path to the git repository (or worktree)
 pub fn get_current_branch(path: impl AsRef<Path>) -> Result<String, GitOpsError> {
-    let path = path.as_ref();
-    let output = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(path)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GitOpsError::Git(stderr.to_string()));
+    let output = git_stdout(path.as_ref(), &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    match output.trim() {
+        "HEAD" => Err(GitOpsError::Git("Detached HEAD state".to_string())),
+        branch => Ok(branch.to_owned()),
     }
-
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
-
-    // "HEAD" indicates detached HEAD state
-    if branch == "HEAD" {
-        return Err(GitOpsError::Git("Detached HEAD state".to_string()));
-    }
-
-    Ok(branch)
 }
 
 /// Clear all git stashes in the repository.
@@ -312,42 +279,12 @@ pub fn get_current_branch(path: impl AsRef<Path>) -> Result<String, GitOpsError>
 /// The number of stashes that were cleared (0 if none existed).
 pub fn clean_stashes(path: impl AsRef<Path>) -> Result<usize, GitOpsError> {
     let path = path.as_ref();
-
-    // First, count existing stashes
-    let output = Command::new("git")
-        .args(["stash", "list"])
-        .current_dir(path)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GitOpsError::Git(stderr.to_string()));
+    let stashes = git_stdout(path, &["stash", "list"])?;
+    let count = stashes.lines().filter(|line| !line.is_empty()).count();
+    if count > 0 {
+        git_stdout(path, &["stash", "clear"]).map_err(|err| err.context("clear stashes"))?;
     }
-
-    let stash_count = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| !line.is_empty())
-        .count();
-
-    if stash_count == 0 {
-        return Ok(0);
-    }
-
-    // Clear all stashes
-    let output = Command::new("git")
-        .args(["stash", "clear"])
-        .current_dir(path)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GitOpsError::Git(format!(
-            "Failed to clear stashes: {}",
-            stderr
-        )));
-    }
-
-    Ok(stash_count)
+    Ok(count)
 }
 
 /// Prune stale remote-tracking references.
@@ -360,37 +297,11 @@ pub fn clean_stashes(path: impl AsRef<Path>) -> Result<usize, GitOpsError> {
 /// * `path` - Path to the git repository (or worktree)
 pub fn prune_remote_refs(path: impl AsRef<Path>) -> Result<(), GitOpsError> {
     let path = path.as_ref();
-
-    // Check if 'origin' remote exists before pruning
-    let output = Command::new("git")
-        .args(["remote"])
-        .current_dir(path)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GitOpsError::Git(stderr.to_string()));
+    let remotes = git_stdout(path, &["remote"])?;
+    if remotes.lines().any(|remote| remote.trim() == "origin") {
+        git_stdout(path, &["remote", "prune", "origin"])
+            .map_err(|err| err.context("prune remote refs"))?;
     }
-
-    let remotes = String::from_utf8_lossy(&output.stdout);
-    if !remotes.lines().any(|r| r.trim() == "origin") {
-        // No origin remote, nothing to prune
-        return Ok(());
-    }
-
-    let output = Command::new("git")
-        .args(["remote", "prune", "origin"])
-        .current_dir(path)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GitOpsError::Git(format!(
-            "Failed to prune remote refs: {}",
-            stderr
-        )));
-    }
-
     Ok(())
 }
 
@@ -417,18 +328,11 @@ pub fn is_working_tree_clean(path: impl AsRef<Path>) -> Result<bool, GitOpsError
 ///
 /// * `path` - Path to the git repository (or worktree)
 pub fn get_commit_summary(path: impl AsRef<Path>) -> Result<String, GitOpsError> {
-    let path = path.as_ref();
-    let output = Command::new("git")
-        .args(["log", "-1", "--format=%h: %s"])
-        .current_dir(path)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GitOpsError::Git(stderr.to_string()));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(
+        git_stdout(path.as_ref(), &["log", "-1", "--format=%h: %s"])?
+            .trim()
+            .to_owned(),
+    )
 }
 
 /// Get a list of files that were modified in the most recent commits.
@@ -442,49 +346,30 @@ pub fn get_commit_summary(path: impl AsRef<Path>) -> Result<String, GitOpsError>
 pub fn get_recent_files(path: impl AsRef<Path>, limit: usize) -> Result<Vec<String>, GitOpsError> {
     let path = path.as_ref();
 
-    // Try different ranges based on available commits
-    // Start with HEAD~5..HEAD, fall back to smaller ranges
-    let ranges = ["HEAD~5..HEAD", "HEAD~2..HEAD", "HEAD~1..HEAD"];
-
-    for range in ranges {
-        let output = Command::new("git")
-            .args(["diff", "--name-only", range, "--"])
-            .current_dir(path)
-            .output()?;
-
-        if output.status.success() {
-            let files = String::from_utf8_lossy(&output.stdout);
-            let file_list: Vec<String> = files
-                .lines()
-                .filter(|line| !line.is_empty())
-                .take(limit)
-                .map(String::from)
-                .collect();
-
-            if !file_list.is_empty() {
-                return Ok(file_list);
-            }
+    // Shorten the history window for new repos, then fall back to tracked files.
+    let queries: &[&[&str]] = &[
+        &["diff", "--name-only", "HEAD~5..HEAD", "--"],
+        &["diff", "--name-only", "HEAD~2..HEAD", "--"],
+        &["diff", "--name-only", "HEAD~1..HEAD", "--"],
+        &["ls-files", "--"],
+    ];
+    for args in queries {
+        let output = match git_stdout(path, args) {
+            Ok(output) => output,
+            Err(GitOpsError::Git(_)) => continue,
+            Err(error) => return Err(error),
+        };
+        let files: Vec<_> = output
+            .lines()
+            .filter(|line| !line.is_empty())
+            .take(limit)
+            .map(String::from)
+            .collect();
+        if !files.is_empty() {
+            return Ok(files);
         }
     }
-
-    // Fall back to listing all tracked files (for new repos with one commit)
-    let output = Command::new("git")
-        .args(["ls-files", "--"])
-        .current_dir(path)
-        .output()?;
-
-    if !output.status.success() {
-        return Ok(Vec::new());
-    }
-
-    let files: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| !line.is_empty())
-        .take(limit)
-        .map(String::from)
-        .collect();
-
-    Ok(files)
+    Ok(Vec::new())
 }
 
 #[cfg(test)]

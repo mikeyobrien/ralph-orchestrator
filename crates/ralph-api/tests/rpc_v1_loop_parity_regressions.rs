@@ -1,96 +1,16 @@
+pub mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
+use common::{TestServer, rpc_request};
+use ralph_api::ApiConfig;
 use ralph_core::{
     LoopEntry, LoopLock, LoopRegistry, MergeQueue, MergeState, WorktreeConfig, create_worktree,
 };
-use reqwest::Client;
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::TempDir;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-
-use ralph_api::{ApiConfig, RpcRuntime, serve_with_listener};
-
-struct TestServer {
-    base_url: String,
-    shutdown: Option<oneshot::Sender<()>>,
-    join: tokio::task::JoinHandle<anyhow::Result<()>>,
-    workspace: TempDir,
-}
-
-impl TestServer {
-    async fn start(mut config: ApiConfig) -> Self {
-        let workspace = tempfile::tempdir().expect("workspace tempdir should be created");
-        config.workspace_root = workspace.path().to_path_buf();
-
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener should bind");
-        let local_addr = listener
-            .local_addr()
-            .expect("listener local addr should exist");
-        let runtime = RpcRuntime::new(config).expect("runtime should initialize");
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-
-        let join = tokio::spawn(async move {
-            serve_with_listener(listener, runtime, async move {
-                let _ = shutdown_rx.await;
-            })
-            .await
-        });
-
-        Self {
-            base_url: format!("http://{local_addr}"),
-            shutdown: Some(shutdown_tx),
-            join,
-            workspace,
-        }
-    }
-
-    fn workspace_path(&self) -> &Path {
-        self.workspace.path()
-    }
-
-    async fn stop(mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-        let result = self.join.await.expect("server task should join");
-        result.expect("server should shutdown cleanly");
-    }
-}
-
-async fn post_rpc(client: &Client, server: &TestServer, body: &Value) -> Result<(u16, Value)> {
-    let response = client
-        .post(format!("{}/rpc/v1", server.base_url))
-        .header("content-type", "application/json")
-        .json(body)
-        .send()
-        .await?;
-
-    let status = response.status().as_u16();
-    let payload = response.json::<Value>().await?;
-    Ok((status, payload))
-}
-
-fn rpc_request(id: &str, method: &str, params: Value, idempotency_key: Option<&str>) -> Value {
-    let mut request = json!({
-        "apiVersion": "v1",
-        "id": id,
-        "method": method,
-        "params": params,
-    });
-
-    if let Some(idempotency_key) = idempotency_key {
-        request["meta"] = json!({
-            "idempotencyKey": idempotency_key,
-        });
-    }
-
-    request
-}
 
 fn init_git_repo(path: &Path) -> Result<()> {
     run_git(path, &["init", "--initial-branch=main"])?;
@@ -135,7 +55,6 @@ fn create_fake_ralph_command() -> Result<(TempDir, PathBuf, PathBuf)> {
 #[tokio::test]
 async fn loop_stop_unknown_id_returns_loop_not_found_with_primary_lock() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     let _primary_lock = LoopLock::try_acquire(server.workspace_path(), "primary lock")?;
 
@@ -145,7 +64,7 @@ async fn loop_stop_unknown_id_returns_loop_not_found_with_primary_lock() -> Resu
         json!({ "id": "loop-does-not-exist", "force": false }),
         Some("idem-loop-stop-unknown-1"),
     );
-    let (status, payload) = post_rpc(&client, &server, &stop_unknown).await?;
+    let (status, payload) = server.post_rpc(&stop_unknown).await?;
 
     assert_eq!(status, 404);
     assert_eq!(payload["error"]["code"], "LOOP_NOT_FOUND");
@@ -169,7 +88,6 @@ async fn loop_retry_spawns_merge_flow_command() -> Result<()> {
     config.ralph_command = fake_ralph.to_string_lossy().to_string();
 
     let server = TestServer::start(config).await;
-    let client = Client::new();
 
     let merge_queue = MergeQueue::new(server.workspace_path());
     merge_queue.enqueue("loop-review-1", "Needs review")?;
@@ -182,7 +100,7 @@ async fn loop_retry_spawns_merge_flow_command() -> Result<()> {
         json!({ "id": "loop-review-1", "steeringInput": "Prefer ours" }),
         Some("idem-loop-retry-regression-1"),
     );
-    let (status, payload) = post_rpc(&client, &server, &retry_request).await?;
+    let (status, payload) = server.post_rpc(&retry_request).await?;
 
     assert_eq!(status, 200);
     assert_eq!(payload["result"]["success"], true);
@@ -212,7 +130,6 @@ async fn loop_process_delegates_to_cli_without_marking_queued_entries_merged() -
     config.ralph_command = fake_ralph.to_string_lossy().to_string();
 
     let server = TestServer::start(config).await;
-    let client = Client::new();
 
     let merge_queue = MergeQueue::new(server.workspace_path());
     merge_queue.enqueue("loop-process-1", "Queued merge")?;
@@ -223,7 +140,7 @@ async fn loop_process_delegates_to_cli_without_marking_queued_entries_merged() -
         json!({}),
         Some("idem-loop-process-1"),
     );
-    let (status, payload) = post_rpc(&client, &server, &process_request).await?;
+    let (status, payload) = server.post_rpc(&process_request).await?;
 
     assert_eq!(status, 200);
     assert_eq!(payload["result"]["success"], true);
@@ -247,7 +164,6 @@ async fn loop_process_delegates_to_cli_without_marking_queued_entries_merged() -
 #[tokio::test]
 async fn loop_discard_removes_worktree_and_marks_discarded() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     init_git_repo(server.workspace_path())?;
 
@@ -276,7 +192,7 @@ async fn loop_discard_removes_worktree_and_marks_discarded() -> Result<()> {
         json!({ "id": "loop-discard-1" }),
         Some("idem-loop-discard-1"),
     );
-    let (status, payload) = post_rpc(&client, &server, &discard_request).await?;
+    let (status, payload) = server.post_rpc(&discard_request).await?;
 
     assert_eq!(status, 200);
     assert_eq!(payload["result"]["success"], true);
@@ -382,7 +298,6 @@ async fn loop_process_real_ralph_flow_succeeds_with_queued_entry() -> Result<()>
     config.ralph_command = wrapper.to_string_lossy().to_string();
 
     let server = TestServer::start(config).await;
-    let client = Client::new();
 
     // A git repo is not strictly required by `ralph loops process` itself, but
     // having one avoids spurious warnings from the real binary.
@@ -399,7 +314,7 @@ async fn loop_process_real_ralph_flow_succeeds_with_queued_entry() -> Result<()>
         json!({}),
         Some("idem-loop-real-flow-1"),
     );
-    let (status, payload) = post_rpc(&client, &server, &process_request).await?;
+    let (status, payload) = server.post_rpc(&process_request).await?;
 
     assert_eq!(status, 200, "loop.process must succeed: {payload}");
     assert_eq!(
@@ -410,7 +325,7 @@ async fn loop_process_real_ralph_flow_succeeds_with_queued_entry() -> Result<()>
     // Confirm lastProcessedAt was stamped — proves we went through the full
     // process() code path rather than an early-return no-op.
     let status_req = rpc_request("req-loop-status-real-1", "loop.status", json!({}), None);
-    let (http_status, status_payload) = post_rpc(&client, &server, &status_req).await?;
+    let (http_status, status_payload) = server.post_rpc(&status_req).await?;
     assert_eq!(http_status, 200);
     assert!(
         status_payload["result"]["lastProcessedAt"].is_string(),

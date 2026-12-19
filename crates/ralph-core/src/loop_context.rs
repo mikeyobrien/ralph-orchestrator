@@ -175,6 +175,13 @@ impl LoopContext {
         self.ralph_dir().join("current-events")
     }
 
+    /// The reader and logger must use the same run-specific file, even in a worktree.
+    pub(crate) fn current_events_path(&self) -> PathBuf {
+        std::fs::read_to_string(self.current_events_marker())
+            .map(|path| self.workspace().join(path.trim()))
+            .unwrap_or_else(|_| self.events_path())
+    }
+
     /// Path to the urgent-steer marker file.
     ///
     /// This file is created when `!` arrives during an active iteration so
@@ -391,34 +398,8 @@ impl LoopContext {
     /// - `Ok(true)` - Symlink was created
     /// - `Ok(false)` - Already exists or is primary loop
     /// - `Err(_)` - Symlink creation failed
-    #[cfg(unix)]
     pub fn setup_memory_symlink(&self) -> std::io::Result<bool> {
-        if self.is_primary {
-            return Ok(false);
-        }
-
-        let memories_path = self.memories_path();
-        let main_memories = self.main_memories_path();
-
-        // Skip if already exists (symlink or file)
-        if memories_path.exists() || memories_path.is_symlink() {
-            return Ok(false);
-        }
-
-        // Ensure parent directory exists
-        self.ensure_agent_dir()?;
-
-        // Create symlink
-        std::os::unix::fs::symlink(&main_memories, &memories_path)?;
-        Ok(true)
-    }
-
-    /// Creates the memory symlink in a worktree (non-Unix stub).
-    #[cfg(not(unix))]
-    pub fn setup_memory_symlink(&self) -> std::io::Result<bool> {
-        // On non-Unix platforms, we don't create symlinks
-        // (worktree mode not supported)
-        Ok(false)
+        self.link_to_main(self.memories_path(), self.main_memories_path())
     }
 
     /// Creates the specs symlink in a worktree pointing to main repo.
@@ -431,32 +412,8 @@ impl LoopContext {
     /// - `Ok(true)` - Symlink was created
     /// - `Ok(false)` - Already exists or is primary loop
     /// - `Err(_)` - Symlink creation failed
-    #[cfg(unix)]
     pub fn setup_specs_symlink(&self) -> std::io::Result<bool> {
-        if self.is_primary {
-            return Ok(false);
-        }
-
-        let specs_path = self.specs_dir();
-        let main_specs = self.main_specs_dir();
-
-        // Skip if already exists (symlink or directory)
-        if specs_path.exists() || specs_path.is_symlink() {
-            return Ok(false);
-        }
-
-        // Ensure parent directory exists
-        self.ensure_ralph_dir()?;
-
-        // Create symlink
-        std::os::unix::fs::symlink(&main_specs, &specs_path)?;
-        Ok(true)
-    }
-
-    /// Creates the specs symlink in a worktree (non-Unix stub).
-    #[cfg(not(unix))]
-    pub fn setup_specs_symlink(&self) -> std::io::Result<bool> {
-        Ok(false)
+        self.link_to_main(self.specs_dir(), self.main_specs_dir())
     }
 
     /// Creates the code tasks symlink in a worktree pointing to main repo.
@@ -469,31 +426,26 @@ impl LoopContext {
     /// - `Ok(true)` - Symlink was created
     /// - `Ok(false)` - Already exists or is primary loop
     /// - `Err(_)` - Symlink creation failed
-    #[cfg(unix)]
     pub fn setup_code_tasks_symlink(&self) -> std::io::Result<bool> {
-        if self.is_primary {
+        self.link_to_main(self.code_tasks_dir(), self.main_code_tasks_dir())
+    }
+
+    #[cfg(unix)]
+    fn link_to_main(&self, link: PathBuf, target: PathBuf) -> std::io::Result<bool> {
+        // Leave existing files, directories and dangling symlinks untouched.
+        if self.is_primary || link.exists() || link.is_symlink() {
             return Ok(false);
         }
-
-        let tasks_path = self.code_tasks_dir();
-        let main_tasks = self.main_code_tasks_dir();
-
-        // Skip if already exists (symlink or directory)
-        if tasks_path.exists() || tasks_path.is_symlink() {
-            return Ok(false);
+        if let Some(parent) = link.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-
-        // Ensure parent directory exists
-        self.ensure_ralph_dir()?;
-
-        // Create symlink
-        std::os::unix::fs::symlink(&main_tasks, &tasks_path)?;
+        std::os::unix::fs::symlink(target, link)?;
         Ok(true)
     }
 
-    /// Creates the code tasks symlink in a worktree (non-Unix stub).
+    // Worktree symlinks are not supported on non-Unix platforms.
     #[cfg(not(unix))]
-    pub fn setup_code_tasks_symlink(&self) -> std::io::Result<bool> {
+    fn link_to_main(&self, _link: PathBuf, _target: PathBuf) -> std::io::Result<bool> {
         Ok(false)
     }
 

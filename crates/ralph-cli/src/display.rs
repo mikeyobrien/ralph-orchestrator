@@ -10,27 +10,21 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-/// ANSI color codes for terminal output.
-pub mod colors {
-    pub const RESET: &str = "\x1b[0m";
-    pub const BOLD: &str = "\x1b[1m";
-    pub const DIM: &str = "\x1b[2m";
-    pub const GREEN: &str = "\x1b[32m";
-    pub const YELLOW: &str = "\x1b[33m";
-    pub const RED: &str = "\x1b[31m";
-    pub const CYAN: &str = "\x1b[36m";
-    pub const BLUE: &str = "\x1b[34m";
-    pub const MAGENTA: &str = "\x1b[35m";
+pub use ralph_cli::{Styled, colors};
+
+/// Emit the same verdict line for doctor, preflight and hook validation.
+pub fn print_verdict(passed: bool, detail: &str, use_colors: bool) {
+    let (label, color) = if passed {
+        ("PASS", colors::GREEN)
+    } else {
+        ("FAIL", colors::RED)
+    };
+    println!("Result: {}{detail}", Styled(use_colors, color, label));
 }
 
-/// Returns the emoji for a hat ID.
-pub fn hat_emoji(hat_id: &str) -> &'static str {
-    match hat_id {
-        "planner" => "?",
-        "builder" => "?",
-        "reviewer" => "?",
-        _ => "?",
-    }
+/// Placeholder used by both the iteration and wave headers.
+pub fn hat_emoji(_hat_id: &str) -> &'static str {
+    "?"
 }
 
 /// Prints a startup banner with loop discovery info for `--no-tui` runs.
@@ -60,31 +54,28 @@ pub fn print_loop_banner(
 ) {
     use colors::*;
 
-    let prompt_display = prompt_file.display();
-    let events_display = events_path.display();
-    let scratchpad_display = scratchpad_path.display();
     let mode = if resumed { "resume" } else { "start" };
+    let edge = if use_colors { "──" } else { "--" };
     let header = format!(
-        " ralph loop {} \u{00b7} {} \u{00b7} backend={} \u{00b7} prompt={} \u{00b7} 0/{} ",
-        loop_id, mode, backend, prompt_display, max_iterations
+        "{edge} ralph loop {loop_id} · {mode} · backend={backend} · prompt={} · 0/{max_iterations} {edge}",
+        prompt_file.display()
     );
-
-    let tail_cmd = format!("ralph events --follow --loop-id {}", loop_id);
-    let resume_cmd = format!("ralph run --continue --loop-id {}", loop_id);
-
-    if use_colors {
-        println!("\n{BOLD}{CYAN}\u{2500}\u{2500}{header}\u{2500}\u{2500}{RESET}");
-        println!("  {DIM}events:    {RESET} {events_display}");
-        println!("  {DIM}scratchpad:{RESET} {scratchpad_display}");
-        println!("  {DIM}tail:      {RESET} {tail_cmd}");
-        println!("  {DIM}resume:    {RESET} {resume_cmd}");
-    } else {
-        println!("\n--{header}--");
-        println!("  events:     {events_display}");
-        println!("  scratchpad: {scratchpad_display}");
-        println!("  tail:       {tail_cmd}");
-        println!("  resume:     {resume_cmd}");
-    }
+    println!("\n{}", Styled(use_colors, BOLD_CYAN, header));
+    let label = |name| Styled(use_colors, DIM, name);
+    println!("  {:<11} {}", label("events:"), events_path.display());
+    println!(
+        "  {:<11} {}",
+        label("scratchpad:"),
+        scratchpad_path.display()
+    );
+    println!(
+        "  {:<11} ralph events --follow --loop-id {loop_id}",
+        label("tail:")
+    );
+    println!(
+        "  {:<11} ralph run --continue --loop-id {loop_id}",
+        label("resume:")
+    );
 }
 
 /// Prints a one-line summary at the end of each iteration.
@@ -132,15 +123,14 @@ pub fn print_iteration_footer(
         String::new()
     };
 
-    if use_colors {
-        println!(
-            "{DIM}[iter {iteration}/{max_iterations} done]{RESET} dur={CYAN}{iter_dur}{RESET} total={CYAN}{total_dur}{RESET}{cost_fragment} budget={CYAN}{pct:.0}%{RESET}"
-        );
-    } else {
-        println!(
-            "[iter {iteration}/{max_iterations} done] dur={iter_dur} total={total_dur}{cost_fragment} budget={pct:.0}%"
-        );
-    }
+    let done = format!("[iter {iteration}/{max_iterations} done]");
+    println!(
+        "{} dur={} total={}{cost_fragment} budget={}",
+        Styled(use_colors, DIM, done),
+        Styled(use_colors, CYAN, iter_dur),
+        Styled(use_colors, CYAN, total_dur),
+        Styled(use_colors, CYAN, format_args!("{pct:.0}%"))
+    );
 }
 
 /// Returns the resume command hint for a given termination reason, if the
@@ -185,28 +175,15 @@ pub fn print_iteration_separator(
 ) {
     use colors::*;
 
-    let emoji = hat_emoji(hat_id);
-    let elapsed_str = format_elapsed(elapsed);
-
-    // Build the content line (without box chars for measuring)
     let content = format!(
-        " ITERATION {} | {} {} | {} elapsed | {}/{}",
-        iteration, emoji, hat_id, elapsed_str, budget_iteration, max_iterations
+        " ITERATION {iteration} | {} {hat_id} | {} elapsed | {budget_iteration}/{max_iterations}",
+        hat_emoji(hat_id),
+        format_elapsed(elapsed)
     );
-
-    // Use fixed width of 79 characters for the box (standard terminal width)
-    let box_width = 79;
-    let separator = "=".repeat(box_width);
-
-    if use_colors {
-        println!("\n{BOLD}{CYAN}{separator}{RESET}");
-        println!("{BOLD}{CYAN}{content}{RESET}");
-        println!("{BOLD}{CYAN}{separator}{RESET}");
-    } else {
-        println!("\n{separator}");
-        println!("{content}");
-        println!("{separator}");
-    }
+    let separator = Styled(use_colors, BOLD_CYAN, "=".repeat(79));
+    println!("\n{separator}");
+    println!("{}", Styled(use_colors, BOLD_CYAN, content));
+    println!("{separator}");
 }
 
 /// Formats elapsed duration as human-readable string.
@@ -228,6 +205,14 @@ pub fn format_elapsed(d: Duration) -> String {
 /// Truncates a string to max_len characters, adding ellipsis if truncated.
 pub fn truncate(s: &str, max_len: usize) -> String {
     truncate_with_ellipsis(s, max_len)
+}
+
+fn bold_icon(icon: &str, color: &str, use_colors: bool) -> String {
+    if use_colors {
+        format!("{color}{}{icon}{}", colors::BOLD, colors::RESET)
+    } else {
+        icon.to_owned()
+    }
 }
 
 /// Prints termination message with status.
@@ -262,50 +247,38 @@ pub fn print_termination(
         TerminationReason::Cancelled => (CYAN, "⏹", "Cancelled gracefully"),
     };
 
-    let separator = "-".repeat(58);
-
-    if use_colors {
-        println!("\n{BOLD}+{separator}+{RESET}");
-        println!(
-            "{BOLD}|{RESET} {color}{BOLD}{icon}{RESET} Loop terminated: {color}{label}{RESET}"
-        );
-        println!("{BOLD}+{separator}+{RESET}");
-        println!(
-            "{BOLD}|{RESET}   Iterations:  {CYAN}{}{RESET}",
-            state.iteration
-        );
-        println!(
-            "{BOLD}|{RESET}   Elapsed:     {CYAN}{:.1}s{RESET}",
-            state.elapsed().as_secs_f64()
-        );
-        if state.cumulative_cost > 0.0 {
-            println!(
-                "{BOLD}|{RESET}   Est. cost:   {CYAN}${:.2}{RESET}",
-                state.cumulative_cost
-            );
-        }
-        println!("{BOLD}+{separator}+{RESET}");
-    } else {
-        println!("\n+{}+", "-".repeat(58));
-        println!("| {icon} Loop terminated: {label}");
-        println!("+{}+", "-".repeat(58));
-        println!("|   Iterations:  {}", state.iteration);
-        println!("|   Elapsed:     {:.1}s", state.elapsed().as_secs_f64());
-        if state.cumulative_cost > 0.0 {
-            println!("|   Est. cost:   ${:.2}", state.cumulative_cost);
-        }
-        println!("+{}+", "-".repeat(58));
+    let border = Styled(use_colors, BOLD, format!("+{}+", "-".repeat(58)));
+    let bar = Styled(use_colors, BOLD, "|");
+    let icon = bold_icon(icon, color, use_colors);
+    println!("\n{border}");
+    println!(
+        "{bar} {icon} Loop terminated: {}",
+        Styled(use_colors, color, label)
+    );
+    println!("{border}");
+    println!(
+        "{bar}   Iterations:  {}",
+        Styled(use_colors, CYAN, state.iteration)
+    );
+    let elapsed = state.elapsed().as_secs_f64();
+    println!(
+        "{bar}   Elapsed:     {}",
+        Styled(use_colors, CYAN, format_args!("{elapsed:.1}s"))
+    );
+    if state.cumulative_cost > 0.0 {
+        let cost = format!("${:.2}", state.cumulative_cost);
+        println!("{bar}   Est. cost:   {}", Styled(use_colors, CYAN, cost));
     }
+    println!("{border}");
 
-    // Resume hint: only for recoverable reasons and when we know the loop id.
     if let Some(id) = loop_id
         && let Some(cmd) = resume_hint_for(reason, id)
     {
-        if use_colors {
-            println!("  {DIM}Resume:{RESET} {CYAN}{cmd}{RESET}");
-        } else {
-            println!("  Resume: {cmd}");
-        }
+        println!(
+            "  {} {}",
+            Styled(use_colors, DIM, "Resume:"),
+            Styled(use_colors, CYAN, cmd)
+        );
     }
 }
 
@@ -354,55 +327,37 @@ pub fn print_events_table(records: &[EventRecord], use_colors: bool) {
         let payload_one_line = record.payload.replace('\n', " ");
         let payload_preview = truncate_with_ellipsis(&payload_one_line, 40);
 
-        // Extract time portion (HH:MM:SS) from ISO 8601 timestamp
-        let time = record
-            .ts
-            .find('T')
-            .and_then(|t_pos| {
-                let after_t = &record.ts[t_pos + 1..];
-                // Find end of time (before timezone indicator or end of string)
-                let end = after_t
-                    .find(|c| c == 'Z' || c == '+' || c == '-')
-                    .unwrap_or(after_t.len());
-                let time_str = &after_t[..end];
-                // Take only HH:MM:SS (usually ASCII), but still ensure we slice on a valid UTF-8
-                // boundary for robustness. Otherwise, an unexpected `ts` (e.g. CJK/emoji) can make
-                // `&s[..N]` panic.
-                let boundary = floor_char_boundary(time_str, 8);
-                Some(&time_str[..boundary])
-            })
-            .unwrap_or("-");
+        // Keep malformed, non-ASCII timestamps safe when extracting HH:MM:SS.
+        let time = record.ts.split_once('T').map_or("-", |(_, tail)| {
+            let end = tail.find(['Z', '+', '-']).unwrap_or(tail.len());
+            &tail[..floor_char_boundary(tail, end.min(8))]
+        });
 
-        if use_colors {
-            println!(
-                "{DIM}{:>3}{RESET} | {:<8} | {:>9} | {:<13} | {topic_color}{:<18}{RESET} | {:<14} | {DIM}{}{RESET}",
-                i + 1,
-                time,
-                record.iteration,
-                truncate(&record.hat, 13),
-                truncate(&record.topic, 18),
-                truncate(triggered, 14),
-                payload_preview
-            );
-        } else {
-            println!(
-                "{:>3} | {:<8} | {:>9} | {:<13} | {:<18} | {:<14} | {}",
-                i + 1,
-                time,
-                record.iteration,
-                truncate(&record.hat, 13),
-                truncate(&record.topic, 18),
-                truncate(triggered, 14),
-                payload_preview
-            );
-        }
+        println!(
+            "{:>3} | {time:<8} | {:>9} | {:<13} | {:<18} | {:<14} | {}",
+            Styled(use_colors, DIM, i + 1),
+            record.iteration,
+            truncate(&record.hat, 13),
+            Styled(use_colors, topic_color, truncate(&record.topic, 18)),
+            truncate(triggered, 14),
+            Styled(use_colors, DIM, payload_preview)
+        );
     }
 
-    // Footer
+    let total = format!("Total: {} events", records.len());
+    println!("\n{}", Styled(use_colors, DIM, total));
+}
+
+fn print_wave_separator(prefix: &str, content: &str, color: &str, use_colors: bool) {
+    let padding = "─".repeat(77_usize.saturating_sub(content.len()));
     if use_colors {
-        println!("\n{DIM}Total: {} events{RESET}", records.len());
+        eprintln!(
+            "{prefix}{}{color}──{content}{padding}{}",
+            colors::BOLD,
+            colors::RESET
+        );
     } else {
-        println!("\nTotal: {} events", records.len());
+        eprintln!("{prefix}──{content}{padding}");
     }
 }
 
@@ -421,19 +376,7 @@ pub fn print_wave_header(hat_name: &str, worker_count: usize, timeout_secs: u64,
         emoji, hat_name, worker_count, timeout_secs
     );
 
-    let box_width = 79;
-    let content_len = content.len();
-    let pad = if content_len + 2 < box_width {
-        box_width - content_len - 2
-    } else {
-        0
-    };
-
-    if use_colors {
-        eprintln!("\n{BOLD}{MAGENTA}──{content}{}{RESET}", "─".repeat(pad));
-    } else {
-        eprintln!("\n──{content}{}", "─".repeat(pad));
-    }
+    print_wave_separator("\n", &content, MAGENTA, use_colors);
 }
 
 /// Prints a per-worker completion line as each wave worker finishes.
@@ -454,35 +397,17 @@ pub fn print_wave_worker_done(
     use colors::*;
 
     let elapsed = format_elapsed(duration);
-    let status_word = if success { "done" } else { "failed" };
-    let preview = truncate(payload_preview, 60);
-
-    if use_colors {
-        let (icon, color) = if success {
-            ("✓", GREEN)
-        } else {
-            ("✗", RED)
-        };
-        eprintln!(
-            "  {color}{BOLD}{icon}{RESET} Worker {}/{} {} ({}) — {}",
-            index + 1,
-            total,
-            status_word,
-            elapsed,
-            preview
-        );
+    let (status, icon, color) = if success {
+        ("done", "✓", GREEN)
     } else {
-        let icon = if success { "✓" } else { "✗" };
-        eprintln!(
-            "  {} Worker {}/{} {} ({}) — {}",
-            icon,
-            index + 1,
-            total,
-            status_word,
-            elapsed,
-            preview
-        );
-    }
+        ("failed", "✗", RED)
+    };
+    let icon = bold_icon(icon, color, use_colors);
+    eprintln!(
+        "  {icon} Worker {}/{total} {status} ({elapsed}) — {}",
+        index + 1,
+        truncate(payload_preview, 60)
+    );
 }
 
 /// Prints the wave summary separator after all workers finish.
@@ -505,20 +430,8 @@ pub fn print_wave_summary(
         succeeded, failed, elapsed
     );
 
-    let box_width = 79;
-    let content_len = content.len();
-    let pad = if content_len + 2 < box_width {
-        box_width - content_len - 2
-    } else {
-        0
-    };
-
-    if use_colors {
-        let summary_color = if failed > 0 { YELLOW } else { GREEN };
-        eprintln!("{BOLD}{summary_color}──{content}{}{RESET}", "─".repeat(pad));
-    } else {
-        eprintln!("──{content}{}", "─".repeat(pad));
-    }
+    let color = if failed > 0 { YELLOW } else { GREEN };
+    print_wave_separator("", &content, color, use_colors);
 }
 
 /// Builds a map of event topics to hat display information for the TUI.
@@ -550,31 +463,23 @@ mod tests {
     use ralph_core::RalphConfig;
 
     #[test]
-    fn test_format_elapsed_seconds_only() {
-        let d = Duration::from_secs(45);
-        assert_eq!(format_elapsed(d), "45s");
+    fn test_format_elapsed() {
+        for (seconds, expected) in [(45, "45s"), (125, "2m 5s"), (3725, "1h 2m 5s")] {
+            assert_eq!(format_elapsed(Duration::from_secs(seconds)), expected);
+        }
     }
 
     #[test]
-    fn test_resume_hint_skipped_for_completion_promise() {
-        assert!(resume_hint_for(&TerminationReason::CompletionPromise, "abc").is_none());
-    }
-
-    #[test]
-    fn test_resume_hint_skipped_for_workspace_gone() {
-        assert!(resume_hint_for(&TerminationReason::WorkspaceGone, "abc").is_none());
-    }
-
-    #[test]
-    fn test_resume_hint_skipped_for_cancelled() {
-        // Explicit human cancellation — suggesting --continue would be misleading.
-        assert!(resume_hint_for(&TerminationReason::Cancelled, "abc").is_none());
-    }
-
-    #[test]
-    fn test_resume_hint_skipped_for_restart_requested() {
-        // Loop auto-restarts via main; hint would be redundant noise.
-        assert!(resume_hint_for(&TerminationReason::RestartRequested, "abc").is_none());
+    fn test_resume_hint_skipped_for_terminal_or_restarting_loops() {
+        use TerminationReason::{Cancelled, CompletionPromise, RestartRequested, WorkspaceGone};
+        for reason in [
+            CompletionPromise,
+            WorkspaceGone,
+            Cancelled,
+            RestartRequested,
+        ] {
+            assert!(resume_hint_for(&reason, "abc").is_none(), "{reason:?}");
+        }
     }
 
     #[test]
@@ -704,65 +609,27 @@ mod tests {
     }
 
     #[test]
-    fn test_print_iteration_footer_handles_zero_cost() {
-        // Zero cost path should omit the cost fragment without panicking.
-        print_iteration_footer(
-            3,
-            150,
-            Duration::from_secs(72),
-            Duration::from_secs(270),
-            0.0,
-            0.0,
-            false,
-        );
+    fn test_print_iteration_footer_handles_cost_and_zero_limit() {
+        for (iteration, limit, elapsed, total, cost, total_cost, colors) in [
+            (3, 150, 72, 270, 0.0, 0.0, false),
+            (3, 150, 72, 270, 0.14, 0.42, true),
+            (1, 0, 1, 1, 0.0, 0.0, false),
+        ] {
+            print_iteration_footer(
+                iteration,
+                limit,
+                Duration::from_secs(elapsed),
+                Duration::from_secs(total),
+                cost,
+                total_cost,
+                colors,
+            );
+        }
     }
 
     #[test]
-    fn test_print_iteration_footer_handles_nonzero_cost() {
-        print_iteration_footer(
-            3,
-            150,
-            Duration::from_secs(72),
-            Duration::from_secs(270),
-            0.14,
-            0.42,
-            true,
-        );
-    }
-
-    #[test]
-    fn test_print_iteration_footer_handles_zero_max_iterations() {
-        // Defensive: max_iterations == 0 should not divide-by-zero.
-        print_iteration_footer(
-            1,
-            0,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            0.0,
-            0.0,
-            false,
-        );
-    }
-
-    #[test]
-    fn test_format_elapsed_minutes_and_seconds() {
-        let d = Duration::from_secs(125); // 2m 5s
-        assert_eq!(format_elapsed(d), "2m 5s");
-    }
-
-    #[test]
-    fn test_format_elapsed_hours_minutes_seconds() {
-        let d = Duration::from_secs(3725); // 1h 2m 5s
-        assert_eq!(format_elapsed(d), "1h 2m 5s");
-    }
-
-    #[test]
-    fn test_truncate_short_string() {
+    fn test_truncate_ascii() {
         assert_eq!(truncate("hello", 10), "hello");
-    }
-
-    #[test]
-    fn test_truncate_long_string() {
         assert_eq!(truncate("hello world", 8), "hello...");
     }
 

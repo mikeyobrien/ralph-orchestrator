@@ -38,25 +38,32 @@ mod pty_executor_integration {
         }
     }
 
-    #[tokio::test]
-    async fn run_observe_reports_nonzero_exit() {
-        let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
+    fn shell_backend(output_format: OutputFormat) -> CliBackend {
+        CliBackend {
             command: "sh".to_string(),
             args: vec!["-c".to_string()],
             prompt_mode: PromptMode::Arg,
             prompt_flag: None,
-            output_format: OutputFormat::Text,
+            output_format,
             env_vars: vec![],
-        };
+        }
+    }
+
+    fn pty_executor(temp_dir: &TempDir, backend: CliBackend, cols: u16) -> PtyExecutor {
         let config = PtyConfig {
             interactive: false,
             idle_timeout_secs: 0,
-            cols: 80,
+            cols,
             rows: 24,
             workspace_root: temp_dir.path().to_path_buf(),
         };
-        let executor = PtyExecutor::new(backend, config);
+        PtyExecutor::new(backend, config)
+    }
+
+    #[tokio::test]
+    async fn run_observe_reports_nonzero_exit() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::Text), 80);
         let (_tx, rx) = tokio::sync::watch::channel(false);
 
         let result = executor
@@ -72,22 +79,7 @@ mod pty_executor_integration {
     #[tokio::test]
     async fn run_observe_streaming_ignores_invalid_json_lines() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::StreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::StreamJson), 80);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -106,22 +98,7 @@ mod pty_executor_integration {
     #[tokio::test]
     async fn run_observe_streaming_reports_tool_calls_and_errors() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::StreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::StreamJson), 80);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -147,22 +124,7 @@ mod pty_executor_integration {
     #[tokio::test]
     async fn run_observe_streaming_pi_stream_json_parses_events() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::PiStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::PiStreamJson), 80);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -209,22 +171,7 @@ mod pty_executor_integration {
     #[tokio::test]
     async fn run_observe_streaming_pi_multi_turn_cost_accumulation() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::PiStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::PiStreamJson), 80);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -250,22 +197,7 @@ mod pty_executor_integration {
     #[tokio::test]
     async fn run_observe_streaming_pi_thinking_hidden_without_tui() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::PiStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::PiStreamJson), 80);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -295,22 +227,7 @@ mod pty_executor_integration {
     #[tokio::test]
     async fn run_observe_streaming_pi_thinking_shown_in_tui_mode() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::PiStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let mut executor = PtyExecutor::new(backend, config);
+        let mut executor = pty_executor(&temp_dir, shell_backend(OutputFormat::PiStreamJson), 80);
         executor.set_tui_mode(true);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
@@ -340,22 +257,7 @@ mod pty_executor_integration {
     #[tokio::test]
     async fn run_observe_streaming_pi_protocol_mismatch_header_only() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::PiStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::PiStreamJson), 80);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -408,14 +310,7 @@ mod pty_executor_integration {
         );
 
         // --- no-TUI: CliExecutor ---
-        let cli_backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::PiStreamJson,
-            env_vars: vec![],
-        };
+        let cli_backend = shell_backend(OutputFormat::PiStreamJson);
         let cli_executor = CliExecutor::new(cli_backend);
         let cli_result = cli_executor
             .execute_capture(&script)
@@ -427,22 +322,7 @@ mod pty_executor_integration {
 
         // --- PTY: PtyExecutor ---
         let temp_dir = TempDir::new().expect("temp dir");
-        let pty_backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::PiStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 200,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(pty_backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::PiStreamJson), 200);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
         let pty_result = executor
@@ -489,22 +369,7 @@ mod pty_executor_integration {
         // assistant text, the mandatory turn_end.content fallback recovers it,
         // surfaces it to the display handler, and keeps the session non-mismatch.
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::PiStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 200,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::PiStreamJson), 200);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -541,22 +406,7 @@ mod pty_executor_integration {
     #[tokio::test]
     async fn run_observe_streaming_omp_stream_json_parses_events() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::OmpStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 200,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::OmpStreamJson), 200);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -621,14 +471,7 @@ mod pty_executor_integration {
         );
 
         // --- no-TUI: CliExecutor ---
-        let cli_backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::OmpStreamJson,
-            env_vars: vec![],
-        };
+        let cli_backend = shell_backend(OutputFormat::OmpStreamJson);
         let cli_executor = CliExecutor::new(cli_backend);
         let cli_result = cli_executor
             .execute_capture(&script)
@@ -640,22 +483,7 @@ mod pty_executor_integration {
 
         // --- PTY: PtyExecutor ---
         let temp_dir = TempDir::new().expect("temp dir");
-        let pty_backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::OmpStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 200,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(pty_backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::OmpStreamJson), 200);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
         let pty_result = executor
@@ -702,22 +530,7 @@ mod pty_executor_integration {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/omp/no_usable_events.ndjson");
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::OmpStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 200,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::OmpStreamJson), 200);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -753,22 +566,7 @@ mod pty_executor_integration {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/omp/malformed_mixed.ndjson");
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::OmpStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 200,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::OmpStreamJson), 200);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -797,22 +595,7 @@ mod pty_executor_integration {
         // false, exit code preserved) while the assistant text parsed before the
         // exit is still recovered. The failed process skips the mismatch check.
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::OmpStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 200,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::OmpStreamJson), 200);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -858,22 +641,7 @@ exit 7"#;
             .unwrap_or_else(|e| panic!("failed to read OMP fixture {}: {e}", fixture.display()));
 
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::OmpStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 200,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::OmpStreamJson), 200);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -922,15 +690,7 @@ exit 7"#;
         }
 
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend::pi();
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, CliBackend::pi(), 80);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -1009,15 +769,7 @@ exit 7"#;
         )
         .expect("write test file");
 
-        let backend = CliBackend::pi();
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, CliBackend::pi(), 80);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -1085,15 +837,7 @@ exit 7"#;
 
         let temp_dir = TempDir::new().expect("temp dir");
 
-        let backend = CliBackend::pi();
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, CliBackend::pi(), 80);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -1145,22 +889,7 @@ exit 7"#;
     #[tokio::test]
     async fn run_observe_streaming_pi_realistic_long_lines_streamed() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::PiStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::PiStreamJson), 80);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -1210,22 +939,7 @@ exit 7"#;
     #[tokio::test]
     async fn run_observe_streaming_pi_realistic_long_lines() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::PiStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(&temp_dir, shell_backend(OutputFormat::PiStreamJson), 80);
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -1281,22 +995,11 @@ NDJSON
     #[tokio::test]
     async fn run_observe_streaming_copilot_stream_extracts_assistant_text() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::CopilotStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(
+            &temp_dir,
+            shell_backend(OutputFormat::CopilotStreamJson),
+            80,
+        );
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 
@@ -1320,22 +1023,11 @@ NDJSON
     #[tokio::test]
     async fn run_observe_streaming_copilot_stream_reports_tool_events() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::CopilotStreamJson,
-            env_vars: vec![],
-        };
-        let config = PtyConfig {
-            interactive: false,
-            idle_timeout_secs: 0,
-            cols: 80,
-            rows: 24,
-            workspace_root: temp_dir.path().to_path_buf(),
-        };
-        let executor = PtyExecutor::new(backend, config);
+        let executor = pty_executor(
+            &temp_dir,
+            shell_backend(OutputFormat::CopilotStreamJson),
+            80,
+        );
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut handler = CapturingHandler::default();
 

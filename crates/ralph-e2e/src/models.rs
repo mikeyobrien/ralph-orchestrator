@@ -52,7 +52,7 @@ pub struct Assertion {
 }
 
 /// Serde helper for Duration serialization.
-mod duration_serde {
+pub(crate) mod duration_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::time::Duration;
 
@@ -69,5 +69,24 @@ mod duration_serde {
     {
         let secs = f64::deserialize(deserializer)?;
         Ok(Duration::from_secs_f64(secs))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_result(
+    id: &str,
+    description: &str,
+    tier: &str,
+    passed: bool,
+    seconds: u64,
+) -> TestResult {
+    TestResult {
+        scenario_id: id.to_string(),
+        scenario_description: description.to_string(),
+        backend: "Claude".to_string(),
+        tier: tier.to_string(),
+        passed,
+        assertions: vec![],
+        duration: Duration::from_secs(seconds),
     }
 }

@@ -7,7 +7,7 @@
 //! - `show`: Show detailed configuration for a specific hat
 
 use crate::backend_support;
-use crate::display::colors;
+use crate::display::{Styled, colors};
 use crate::preflight;
 use crate::{ConfigSource, HatsSource, is_toml_preset_dir};
 use anyhow::{Context, Result};
@@ -32,6 +32,14 @@ pub struct HatsArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum HatsCommands {
+    /// Render an offline evidence packet from DIR/packet.json with Node.js.
+    Evidence {
+        /// Directory containing the packet and its redacted records.
+        dir: PathBuf,
+        /// Exercise the packet using Playwright and verify A4 and Letter PDFs.
+        #[arg(long)]
+        check: bool,
+    },
     /// Validate hat topology and report issues
     Validate {
         /// Also sanity-check hat instructions against the topology
@@ -105,6 +113,34 @@ pub struct ShowArgs {
     pub name: String,
 }
 
+/// Feed the shipped code through stdin so the preset works outside a Ralph checkout.
+/// User evidence is read as data by the renderer and never interpolated into code.
+pub(crate) fn render_evidence(dir: &Path, check: bool) -> Result<()> {
+    let mut node = Command::new("node");
+    node.arg("--input-type=commonjs").arg("-").arg(dir);
+    if check {
+        node.arg("--check");
+    }
+    let mut child = node
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("Evidence rendering requires Node.js")?;
+    let mut input = child.stdin.take().context("Missing Node stdin")?;
+    let template = include_str!("../presets/astra/template.html");
+    let sent = writeln!(
+        input,
+        "const template = {};",
+        serde_json::to_string(template)?
+    )
+    .and_then(|()| input.write_all(include_bytes!("../presets/astra/render.cjs")))
+    .and_then(|()| input.write_all(include_bytes!("../presets/astra/check.cjs")));
+    drop(input);
+    let status = child.wait()?;
+    sent?;
+    anyhow::ensure!(status.success(), "Evidence generation failed ({status})");
+    Ok(())
+}
+
 /// Execute a hats command.
 pub async fn execute(
     config_sources: &[ConfigSource],
@@ -113,6 +149,10 @@ pub async fn execute(
     use_colors: bool,
 ) -> Result<()> {
     let mut stdout = std::io::stdout();
+
+    if let Some(HatsCommands::Evidence { dir, check }) = &args.command {
+        return render_evidence(dir, *check);
+    }
 
     // ListPresets doesn't need a loaded config; it's pure filesystem discovery.
     // Short-circuit before preflight so users can run it outside any ralph
@@ -154,7 +194,9 @@ pub async fn execute(
         Some(HatsCommands::Graph { format, backend }) => {
             graph_hats(&mut stdout, &config, &registry, format, backend.as_deref())
         }
-        Some(HatsCommands::ListPresets { .. }) => unreachable!("handled above"),
+        Some(HatsCommands::ListPresets { .. } | HatsCommands::Evidence { .. }) => {
+            unreachable!("handled above")
+        }
     }
 }
 
@@ -579,18 +621,8 @@ fn check_topology<W: Write>(
         }
     }
 
-    // 3. Dead end detection
-    let mut dead_ends = 0;
-    for hat in registry.all() {
-        if hat.publishes.is_empty() {
-            // It's okay to be a dead end if it's the Summarizer (which outputs completion promise via stdout/file, not event)
-            // But usually they publish something.
-            // Just info.
-            // print_check(CheckResult::Ok, &format!("Hat '{}' is a dead end (publishes nothing)", hat.name), use_colors);
-            dead_ends += 1;
-        }
-    }
-    if dead_ends == 0 {
+    // Terminal hats may signal completion without publishing an event.
+    if registry.all().all(|hat| !hat.publishes.is_empty()) {
         print_check(writer, CheckResult::Ok, "No dead-end hats", use_colors)?;
     }
 
@@ -877,29 +909,12 @@ fn print_check<W: Write>(
     msg: &str,
     use_colors: bool,
 ) -> Result<()> {
-    if use_colors {
-        match result {
-            CheckResult::Ok => {
-                writeln!(writer, "  [{}ok{}] {}", colors::GREEN, colors::RESET, msg)?
-            }
-            CheckResult::Warn => writeln!(
-                writer,
-                "  [{}warn{}] {}",
-                colors::YELLOW,
-                colors::RESET,
-                msg
-            )?,
-            CheckResult::Error => {
-                writeln!(writer, "  [{}err{}] {}", colors::RED, colors::RESET, msg)?
-            }
-        }
-    } else {
-        match result {
-            CheckResult::Ok => writeln!(writer, "  [ok] {}", msg)?,
-            CheckResult::Warn => writeln!(writer, "  [warn] {}", msg)?,
-            CheckResult::Error => writeln!(writer, "  [err] {}", msg)?,
-        }
-    }
+    let (label, color) = match result {
+        CheckResult::Ok => ("ok", colors::GREEN),
+        CheckResult::Warn => ("warn", colors::YELLOW),
+        CheckResult::Error => ("err", colors::RED),
+    };
+    writeln!(writer, "  [{}] {msg}", Styled(use_colors, color, label))?;
     Ok(())
 }
 
@@ -1255,11 +1270,7 @@ fn show_hat<W: Write>(
 
     let hat = hat.context(format!("Hat '{}' not found", name))?;
 
-    if use_colors {
-        writeln!(writer, "{}{}{}", colors::BOLD, hat.name, colors::RESET)?;
-    } else {
-        writeln!(writer, "{}", hat.name)?;
-    }
+    writeln!(writer, "{}", Styled(use_colors, colors::BOLD, &hat.name))?;
 
     if !hat.description.is_empty() {
         writeln!(writer, "{}", hat.description)?;

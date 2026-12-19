@@ -200,7 +200,7 @@ pub fn create_worktree(
     }
 
     // Get the HEAD commit
-    let head = get_head_commit(&worktree_path).ok();
+    let head = crate::git_ops::get_head_sha(&worktree_path).ok();
 
     tracing::debug!(
         "Created worktree at {} on branch {} (synced {} untracked, {} modified files)",
@@ -242,7 +242,7 @@ pub fn remove_worktree(
     }
 
     // Get the branch name before removing
-    let branch = get_worktree_branch(worktree_path);
+    let branch = crate::git_ops::get_current_branch(worktree_path).ok();
 
     // Remove the worktree (--force handles uncommitted changes)
     let output = Command::new("git")
@@ -312,59 +312,34 @@ pub fn list_worktrees(repo_root: impl AsRef<Path>) -> Result<Vec<Worktree>, Work
 /// Parse the porcelain output of `git worktree list`.
 fn parse_worktree_list(output: &str) -> Result<Vec<Worktree>, WorktreeError> {
     let mut worktrees = Vec::new();
-    let mut current_path: Option<PathBuf> = None;
-    let mut current_head: Option<String> = None;
-    let mut current_branch: Option<String> = None;
-    let mut is_bare = false;
-
-    for line in output.lines() {
-        if line.starts_with("worktree ") {
-            // Save previous worktree if any
-            if let Some(path) = current_path.take()
-                && !is_bare
-            {
-                worktrees.push(Worktree {
-                    path,
-                    branch: current_branch
-                        .take()
-                        .unwrap_or_else(|| "(detached)".to_string()),
-                    is_main: worktrees.is_empty(), // First one is main
-                    head: current_head.take(),
-                });
-            }
-
-            current_path = Some(PathBuf::from(line.strip_prefix("worktree ").unwrap()));
-            current_head = None;
-            current_branch = None;
-            is_bare = false;
-        } else if line.starts_with("HEAD ") {
-            current_head = Some(line.strip_prefix("HEAD ").unwrap().to_string());
-        } else if line.starts_with("branch ") {
-            // Branch is in format "refs/heads/branch-name"
-            let branch_ref = line.strip_prefix("branch ").unwrap();
-            current_branch = Some(
-                branch_ref
+    let mut lines = output.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(path) = line.strip_prefix("worktree ") else {
+            continue;
+        };
+        let mut worktree = Worktree {
+            path: path.into(),
+            branch: "(detached)".to_string(),
+            is_main: worktrees.is_empty(),
+            head: None,
+        };
+        let mut bare = false;
+        while let Some(detail) = lines.next_if(|line| !line.starts_with("worktree ")) {
+            if let Some(head) = detail.strip_prefix("HEAD ") {
+                worktree.head = Some(head.to_owned());
+            } else if let Some(branch) = detail.strip_prefix("branch ") {
+                worktree.branch = branch
                     .strip_prefix("refs/heads/")
-                    .unwrap_or(branch_ref)
-                    .to_string(),
-            );
-        } else if line == "bare" {
-            is_bare = true;
+                    .unwrap_or(branch)
+                    .to_owned();
+            } else if detail == "bare" {
+                bare = true;
+            }
+        }
+        if !bare {
+            worktrees.push(worktree);
         }
     }
-
-    // Don't forget the last one
-    if let Some(path) = current_path
-        && !is_bare
-    {
-        worktrees.push(Worktree {
-            path,
-            branch: current_branch.unwrap_or_else(|| "(detached)".to_string()),
-            is_main: worktrees.is_empty(),
-            head: current_head,
-        });
-    }
-
     Ok(worktrees)
 }
 
@@ -428,38 +403,6 @@ pub fn ensure_gitignore(
     Ok(())
 }
 
-/// Get the branch name for a worktree.
-fn get_worktree_branch(worktree_path: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(worktree_path)
-        .output()
-        .ok()?;
-
-    if output.status.success() {
-        let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if branch != "HEAD" {
-            return Some(branch);
-        }
-    }
-    None
-}
-
-/// Get the HEAD commit SHA for a worktree.
-fn get_head_commit(worktree_path: &Path) -> Result<String, WorktreeError> {
-    let output = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(worktree_path)
-        .output()?;
-
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(WorktreeError::Git(stderr.to_string()))
-    }
-}
-
 /// Get the list of Ralph-specific worktrees (those with `ralph/` branches).
 pub fn list_ralph_worktrees(repo_root: impl AsRef<Path>) -> Result<Vec<Worktree>, WorktreeError> {
     let all = list_worktrees(repo_root)?;
@@ -485,22 +428,7 @@ pub fn worktree_exists(
 /// - Not tracked by git
 /// - Not ignored by .gitignore
 fn get_untracked_files(repo_root: &Path) -> Result<Vec<PathBuf>, WorktreeError> {
-    let output = Command::new("git")
-        .args(["ls-files", "--others", "--exclude-standard"])
-        .current_dir(repo_root)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(WorktreeError::Git(stderr.to_string()));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
-        .collect())
+    git_files(repo_root, &["ls-files", "--others", "--exclude-standard"])
 }
 
 /// Get list of tracked files with unstaged modifications.
@@ -508,18 +436,20 @@ fn get_untracked_files(repo_root: &Path) -> Result<Vec<PathBuf>, WorktreeError> 
 /// Uses `git diff --name-only` to get files that have been modified
 /// but not yet staged for commit.
 fn get_unstaged_modified_files(repo_root: &Path) -> Result<Vec<PathBuf>, WorktreeError> {
+    git_files(repo_root, &["diff", "--name-only"])
+}
+
+fn git_files(repo_root: &Path, args: &[&str]) -> Result<Vec<PathBuf>, WorktreeError> {
     let output = Command::new("git")
-        .args(["diff", "--name-only"])
+        .args(args)
         .current_dir(repo_root)
         .output()?;
-
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(WorktreeError::Git(stderr.to_string()));
+        return Err(WorktreeError::Git(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
     }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout
+    Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| !line.is_empty())
         .map(PathBuf::from)
@@ -594,65 +524,34 @@ pub fn sync_working_directory_to_worktree(
 ) -> Result<SyncStats, WorktreeError> {
     let mut stats = SyncStats::default();
 
-    // Get the worktree directory name for exclusion
-    let worktree_dir = &config.worktree_dir;
-
-    // Helper to check if a path should be excluded
-    let should_exclude = |path: &Path| -> bool {
-        let path_str = path.to_string_lossy();
-        // Exclude .git directory
-        if path_str.starts_with(".git/") || path_str == ".git" {
-            return true;
+    let worktree_dir = config.worktree_dir.to_string_lossy();
+    let mut copy_files = |files: Vec<PathBuf>, kind: &str| {
+        let mut copied = 0;
+        for file in files {
+            let path = file.to_string_lossy();
+            if path == ".git"
+                || path.starts_with(".git/")
+                || path.starts_with(worktree_dir.as_ref())
+            {
+                stats.skipped += 1;
+                continue;
+            }
+            match copy_file_with_structure(repo_root, worktree_path, &file) {
+                Ok(true) => {
+                    tracing::trace!("Copied {} file: {}", kind, file.display());
+                    copied += 1;
+                }
+                Ok(false) => stats.skipped += 1,
+                Err(e) => {
+                    tracing::warn!("Failed to copy {} file {}: {}", kind, file.display(), e);
+                    stats.errors += 1;
+                }
+            }
         }
-        // Exclude the worktree directory itself
-        let worktree_dir_str = worktree_dir.to_string_lossy();
-        path_str.starts_with(&*worktree_dir_str)
-            || path_str.starts_with(&format!("{}/", worktree_dir_str))
+        copied
     };
-
-    // Get untracked files
-    let untracked = get_untracked_files(repo_root)?;
-    for file in untracked {
-        if should_exclude(&file) {
-            stats.skipped += 1;
-            continue;
-        }
-        match copy_file_with_structure(repo_root, worktree_path, &file) {
-            Ok(true) => {
-                tracing::trace!("Copied untracked file: {}", file.display());
-                stats.untracked_copied += 1;
-            }
-            Ok(false) => {
-                stats.skipped += 1;
-            }
-            Err(e) => {
-                tracing::warn!("Failed to copy untracked file {}: {}", file.display(), e);
-                stats.errors += 1;
-            }
-        }
-    }
-
-    // Get unstaged modified files
-    let modified = get_unstaged_modified_files(repo_root)?;
-    for file in modified {
-        if should_exclude(&file) {
-            stats.skipped += 1;
-            continue;
-        }
-        match copy_file_with_structure(repo_root, worktree_path, &file) {
-            Ok(true) => {
-                tracing::trace!("Copied modified file: {}", file.display());
-                stats.modified_copied += 1;
-            }
-            Ok(false) => {
-                stats.skipped += 1;
-            }
-            Err(e) => {
-                tracing::warn!("Failed to copy modified file {}: {}", file.display(), e);
-                stats.errors += 1;
-            }
-        }
-    }
+    stats.untracked_copied = copy_files(get_untracked_files(repo_root)?, "untracked");
+    stats.modified_copied = copy_files(get_unstaged_modified_files(repo_root)?, "modified");
 
     tracing::debug!(
         "Synced {} untracked and {} modified files to worktree ({} skipped, {} errors)",

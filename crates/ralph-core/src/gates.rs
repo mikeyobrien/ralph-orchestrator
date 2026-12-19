@@ -501,6 +501,21 @@ fn check_field(
     Ok(())
 }
 
+fn has_overflowing_reflog_selector(value: &str) -> bool {
+    // Git also treats large numeric reflog selectors as timestamps. Some
+    // versions silently resolve overflowing values to a real commit. Reject
+    // overflow without restricting representable dates or named selectors.
+    value
+        .split("@{")
+        .skip(1)
+        .filter_map(|part| part.split_once('}'))
+        .any(|(selector, _)| {
+            !selector.is_empty()
+                && selector.bytes().all(|b| b.is_ascii_digit())
+                && selector.parse::<u64>().is_err()
+        })
+}
+
 fn check_commit(
     verify: &CommitVerify,
     value: &str,
@@ -515,6 +530,7 @@ fn check_commit(
     // the agent's evidence being wrong, not git failing.
     let plausible = !value.is_empty()
         && value.len() <= COMMIT_VALUE_MAX_BYTES
+        && !has_overflowing_reflog_selector(value)
         && !value.starts_with('-')
         && !value.chars().any(|c| c.is_whitespace() || c == '\0');
     let not_a_commit = || {
@@ -1109,8 +1125,8 @@ mod tests {
 
     #[test]
     fn agent_values_git_rejects_with_an_error_exit_are_not_a_commit() {
-        // `rev-parse --verify --quiet` exits 128 (not 1) for a reflog entry past
-        // the end of the log. Git works here, so it is the agent's evidence.
+        // Out-of-range entries exit 128. Overflow can instead resolve to a
+        // commit on some Git versions, including when followed by a suffix.
         let repo = Repo::new();
         let start = repo.commit("start");
         for value in [
@@ -1118,12 +1134,14 @@ mod tests {
             "main@{5}",
             "@{100}",
             "HEAD@{999999999999999999999}",
+            "main@{18446744073709551616}^0",
         ] {
             let shortfall = repo
                 .check(verify_commit(), value, Some(&start))
                 .unwrap_err();
             assert_eq!(shortfall.reason, ShortfallReason::NotACommit, "{shortfall}");
         }
+        assert!(repo.check(verify_commit(), "HEAD@{0}", None).is_ok());
     }
 
     #[test]
@@ -1427,15 +1445,22 @@ mod tests {
 
     // ── HookExecutor-backed runner (real process) ────────────────────────────
 
+    fn hook_context<'a>(
+        dir: &'a tempfile::TempDir,
+        runner: &'a HookGateCommandRunner,
+    ) -> GateContext<'a> {
+        GateContext {
+            workspace_root: dir.path(),
+            iteration_start_head: &StartHead::Unborn,
+            runner,
+        }
+    }
+
     #[test]
     fn hook_runner_passes_env_and_captures_stderr() {
         let dir = tempfile::tempdir().unwrap();
         let runner = HookGateCommandRunner::new();
-        let ctx = GateContext {
-            workspace_root: dir.path(),
-            iteration_start_head: &StartHead::Unborn,
-            runner: &runner,
-        };
+        let ctx = hook_context(&dir, &runner);
 
         let check_env = gate(vec![command(&[
             "sh",
@@ -1462,11 +1487,7 @@ mod tests {
         std::thread::spawn(move || {
             let dir = tempfile::tempdir().unwrap();
             let runner = HookGateCommandRunner::new();
-            let ctx = GateContext {
-                workspace_root: dir.path(),
-                iteration_start_head: &StartHead::Unborn,
-                runner: &runner,
-            };
+            let ctx = hook_context(&dir, &runner);
             let chatty = gate(vec![GateRequirement::Command(CommandRequirement {
                 command: vec![
                     "sh".to_string(),
@@ -1513,11 +1534,7 @@ mod tests {
         // Linux rejects a single env string over 128 KiB (E2BIG) at spawn.
         let dir = tempfile::tempdir().unwrap();
         let runner = HookGateCommandRunner::new();
-        let ctx = GateContext {
-            workspace_root: dir.path(),
-            iteration_start_head: &StartHead::Unborn,
-            runner: &runner,
-        };
+        let ctx = hook_context(&dir, &runner);
         let check = gate(vec![GateRequirement::Command(CommandRequirement {
             command: vec![
                 "sh".to_string(),
@@ -1600,11 +1617,7 @@ mod tests {
     fn command_gate_passes_with_nul_in_payload_or_topic() {
         let dir = tempfile::tempdir().unwrap();
         let runner = HookGateCommandRunner::new();
-        let ctx = GateContext {
-            workspace_root: dir.path(),
-            iteration_start_head: &StartHead::Unborn,
-            runner: &runner,
-        };
+        let ctx = hook_context(&dir, &runner);
         let pass = gate(vec![command(&["true"])]);
         assert_eq!(evaluate(&pass, "review.ready", "a\u{0}b", &ctx), Ok(()));
         assert_eq!(evaluate(&pass, "review\u{0}.ready", "ok", &ctx), Ok(()));
@@ -1621,11 +1634,7 @@ mod tests {
     fn command_gate_passes_with_oversized_topic() {
         let dir = tempfile::tempdir().unwrap();
         let runner = HookGateCommandRunner::new();
-        let ctx = GateContext {
-            workspace_root: dir.path(),
-            iteration_start_head: &StartHead::Unborn,
-            runner: &runner,
-        };
+        let ctx = hook_context(&dir, &runner);
         let topic = "t".repeat(300 * 1024);
         let pass = gate(vec![command(&["true"])]);
         assert_eq!(evaluate(&pass, &topic, "ok", &ctx), Ok(()));
@@ -1637,11 +1646,7 @@ mod tests {
         // gate would wait the full 30s for it after the shell is killed.
         let dir = tempfile::tempdir().unwrap();
         let runner = HookGateCommandRunner::new();
-        let ctx = GateContext {
-            workspace_root: dir.path(),
-            iteration_start_head: &StartHead::Unborn,
-            runner: &runner,
-        };
+        let ctx = hook_context(&dir, &runner);
         let slow = gate(vec![GateRequirement::Command(CommandRequirement {
             command: ["sh", "-c", "sleep 30; true"]
                 .iter()

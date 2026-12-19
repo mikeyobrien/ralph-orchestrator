@@ -10,6 +10,11 @@
     "category": "development"
   },
   {
+    "name": "code-assist-astra",
+    "description": "Astra High builds and Neon High signs off, with Astra Medium finalization for full reviews",
+    "category": "development"
+  },
+  {
     "name": "debug",
     "description": "Bug investigation, root-cause analysis, and adversarial fix verification",
     "category": "workflow"

@@ -36,6 +36,12 @@ const PRESETS: &[EmbeddedPreset] = &[
         public: true,
     },
     EmbeddedPreset {
+        name: "code-assist-astra",
+        description: "Astra High builds and Neon High signs off, with Astra Medium finalization for full reviews",
+        content: include_str!("../presets/code-assist-astra.yml"),
+        public: true,
+    },
+    EmbeddedPreset {
         name: "code-assist-multimodel",
         description: "code-assist with per-role models: Fable 5.2 plans, Opus 5.5 builds, reviews, and gates",
         content: include_str!("../presets/code-assist-multimodel.yml"),
@@ -140,7 +146,7 @@ mod tests {
     #[test]
     fn test_list_presets_returns_all() {
         let presets = list_presets();
-        assert_eq!(presets.len(), 7, "Expected 7 public presets");
+        assert_eq!(presets.len(), 8, "Expected 8 public presets");
     }
 
     #[test]
@@ -214,7 +220,8 @@ mod tests {
     #[test]
     fn test_preset_names_returns_all_names() {
         let names = preset_names();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 8);
+        assert!(names.contains(&"code-assist-astra"));
         assert!(names.contains(&"code-assist-multimodel"));
         assert!(names.contains(&"autoresearch"));
         assert!(names.contains(&"debug"));

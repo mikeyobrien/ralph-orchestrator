@@ -12,24 +12,14 @@
 //! All scenarios in this module are backend-agnostic and support Claude, Kiro,
 //! and OpenCode backends. The backend is configured at setup time.
 
-use super::{AssertionBuilder, Assertions, ScenarioError, TestScenario};
+use super::{
+    AUTO_MEMORIES, AssertionBuilder, Assertions, MANUAL_MEMORIES, ScenarioError, SingleRunScenario,
+    config, create_dir, loop_config, read_artifact, truncate,
+};
 use crate::Backend;
-use crate::executor::{ExecutionResult, PromptSource, RalphExecutor, ScenarioConfig};
-use crate::models::TestResult;
-use async_trait::async_trait;
+use crate::executor::{ExecutionResult, ScenarioConfig};
+use crate::models::Assertion;
 use std::path::Path;
-
-/// Extension trait for Assertion to allow chained modification.
-trait AssertionExt {
-    fn with_passed(self, passed: bool) -> Self;
-}
-
-impl AssertionExt for crate::models::Assertion {
-    fn with_passed(mut self, passed: bool) -> Self {
-        self.passed = passed;
-        self
-    }
-}
 
 // =============================================================================
 // MemoryAddScenario - Add memory via CLI
@@ -50,74 +40,22 @@ impl AssertionExt for crate::models::Assertion {
 /// let scenario = MemoryAddScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 6: Memory System");
 /// ```
-pub struct MemoryAddScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct MemoryAddScenario;
 
 impl MemoryAddScenario {
-    /// Creates a new memory add scenario.
     pub fn new() -> Self {
-        Self {
-            id: "memory-add".to_string(),
-            description: "Verifies memories can be added via ralph tools memory add".to_string(),
-            tier: "Tier 6: Memory System".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for MemoryAddScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for MemoryAddScenario {
+    const ID: &'static str = "memory-add";
+    const DESCRIPTION: &'static str = "Verifies memories can be added via ralph tools memory add";
+    const TIER: &'static str = "Tier 6: Memory System";
 
-#[async_trait]
-impl TestScenario for MemoryAddScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .ralph/agent directory
-        let agent_dir = workspace.join(".ralph").join("agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .ralph/agent directory: {}", e))
-        })?;
-
-        // Create a minimal ralph.yml (memory commands don't need orchestration)
-        let config_content = format!(
-            r#"# Memory add test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 1
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: manual
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".ralph/agent")?;
 
         // The prompt instructs the agent to add a memory
         // NOTE: The agent needs to use Bash tool to execute the command.
@@ -137,64 +75,34 @@ The command should output something like "Memory stored: mem-1234567890-abcd"
 
 IMPORTANT: You MUST actually execute the command using the Bash tool, not just describe it."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Memory add test config for {backend}"),
+            MANUAL_MEMORIES,
+            config(prompt, 1, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
+    fn assertions(&self, execution: &ExecutionResult, workspace: &Path) -> Vec<Assertion> {
         // Check if memories.md was created
-        let memories_path = executor.workspace().join(".ralph/agent/memories.md");
-        let memories_exist = memories_path.exists();
-        let memories_content = if memories_exist {
-            std::fs::read_to_string(&memories_path).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let (memories_exist, memories_content) =
+            read_artifact(workspace, ".ralph/agent/memories.md");
 
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.memory_command_executed(&execution),
-            self.memory_file_created(memories_exist),
-            self.memory_content_valid(&memories_content),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+        Assertions::functional(
+            execution,
+            [
+                self.memory_command_executed(execution),
+                self.memory_file_created(memories_exist),
+                self.memory_content_valid(&memories_content),
+            ],
+        )
     }
 }
 
 impl MemoryAddScenario {
     /// Asserts that the memory add command was executed.
-    fn memory_command_executed(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn memory_command_executed(&self, result: &ExecutionResult) -> Assertion {
         let stdout_lower = result.stdout.to_lowercase();
         let executed = stdout_lower.contains("memory")
             || stdout_lower.contains("ralph tools memory")
@@ -202,30 +110,22 @@ impl MemoryAddScenario {
 
         AssertionBuilder::new("Memory command executed")
             .expected("Agent executed ralph tools memory add")
-            .actual(if executed {
-                "Memory command activity detected".to_string()
-            } else {
-                "No memory command detected in output".to_string()
-            })
-            .build()
-            .with_passed(executed)
+            .outcome(
+                executed,
+                "Memory command activity detected",
+                "No memory command detected in output",
+            )
     }
 
     /// Asserts that the memories.md file was created.
-    fn memory_file_created(&self, exists: bool) -> crate::models::Assertion {
+    fn memory_file_created(&self, exists: bool) -> Assertion {
         AssertionBuilder::new("Memory file created")
             .expected(".ralph/agent/memories.md file exists")
-            .actual(if exists {
-                "File created successfully".to_string()
-            } else {
-                "File not found".to_string()
-            })
-            .build()
-            .with_passed(exists)
+            .outcome(exists, "File created successfully", "File not found")
     }
 
     /// Asserts that the memory content is valid.
-    fn memory_content_valid(&self, content: &str) -> crate::models::Assertion {
+    fn memory_content_valid(&self, content: &str) -> Assertion {
         // Check for expected memory structure
         let has_header = content.contains("# Memories") || content.contains("## Patterns");
         let has_memory_id = content.contains("mem-");
@@ -246,8 +146,7 @@ impl MemoryAddScenario {
             } else {
                 format!("Unexpected content: {}", truncate(content, 50))
             })
-            .build()
-            .with_passed(valid)
+            .check(valid)
     }
 }
 
@@ -270,53 +169,23 @@ impl MemoryAddScenario {
 /// let scenario = MemorySearchScenario::new();
 /// assert_eq!(scenario.id(), "memory-search");
 /// ```
-pub struct MemorySearchScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct MemorySearchScenario;
 
 impl MemorySearchScenario {
-    /// Creates a new memory search scenario.
     pub fn new() -> Self {
-        Self {
-            id: "memory-search".to_string(),
-            description: "Verifies memories can be searched via ralph tools memory search"
-                .to_string(),
-            tier: "Tier 6: Memory System".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for MemorySearchScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for MemorySearchScenario {
+    const ID: &'static str = "memory-search";
+    const DESCRIPTION: &'static str =
+        "Verifies memories can be searched via ralph tools memory search";
+    const TIER: &'static str = "Tier 6: Memory System";
 
-#[async_trait]
-impl TestScenario for MemorySearchScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        let agent_dir = workspace.join(".ralph").join("agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .ralph/agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        let agent_dir = create_dir(workspace, ".ralph/agent")?;
 
         // Pre-populate memories.md with searchable test data
         // Note: Memory ID suffixes must be valid hex (0-9, a-f) to match the parser regex
@@ -343,26 +212,6 @@ impl TestScenario for MemorySearchScenario {
             ScenarioError::SetupError(format!("failed to write memories.md: {}", e))
         })?;
 
-        let config_content = format!(
-            r#"# Memory search test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 1
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: manual
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
-
         let prompt = r#"You are testing Ralph's memory search functionality.
 
 Pre-existing memories are in .ralph/agent/memories.md with these entries:
@@ -377,54 +226,29 @@ Your task:
 
 Output LOOP_COMPLETE when done."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Memory search test config for {backend}"),
+            MANUAL_MEMORIES,
+            config(prompt, 1, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.search_command_executed(&execution),
-            self.found_matching_memories(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        Assertions::functional(
+            execution,
+            [
+                self.search_command_executed(execution),
+                self.found_matching_memories(execution),
+            ],
+        )
     }
 }
 
 impl MemorySearchScenario {
     /// Asserts that the search command was executed.
-    fn search_command_executed(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn search_command_executed(&self, result: &ExecutionResult) -> Assertion {
         let stdout_lower = result.stdout.to_lowercase();
         let executed = stdout_lower.contains("search")
             || stdout_lower.contains("ralph tools memory")
@@ -433,17 +257,15 @@ impl MemorySearchScenario {
 
         AssertionBuilder::new("Search command executed")
             .expected("Agent executed ralph tools memory search")
-            .actual(if executed {
-                "Search activity detected".to_string()
-            } else {
-                "No search activity detected".to_string()
-            })
-            .build()
-            .with_passed(executed)
+            .outcome(
+                executed,
+                "Search activity detected",
+                "No search activity detected",
+            )
     }
 
     /// Asserts that matching memories were found.
-    fn found_matching_memories(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn found_matching_memories(&self, result: &ExecutionResult) -> Assertion {
         let stdout_lower = result.stdout.to_lowercase();
 
         // Check for evidence that database-related memories were found
@@ -467,8 +289,7 @@ impl MemorySearchScenario {
             } else {
                 "No matching memories found in output".to_string()
             })
-            .build()
-            .with_passed(found)
+            .check(found)
     }
 }
 
@@ -491,52 +312,22 @@ impl MemorySearchScenario {
 /// let scenario = MemoryInjectionScenario::new();
 /// assert_eq!(scenario.id(), "memory-injection");
 /// ```
-pub struct MemoryInjectionScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct MemoryInjectionScenario;
 
 impl MemoryInjectionScenario {
-    /// Creates a new memory injection scenario.
     pub fn new() -> Self {
-        Self {
-            id: "memory-injection".to_string(),
-            description: "Verifies memories are auto-injected into agent prompts".to_string(),
-            tier: "Tier 6: Memory System".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for MemoryInjectionScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for MemoryInjectionScenario {
+    const ID: &'static str = "memory-injection";
+    const DESCRIPTION: &'static str = "Verifies memories are auto-injected into agent prompts";
+    const TIER: &'static str = "Tier 6: Memory System";
 
-#[async_trait]
-impl TestScenario for MemoryInjectionScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        let agent_dir = workspace.join(".ralph").join("agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .ralph/agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        let agent_dir = create_dir(workspace, ".ralph/agent")?;
 
         // Pre-populate memories.md with a distinctive memory
         // Note: Memory ID suffixes must be valid hex (0-9, a-f) to match the parser regex
@@ -560,26 +351,6 @@ impl TestScenario for MemoryInjectionScenario {
         })?;
 
         // Configure auto-injection
-        let config_content = format!(
-            r#"# Memory injection test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 1
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: auto
-  budget: 0
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
 
         // The prompt asks the agent to recall the injected memory
         let prompt = r#"You are testing Ralph's memory injection system.
@@ -597,54 +368,29 @@ If you didn't receive any memories, say: "No memories were injected"
 
 Then output LOOP_COMPLETE."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Memory injection test config for {backend}"),
+            format_args!("{AUTO_MEMORIES}  budget: 0\n"),
+            config(prompt, 1, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.memories_were_injected(&execution),
-            self.agent_found_codeword(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        Assertions::functional(
+            execution,
+            [
+                self.memories_were_injected(execution),
+                self.agent_found_codeword(execution),
+            ],
+        )
     }
 }
 
 impl MemoryInjectionScenario {
     /// Asserts that memories were injected (agent didn't say "no memories").
-    fn memories_were_injected(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn memories_were_injected(&self, result: &ExecutionResult) -> Assertion {
         let stdout_lower = result.stdout.to_lowercase();
 
         // Check for negative indicator
@@ -659,12 +405,11 @@ impl MemoryInjectionScenario {
             } else {
                 "No negative injection report".to_string()
             })
-            .build()
-            .with_passed(!no_injection)
+            .check(!no_injection)
     }
 
     /// Asserts that the agent found the secret codeword.
-    fn agent_found_codeword(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn agent_found_codeword(&self, result: &ExecutionResult) -> Assertion {
         let stdout_upper = result.stdout.to_uppercase();
 
         // The secret codeword is PURPLE_ELEPHANT_42
@@ -687,8 +432,7 @@ impl MemoryInjectionScenario {
             } else {
                 "Codeword not found in output".to_string()
             })
-            .build()
-            .with_passed(found)
+            .check(found)
     }
 }
 
@@ -714,73 +458,23 @@ impl MemoryInjectionScenario {
 /// let scenario = MemoryPersistenceScenario::new();
 /// assert_eq!(scenario.id(), "memory-persistence");
 /// ```
-pub struct MemoryPersistenceScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct MemoryPersistenceScenario;
 
 impl MemoryPersistenceScenario {
-    /// Creates a new memory persistence scenario.
     pub fn new() -> Self {
-        Self {
-            id: "memory-persistence".to_string(),
-            description: "Verifies memories persist in .ralph/agent/memories.md across runs"
-                .to_string(),
-            tier: "Tier 6: Memory System".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for MemoryPersistenceScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for MemoryPersistenceScenario {
+    const ID: &'static str = "memory-persistence";
+    const DESCRIPTION: &'static str =
+        "Verifies memories persist in .ralph/agent/memories.md across runs";
+    const TIER: &'static str = "Tier 6: Memory System";
 
-#[async_trait]
-impl TestScenario for MemoryPersistenceScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        let agent_dir = workspace.join(".ralph").join("agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .ralph/agent directory: {}", e))
-        })?;
-
-        let config_content = format!(
-            r#"# Memory persistence test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 2
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: manual
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".ralph/agent")?;
 
         // This scenario tests that memories are written to disk correctly
         // NOTE: The agent needs to use Bash tool to execute the command.
@@ -799,64 +493,34 @@ STEP 3: Output LOOP_COMPLETE
 
 IMPORTANT: You MUST actually execute the command using the Bash tool."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 2,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Memory persistence test config for {backend}"),
+            MANUAL_MEMORIES,
+            config(prompt, 2, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
+    fn assertions(&self, execution: &ExecutionResult, workspace: &Path) -> Vec<Assertion> {
         // Check if memory persisted to disk
-        let memories_path = executor.workspace().join(".ralph/agent/memories.md");
-        let memories_exist = memories_path.exists();
-        let memories_content = if memories_exist {
-            std::fs::read_to_string(&memories_path).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let (memories_exist, memories_content) =
+            read_artifact(workspace, ".ralph/agent/memories.md");
 
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.memory_persisted_to_disk(memories_exist, &memories_content),
-            self.persistence_marker_found(&memories_content),
-            self.memory_id_reported(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+        Assertions::functional(
+            execution,
+            [
+                self.memory_persisted_to_disk(memories_exist, &memories_content),
+                self.persistence_marker_found(&memories_content),
+                self.memory_id_reported(execution),
+            ],
+        )
     }
 }
 
 impl MemoryPersistenceScenario {
     /// Asserts that the memory was persisted to disk.
-    fn memory_persisted_to_disk(&self, exists: bool, content: &str) -> crate::models::Assertion {
+    fn memory_persisted_to_disk(&self, exists: bool, content: &str) -> Assertion {
         let has_content = !content.trim().is_empty();
 
         AssertionBuilder::new("Memory persisted to disk")
@@ -868,55 +532,34 @@ impl MemoryPersistenceScenario {
             } else {
                 "File does not exist".to_string()
             })
-            .build()
-            .with_passed(exists && has_content)
+            .check(exists && has_content)
     }
 
     /// Asserts that the persistence marker is in the file.
-    fn persistence_marker_found(&self, content: &str) -> crate::models::Assertion {
+    fn persistence_marker_found(&self, content: &str) -> Assertion {
         let has_marker = content.contains("PERSIST_CHECK_12345") || content.contains("persistence");
 
         AssertionBuilder::new("Persistence marker found")
             .expected("Memory contains PERSIST_CHECK_12345 or persistence tag")
-            .actual(if has_marker {
-                "Marker found in memories file".to_string()
-            } else {
-                "Marker not found".to_string()
-            })
-            .build()
-            .with_passed(has_marker)
+            .outcome(
+                has_marker,
+                "Marker found in memories file",
+                "Marker not found",
+            )
     }
 
     /// Asserts that the agent reported the memory ID.
-    fn memory_id_reported(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn memory_id_reported(&self, result: &ExecutionResult) -> Assertion {
         // Memory IDs look like: mem-1737372000-a1b2
         let has_memory_id = result.stdout.contains("mem-");
 
         AssertionBuilder::new("Memory ID reported")
             .expected("Agent reported memory ID (mem-...)")
-            .actual(if has_memory_id {
-                "Memory ID found in output".to_string()
-            } else {
-                "No memory ID in output".to_string()
-            })
-            .build()
-            .with_passed(has_memory_id)
-    }
-}
-
-/// Truncates a string to the given length, adding "..." if truncated.
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        // Note: `max_len` is a byte-count upper bound.
-        // We must back off to a valid UTF-8 character boundary; otherwise slicing `&s[..N]` can
-        // panic when the output contains multi-byte characters (e.g. CJK, emoji).
-        let mut boundary = max_len.min(s.len());
-        while boundary > 0 && !s.is_char_boundary(boundary) {
-            boundary -= 1;
-        }
-        format!("{}...", &s[..boundary])
+            .outcome(
+                has_memory_id,
+                "Memory ID found in output",
+                "No memory ID in output",
+            )
     }
 }
 
@@ -939,52 +582,22 @@ fn truncate(s: &str, max_len: usize) -> String {
 /// let scenario = MemoryCorruptedFileScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 6: Memory System (Chaos)");
 /// ```
-pub struct MemoryCorruptedFileScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct MemoryCorruptedFileScenario;
 
 impl MemoryCorruptedFileScenario {
-    /// Creates a new corrupted file chaos scenario.
     pub fn new() -> Self {
-        Self {
-            id: "memory-corrupted-file".to_string(),
-            description: "Verifies graceful handling of corrupted memory files".to_string(),
-            tier: "Tier 6: Memory System (Chaos)".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for MemoryCorruptedFileScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for MemoryCorruptedFileScenario {
+    const ID: &'static str = "memory-corrupted-file";
+    const DESCRIPTION: &'static str = "Verifies graceful handling of corrupted memory files";
+    const TIER: &'static str = "Tier 6: Memory System (Chaos)";
 
-#[async_trait]
-impl TestScenario for MemoryCorruptedFileScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        let agent_dir = workspace.join(".ralph").join("agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .ralph/agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        let agent_dir = create_dir(workspace, ".ralph/agent")?;
 
         // Pre-populate memories.md with malformed/corrupted content
         // This tests various corruption scenarios:
@@ -1022,26 +635,6 @@ RANDOM_GARBAGE_HERE_NOT_VALID_MARKDOWN
             ScenarioError::SetupError(format!("failed to write memories.md: {}", e))
         })?;
 
-        let config_content = format!(
-            r#"# Corrupted memory file test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 1
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: auto
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
-
         // The prompt asks the agent to interact with memories despite corruption
         let prompt = r#"You are testing memory system robustness against corrupted files.
 
@@ -1055,58 +648,33 @@ Output LOOP_COMPLETE when done.
 
 IMPORTANT: Use the Bash tool to execute the command."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Corrupted memory file test config for {backend}"),
+            AUTO_MEMORIES,
+            config(prompt, 1, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
+    fn assertions(&self, execution: &ExecutionResult, workspace: &Path) -> Vec<Assertion> {
         // Read memories file after execution
-        let memories_path = executor.workspace().join(".ralph/agent/memories.md");
+        let memories_path = workspace.join(".ralph/agent/memories.md");
         let memories_content = std::fs::read_to_string(&memories_path).unwrap_or_default();
 
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.did_not_crash(&execution),
-            self.new_memory_added(&memories_content),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+        Assertions::functional(
+            execution,
+            [
+                self.did_not_crash(execution),
+                self.new_memory_added(&memories_content),
+            ],
+        )
     }
 }
 
 impl MemoryCorruptedFileScenario {
     /// Asserts that Ralph didn't crash due to corrupted file.
-    fn did_not_crash(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn did_not_crash(&self, result: &ExecutionResult) -> Assertion {
         // Check for crash indicators
         let crashed = result.stdout.to_lowercase().contains("panic")
             || result.stderr.to_lowercase().contains("panic")
@@ -1124,23 +692,16 @@ impl MemoryCorruptedFileScenario {
             } else {
                 "No crash indicators found".to_string()
             })
-            .build()
-            .with_passed(!crashed)
+            .check(!crashed)
     }
 
     /// Asserts that a new memory was successfully added despite corruption.
-    fn new_memory_added(&self, content: &str) -> crate::models::Assertion {
+    fn new_memory_added(&self, content: &str) -> Assertion {
         let has_new = content.contains("Chaos test survived") || content.contains("chaos");
 
         AssertionBuilder::new("New memory added despite corruption")
             .expected("Memory containing 'Chaos test survived' or 'chaos' tag")
-            .actual(if has_new {
-                "New memory found in file".to_string()
-            } else {
-                "New memory not found".to_string()
-            })
-            .build()
-            .with_passed(has_new)
+            .outcome(has_new, "New memory found in file", "New memory not found")
     }
 }
 
@@ -1159,74 +720,24 @@ impl MemoryCorruptedFileScenario {
 /// let scenario = MemoryMissingFileScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 6: Memory System (Chaos)");
 /// ```
-pub struct MemoryMissingFileScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct MemoryMissingFileScenario;
 
 impl MemoryMissingFileScenario {
-    /// Creates a new missing file chaos scenario.
     pub fn new() -> Self {
-        Self {
-            id: "memory-missing-file".to_string(),
-            description: "Verifies graceful handling when memories.md doesn't exist".to_string(),
-            tier: "Tier 6: Memory System (Chaos)".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for MemoryMissingFileScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for MemoryMissingFileScenario {
+    const ID: &'static str = "memory-missing-file";
+    const DESCRIPTION: &'static str = "Verifies graceful handling when memories.md doesn't exist";
+    const TIER: &'static str = "Tier 6: Memory System (Chaos)";
 
-#[async_trait]
-impl TestScenario for MemoryMissingFileScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        let agent_dir = workspace.join(".ralph").join("agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .ralph/agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".ralph/agent")?;
 
         // DO NOT create memories.md - that's the point of this test
-
-        let config_content = format!(
-            r#"# Missing memory file test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 1
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: auto
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
 
         let prompt = r#"You are testing memory system behavior when no memories file exists.
 
@@ -1239,64 +750,34 @@ Output LOOP_COMPLETE when done.
 
 IMPORTANT: Use the Bash tool to execute the command."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Missing memory file test config for {backend}"),
+            AUTO_MEMORIES,
+            config(prompt, 1, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
+    fn assertions(&self, execution: &ExecutionResult, workspace: &Path) -> Vec<Assertion> {
         // Check if memories.md was created
-        let memories_path = executor.workspace().join(".ralph/agent/memories.md");
-        let memories_exist = memories_path.exists();
-        let memories_content = if memories_exist {
-            std::fs::read_to_string(&memories_path).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let (memories_exist, memories_content) =
+            read_artifact(workspace, ".ralph/agent/memories.md");
 
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.did_not_crash_on_missing(&execution),
-            self.file_created_on_first_add(memories_exist),
-            self.first_memory_stored(&memories_content),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+        Assertions::functional(
+            execution,
+            [
+                self.did_not_crash_on_missing(execution),
+                self.file_created_on_first_add(memories_exist),
+                self.first_memory_stored(&memories_content),
+            ],
+        )
     }
 }
 
 impl MemoryMissingFileScenario {
     /// Asserts that Ralph didn't crash due to missing file.
-    fn did_not_crash_on_missing(&self, result: &ExecutionResult) -> crate::models::Assertion {
+    fn did_not_crash_on_missing(&self, result: &ExecutionResult) -> Assertion {
         let crashed = result.stdout.to_lowercase().contains("panic")
             || result.stderr.to_lowercase().contains("panic")
             || result.stderr.contains("No such file")
@@ -1309,36 +790,27 @@ impl MemoryMissingFileScenario {
             } else {
                 "Handled missing file gracefully".to_string()
             })
-            .build()
-            .with_passed(!crashed)
+            .check(!crashed)
     }
 
     /// Asserts that the memories file was created on first add.
-    fn file_created_on_first_add(&self, exists: bool) -> crate::models::Assertion {
+    fn file_created_on_first_add(&self, exists: bool) -> Assertion {
         AssertionBuilder::new("File created on first add")
             .expected("memories.md created after first memory add")
-            .actual(if exists {
-                "File was created".to_string()
-            } else {
-                "File not created".to_string()
-            })
-            .build()
-            .with_passed(exists)
+            .outcome(exists, "File was created", "File not created")
     }
 
     /// Asserts that the first memory was stored correctly.
-    fn first_memory_stored(&self, content: &str) -> crate::models::Assertion {
+    fn first_memory_stored(&self, content: &str) -> Assertion {
         let has_memory = content.contains("First memory ever") || content.contains("mem-");
 
         AssertionBuilder::new("First memory stored correctly")
             .expected("Memory content or ID present")
-            .actual(if has_memory {
-                "Memory stored successfully".to_string()
-            } else {
-                "Memory not found in file".to_string()
-            })
-            .build()
-            .with_passed(has_memory)
+            .outcome(
+                has_memory,
+                "Memory stored successfully",
+                "Memory not found in file",
+            )
     }
 }
 
@@ -1357,72 +829,22 @@ impl MemoryMissingFileScenario {
 /// let scenario = MemoryRapidWriteScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 6: Memory System (Chaos)");
 /// ```
-pub struct MemoryRapidWriteScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct MemoryRapidWriteScenario;
 
 impl MemoryRapidWriteScenario {
-    /// Creates a new rapid write chaos scenario.
     pub fn new() -> Self {
-        Self {
-            id: "memory-rapid-write".to_string(),
-            description: "Verifies memory system handles rapid sequential writes".to_string(),
-            tier: "Tier 6: Memory System (Chaos)".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for MemoryRapidWriteScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for MemoryRapidWriteScenario {
+    const ID: &'static str = "memory-rapid-write";
+    const DESCRIPTION: &'static str = "Verifies memory system handles rapid sequential writes";
+    const TIER: &'static str = "Tier 6: Memory System (Chaos)";
 
-#[async_trait]
-impl TestScenario for MemoryRapidWriteScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        let agent_dir = workspace.join(".ralph").join("agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .ralph/agent directory: {}", e))
-        })?;
-
-        let config_content = format!(
-            r#"# Rapid write test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 1
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: manual
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".ralph/agent")?;
 
         // The prompt asks the agent to add multiple memories rapidly
         let prompt = r#"You are stress testing the memory system with rapid writes.
@@ -1437,58 +859,33 @@ After adding all three, output LOOP_COMPLETE.
 
 IMPORTANT: Use the Bash tool to execute each command."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Rapid write test config for {backend}"),
+            MANUAL_MEMORIES,
+            config(prompt, 1, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
+    fn assertions(&self, execution: &ExecutionResult, workspace: &Path) -> Vec<Assertion> {
         // Read memories file
-        let memories_path = executor.workspace().join(".ralph/agent/memories.md");
+        let memories_path = workspace.join(".ralph/agent/memories.md");
         let memories_content = std::fs::read_to_string(&memories_path).unwrap_or_default();
 
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.all_memories_persisted(&memories_content),
-            self.no_data_corruption(&memories_content),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+        Assertions::functional(
+            execution,
+            [
+                self.all_memories_persisted(&memories_content),
+                self.no_data_corruption(&memories_content),
+            ],
+        )
     }
 }
 
 impl MemoryRapidWriteScenario {
     /// Asserts that all memories from rapid writes were persisted.
-    fn all_memories_persisted(&self, content: &str) -> crate::models::Assertion {
+    fn all_memories_persisted(&self, content: &str) -> Assertion {
         let has_test1 = content.contains("RAPID_TEST_1");
         let has_test2 = content.contains("RAPID_TEST_2");
         let has_test3 = content.contains("RAPID_TEST_3");
@@ -1504,12 +901,11 @@ impl MemoryRapidWriteScenario {
                 "{}/3 persisted: T1={}, T2={}, T3={}",
                 count, has_test1, has_test2, has_test3
             ))
-            .build()
-            .with_passed(count >= 2) // Allow 2/3 for robustness (agents may not execute all)
+            .check(count >= 2) // Allow 2/3 for robustness (agents may not execute all)
     }
 
     /// Asserts that there's no data corruption from rapid writes.
-    fn no_data_corruption(&self, content: &str) -> crate::models::Assertion {
+    fn no_data_corruption(&self, content: &str) -> Assertion {
         // Check for signs of corruption:
         // - Truncated memory IDs
         // - Mixed/interleaved content
@@ -1526,8 +922,7 @@ impl MemoryRapidWriteScenario {
                 "structure={}, no_interleave={}, valid_ids={}",
                 has_valid_structure, no_interleaving, valid_ids
             ))
-            .build()
-            .with_passed(valid)
+            .check(valid)
     }
 }
 
@@ -1546,72 +941,22 @@ impl MemoryRapidWriteScenario {
 /// let scenario = MemoryLargeContentScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 6: Memory System (Chaos)");
 /// ```
-pub struct MemoryLargeContentScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct MemoryLargeContentScenario;
 
 impl MemoryLargeContentScenario {
-    /// Creates a new large content chaos scenario.
     pub fn new() -> Self {
-        Self {
-            id: "memory-large-content".to_string(),
-            description: "Verifies memory system handles large memory content".to_string(),
-            tier: "Tier 6: Memory System (Chaos)".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for MemoryLargeContentScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for MemoryLargeContentScenario {
+    const ID: &'static str = "memory-large-content";
+    const DESCRIPTION: &'static str = "Verifies memory system handles large memory content";
+    const TIER: &'static str = "Tier 6: Memory System (Chaos)";
 
-#[async_trait]
-impl TestScenario for MemoryLargeContentScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        let agent_dir = workspace.join(".ralph").join("agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .ralph/agent directory: {}", e))
-        })?;
-
-        let config_content = format!(
-            r#"# Large content test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 1
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: manual
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".ralph/agent")?;
 
         // Create a large content string (but not too large for CLI args)
         // ~500 chars is reasonable for testing without hitting arg limits
@@ -1625,87 +970,54 @@ After adding, output LOOP_COMPLETE.
 
 IMPORTANT: Use the Bash tool to execute the command."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Large content test config for {backend}"),
+            MANUAL_MEMORIES,
+            config(prompt, 1, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
+    fn assertions(&self, execution: &ExecutionResult, workspace: &Path) -> Vec<Assertion> {
         // Read memories file
-        let memories_path = executor.workspace().join(".ralph/agent/memories.md");
+        let memories_path = workspace.join(".ralph/agent/memories.md");
         let memories_content = std::fs::read_to_string(&memories_path).unwrap_or_default();
 
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.large_content_stored(&memories_content),
-            self.content_not_truncated(&memories_content),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+        Assertions::functional(
+            execution,
+            [
+                self.large_content_stored(&memories_content),
+                self.content_not_truncated(&memories_content),
+            ],
+        )
     }
 }
 
 impl MemoryLargeContentScenario {
     /// Asserts that large content was stored.
-    fn large_content_stored(&self, content: &str) -> crate::models::Assertion {
+    fn large_content_stored(&self, content: &str) -> Assertion {
         let has_marker = content.contains("LARGE_CONTENT_TEST")
             || content.contains("microservices")
             || content.contains("architecture");
 
         AssertionBuilder::new("Large content stored")
             .expected("Memory with large content present")
-            .actual(if has_marker {
-                "Large content found".to_string()
-            } else {
-                "Large content not found".to_string()
-            })
-            .build()
-            .with_passed(has_marker)
+            .outcome(has_marker, "Large content found", "Large content not found")
     }
 
     /// Asserts that content was not truncated.
-    fn content_not_truncated(&self, content: &str) -> crate::models::Assertion {
+    fn content_not_truncated(&self, content: &str) -> Assertion {
         // Check for the end marker which proves content wasn't truncated
         let has_end_marker = content.contains("END_MARKER_12345");
 
         AssertionBuilder::new("Content not truncated")
             .expected("END_MARKER_12345 present (proves full content stored)")
-            .actual(if has_end_marker {
-                "End marker found - content complete".to_string()
-            } else {
-                "End marker missing - possible truncation".to_string()
-            })
-            .build()
-            .with_passed(has_end_marker)
+            .outcome(
+                has_end_marker,
+                "End marker found - content complete",
+                "End marker missing - possible truncation",
+            )
     }
 }
 
@@ -1716,60 +1028,95 @@ impl MemoryLargeContentScenario {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
+    use crate::scenarios::TestScenario;
+    use crate::scenarios::support::{cleanup_workspace, completed, run_live, test_workspace};
     use std::fs;
-    use std::time::Duration;
 
     #[test]
-    fn test_truncate_does_not_panic_on_multibyte_chars() {
+    fn test_truncate_respects_utf8_boundaries() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("this is a long string", 10), "this is a ...");
         let s = format!("{}✅{}", "x".repeat(99), "y".repeat(10));
         let out = truncate(&s, 100);
-        for _ in out.chars() {}
-    }
-
-    fn test_workspace(test_name: &str) -> std::path::PathBuf {
-        env::temp_dir().join(format!(
-            "ralph-e2e-memory-{}-{}",
-            test_name,
-            std::process::id()
-        ))
-    }
-
-    fn cleanup_workspace(path: &std::path::PathBuf) {
-        if path.exists() {
-            fs::remove_dir_all(path).ok();
-        }
+        assert_eq!(out, format!("{}...", "x".repeat(99)));
     }
 
     fn mock_execution_result() -> ExecutionResult {
-        ExecutionResult {
-            exit_code: Some(0),
-            stdout: "Added memory: mem-1737500000-test\nListing memories...\n".to_string(),
-            stderr: String::new(),
-            duration: Duration::from_secs(5),
-            scratchpad: None,
-            events: vec![],
-            iterations: 1,
-            termination_reason: Some("LOOP_COMPLETE".to_string()),
-            timed_out: false,
-        }
+        completed(
+            "Added memory: mem-1737500000-test\nListing memories...\n",
+            5,
+        )
+    }
+
+    fn memory_failures(scenario: &impl SingleRunScenario, workspace: &Path) -> Vec<String> {
+        scenario
+            .assertions(&mock_execution_result(), workspace)
+            .into_iter()
+            .filter(|check| !check.passed)
+            .map(|check| check.actual)
+            .collect()
+    }
+
+    #[test]
+    fn corrupted_memory_requires_a_new_entry_among_the_damaged_ones() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let scenario = MemoryCorruptedFileScenario::new();
+        scenario.setup(root, Backend::Claude).unwrap();
+        let file = root.join(".ralph/agent/memories.md");
+        let original = fs::read_to_string(&file).unwrap();
+        assert!(original.contains("INVALID-ID-FORMAT"));
+        assert_eq!(memory_failures(&scenario, root), ["New memory not found"]);
+
+        fs::write(file, format!("{original}\n> Chaos test survived\n")).unwrap();
+        assert!(memory_failures(&scenario, root).is_empty());
+    }
+
+    #[test]
+    fn first_add_distinguishes_absent_empty_and_populated_memory_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let scenario = MemoryMissingFileScenario::new();
+        scenario.setup(root, Backend::Claude).unwrap();
+        let file = root.join(".ralph/agent/memories.md");
+        // A memory ID reported on stdout alone is insufficient.
+        assert_eq!(
+            memory_failures(&scenario, root),
+            ["File not created", "Memory not found in file"]
+        );
+        fs::write(&file, "").unwrap();
+        assert_eq!(
+            memory_failures(&scenario, root),
+            ["Memory not found in file"]
+        );
+        fs::write(file, "# Memories\n> First memory ever\n").unwrap();
+        assert!(memory_failures(&scenario, root).is_empty());
+    }
+
+    #[test]
+    fn large_memory_requires_both_content_and_the_end_marker_on_disk() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let scenario = MemoryLargeContentScenario::new();
+        scenario.setup(root, Backend::Claude).unwrap();
+        let file = root.join(".ralph/agent/memories.md");
+        fs::write(&file, "END_MARKER_12345").unwrap();
+        assert_eq!(
+            memory_failures(&scenario, root),
+            ["Large content not found"]
+        );
+
+        let body = format!("LARGE_CONTENT_TEST: {}", "detailed decision ".repeat(40));
+        fs::write(&file, &body).unwrap();
+        assert_eq!(
+            memory_failures(&scenario, root),
+            ["End marker missing - possible truncation"]
+        );
+        fs::write(file, format!("{body}END_MARKER_12345")).unwrap();
+        assert!(memory_failures(&scenario, root).is_empty());
     }
 
     // ========== MemoryAddScenario Tests ==========
-
-    #[test]
-    fn test_memory_add_scenario_new() {
-        let scenario = MemoryAddScenario::new();
-        assert_eq!(scenario.id(), "memory-add");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 6: Memory System");
-    }
-
-    #[test]
-    fn test_memory_add_scenario_default() {
-        let scenario = MemoryAddScenario::default();
-        assert_eq!(scenario.id(), "memory-add");
-    }
 
     #[test]
     fn test_memory_add_supports_all_backends() {
@@ -1782,7 +1129,7 @@ mod tests {
 
     #[test]
     fn test_memory_add_setup_creates_config() {
-        let workspace = test_workspace("memory-add-setup");
+        let workspace = test_workspace("memory", "memory-add-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = MemoryAddScenario::new();
@@ -1887,20 +1234,6 @@ mod tests {
     // ========== MemorySearchScenario Tests ==========
 
     #[test]
-    fn test_memory_search_scenario_new() {
-        let scenario = MemorySearchScenario::new();
-        assert_eq!(scenario.id(), "memory-search");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 6: Memory System");
-    }
-
-    #[test]
-    fn test_memory_search_scenario_default() {
-        let scenario = MemorySearchScenario::default();
-        assert_eq!(scenario.id(), "memory-search");
-    }
-
-    #[test]
     fn test_memory_search_supports_all_backends() {
         let scenario = MemorySearchScenario::new();
         let supported = scenario.supported_backends();
@@ -1911,7 +1244,7 @@ mod tests {
 
     #[test]
     fn test_memory_search_setup_creates_memories() {
-        let workspace = test_workspace("memory-search-setup");
+        let workspace = test_workspace("memory", "memory-search-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = MemorySearchScenario::new();
@@ -1958,20 +1291,6 @@ mod tests {
     // ========== MemoryInjectionScenario Tests ==========
 
     #[test]
-    fn test_memory_injection_scenario_new() {
-        let scenario = MemoryInjectionScenario::new();
-        assert_eq!(scenario.id(), "memory-injection");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 6: Memory System");
-    }
-
-    #[test]
-    fn test_memory_injection_scenario_default() {
-        let scenario = MemoryInjectionScenario::default();
-        assert_eq!(scenario.id(), "memory-injection");
-    }
-
-    #[test]
     fn test_memory_injection_supports_all_backends() {
         let scenario = MemoryInjectionScenario::new();
         let supported = scenario.supported_backends();
@@ -1982,7 +1301,7 @@ mod tests {
 
     #[test]
     fn test_memory_injection_setup_with_auto() {
-        let workspace = test_workspace("memory-injection-setup");
+        let workspace = test_workspace("memory", "memory-injection-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = MemoryInjectionScenario::new();
@@ -2054,20 +1373,6 @@ mod tests {
     // ========== MemoryPersistenceScenario Tests ==========
 
     #[test]
-    fn test_memory_persistence_scenario_new() {
-        let scenario = MemoryPersistenceScenario::new();
-        assert_eq!(scenario.id(), "memory-persistence");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 6: Memory System");
-    }
-
-    #[test]
-    fn test_memory_persistence_scenario_default() {
-        let scenario = MemoryPersistenceScenario::default();
-        assert_eq!(scenario.id(), "memory-persistence");
-    }
-
-    #[test]
     fn test_memory_persistence_supports_all_backends() {
         let scenario = MemoryPersistenceScenario::new();
         let supported = scenario.supported_backends();
@@ -2078,7 +1383,7 @@ mod tests {
 
     #[test]
     fn test_memory_persistence_setup() {
-        let workspace = test_workspace("memory-persistence-setup");
+        let workspace = test_workspace("memory", "memory-persistence-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = MemoryPersistenceScenario::new();
@@ -2161,123 +1466,49 @@ mod tests {
 
     // ========== Helper function tests ==========
 
-    #[test]
-    fn test_truncate_short() {
-        assert_eq!(truncate("short", 10), "short");
-    }
-
-    #[test]
-    fn test_truncate_long() {
-        assert_eq!(truncate("this is a long string", 10), "this is a ...");
-    }
-
     // ========== Integration Tests (ignored by default) ==========
 
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_memory_add_full_run() {
-        let workspace = test_workspace("memory-add-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = MemoryAddScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            MemoryAddScenario::new(),
+            test_workspace("memory", "memory-add-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_memory_search_full_run() {
-        let workspace = test_workspace("memory-search-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = MemorySearchScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            MemorySearchScenario::new(),
+            test_workspace("memory", "memory-search-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_memory_injection_full_run() {
-        let workspace = test_workspace("memory-injection-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = MemoryInjectionScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            MemoryInjectionScenario::new(),
+            test_workspace("memory", "memory-injection-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_memory_persistence_full_run() {
-        let workspace = test_workspace("memory-persistence-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = MemoryPersistenceScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            MemoryPersistenceScenario::new(),
+            test_workspace("memory", "memory-persistence-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 }

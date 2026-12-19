@@ -1395,16 +1395,18 @@ mod tests {
         assert!(result.label.contains("skipping"));
     }
 
+    async fn check_workspace_specs(temp: &tempfile::TempDir) -> CheckResult {
+        let mut config = RalphConfig::default();
+        config.core.workspace_root = temp.path().to_path_buf();
+        config.core.specs_dir = "specs".to_string();
+        SpecCompletenessCheck.run(&config).await
+    }
+
     #[tokio::test]
     async fn specs_check_skips_when_empty_directory() {
         let temp = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(temp.path().join("specs")).expect("create specs dir");
-        let mut config = RalphConfig::default();
-        config.core.workspace_root = temp.path().to_path_buf();
-        config.core.specs_dir = "specs".to_string();
-
-        let check = SpecCompletenessCheck;
-        let result = check.run(&config).await;
+        let result = check_workspace_specs(&temp).await;
 
         assert_eq!(result.status, CheckStatus::Pass);
         assert!(result.label.contains("skipping"));
@@ -1436,12 +1438,7 @@ Add a new feature.
         )
         .expect("write spec");
 
-        let mut config = RalphConfig::default();
-        config.core.workspace_root = temp.path().to_path_buf();
-        config.core.specs_dir = "specs".to_string();
-
-        let check = SpecCompletenessCheck;
-        let result = check.run(&config).await;
+        let result = check_workspace_specs(&temp).await;
 
         assert_eq!(result.status, CheckStatus::Pass);
         assert!(result.label.contains("1 spec(s) valid"));
@@ -1471,12 +1468,7 @@ Do something.
         )
         .expect("write spec");
 
-        let mut config = RalphConfig::default();
-        config.core.workspace_root = temp.path().to_path_buf();
-        config.core.specs_dir = "specs".to_string();
-
-        let check = SpecCompletenessCheck;
-        let result = check.run(&config).await;
+        let result = check_workspace_specs(&temp).await;
 
         assert_eq!(result.status, CheckStatus::Warn);
         assert!(result.label.contains("missing acceptance criteria"));
@@ -1505,12 +1497,7 @@ Already done.
         )
         .expect("write spec");
 
-        let mut config = RalphConfig::default();
-        config.core.workspace_root = temp.path().to_path_buf();
-        config.core.specs_dir = "specs".to_string();
-
-        let check = SpecCompletenessCheck;
-        let result = check.run(&config).await;
+        let result = check_workspace_specs(&temp).await;
 
         assert_eq!(result.status, CheckStatus::Pass);
     }
@@ -1538,12 +1525,7 @@ status: draft
         )
         .expect("write spec");
 
-        let mut config = RalphConfig::default();
-        config.core.workspace_root = temp.path().to_path_buf();
-        config.core.specs_dir = "specs".to_string();
-
-        let check = SpecCompletenessCheck;
-        let result = check.run(&config).await;
+        let result = check_workspace_specs(&temp).await;
 
         assert_eq!(result.status, CheckStatus::Pass);
         assert!(result.label.contains("1 spec(s) valid"));

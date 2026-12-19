@@ -149,6 +149,131 @@ pub trait TestScenario: Send + Sync {
     }
 }
 
+/// Most built-in scenarios run Ralph once. Keep the actual invocation,
+/// elapsed time and result accounting identical for all of them.
+trait SingleRunScenario: Send + Sync {
+    const ID: &'static str;
+    const DESCRIPTION: &'static str;
+    const TIER: &'static str;
+
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError>;
+    fn assertions(&self, execution: &ExecutionResult, workspace: &Path) -> Vec<Assertion>;
+}
+
+#[async_trait]
+impl<S: SingleRunScenario> TestScenario for S {
+    fn id(&self) -> &str {
+        S::ID
+    }
+    fn description(&self) -> &str {
+        S::DESCRIPTION
+    }
+    fn tier(&self) -> &str {
+        S::TIER
+    }
+
+    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        self.prepare(workspace, backend)
+    }
+
+    async fn run(
+        &self,
+        executor: &RalphExecutor,
+        config: &ScenarioConfig,
+    ) -> Result<TestResult, ScenarioError> {
+        let start = std::time::Instant::now();
+        let execution = executor
+            .run(config)
+            .await
+            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
+        let duration = start.elapsed();
+        let assertions = self.assertions(&execution, executor.workspace());
+        Ok(scenario_result(self, duration, assertions))
+    }
+}
+
+fn scenario_result(
+    scenario: &dyn TestScenario,
+    duration: Duration,
+    assertions: Vec<Assertion>,
+) -> TestResult {
+    TestResult {
+        scenario_id: scenario.id().to_owned(),
+        scenario_description: scenario.description().to_owned(),
+        backend: String::new(), // The runner sets the selected backend.
+        tier: scenario.tier().to_owned(),
+        passed: assertions.iter().all(|a| a.passed),
+        assertions,
+        duration,
+    }
+}
+
+fn create_dir(workspace: &Path, relative: &str) -> Result<std::path::PathBuf, ScenarioError> {
+    let path = workspace.join(relative);
+    std::fs::create_dir_all(&path).map_err(|e| {
+        ScenarioError::SetupError(format!("failed to create {relative} directory: {e}"))
+    })?;
+    Ok(path)
+}
+
+fn write_config(workspace: &Path, content: &str) -> Result<(), ScenarioError> {
+    std::fs::write(workspace.join("ralph.yml"), content)
+        .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))
+}
+
+fn config(prompt: impl Into<String>, max_iterations: u32, timeout: Duration) -> ScenarioConfig {
+    ScenarioConfig {
+        max_iterations,
+        timeout,
+        ..ScenarioConfig::minimal(prompt)
+    }
+}
+
+const MANUAL_MEMORIES: &str = "
+memories:
+  enabled: true
+  inject: manual
+";
+const AUTO_MEMORIES: &str = "
+memories:
+  enabled: true
+  inject: auto
+";
+
+/// Keep the on-disk iteration limit in sync with the executor's CLI flag.
+fn loop_config(
+    workspace: &Path,
+    backend: Backend,
+    title: impl std::fmt::Display,
+    sections: impl std::fmt::Display,
+    config: ScenarioConfig,
+) -> Result<ScenarioConfig, ScenarioError> {
+    let content = format!(
+        r#"# {title}
+cli:
+  backend: {}
+
+event_loop:
+  max_iterations: {}
+  completion_promise: "LOOP_COMPLETE"
+{sections}"#,
+        backend.as_config_str(),
+        config.max_iterations
+    );
+    write_config(workspace, &content)?;
+    Ok(config)
+}
+
+/// The file's existence and its non-empty contents are distinct assertions.
+fn read_artifact(workspace: &Path, path: &str) -> (bool, String) {
+    let path = workspace.join(path);
+    if path.exists() {
+        (true, std::fs::read_to_string(path).unwrap_or_default())
+    } else {
+        (false, String::new())
+    }
+}
+
 /// Builder for creating assertions with a fluent API.
 #[derive(Debug, Clone)]
 pub struct AssertionBuilder {
@@ -193,6 +318,18 @@ impl AssertionBuilder {
         self
     }
 
+    /// Select the explanation and verdict from the same condition.
+    fn outcome(self, passed: bool, success: &str, failure: &str) -> Assertion {
+        self.actual(if passed { success } else { failure })
+            .check(passed)
+    }
+
+    /// Builds the assertion with the outcome of a condition.
+    fn check(mut self, passed: bool) -> Assertion {
+        self.passed = passed;
+        self.build()
+    }
+
     /// Builds the assertion.
     pub fn build(self) -> Assertion {
         Assertion {
@@ -208,6 +345,21 @@ impl AssertionBuilder {
 pub struct Assertions;
 
 impl Assertions {
+    /// Base checks for functional scenarios where hitting the iteration limit
+    /// is a valid exit. Error scenarios define their own expected exit behavior.
+    fn functional(
+        result: &ExecutionResult,
+        checks: impl IntoIterator<Item = Assertion>,
+    ) -> Vec<Assertion> {
+        let mut assertions = vec![
+            Self::response_received(result),
+            Self::exit_code_success_or_limit(result),
+            Self::no_timeout(result),
+        ];
+        assertions.extend(checks);
+        assertions
+    }
+
     /// Asserts that the execution received a response (non-empty stdout).
     pub fn response_received(result: &ExecutionResult) -> Assertion {
         let has_response = !result.stdout.trim().is_empty();
@@ -218,9 +370,7 @@ impl Assertions {
             } else {
                 "Empty response".to_string()
             })
-            .passed()
-            .build()
-            .with_passed(has_response)
+            .check(has_response)
     }
 
     /// Asserts that the exit code matches the expected value.
@@ -233,8 +383,7 @@ impl Assertions {
                 Some(code) => format!("Exit code {}", code),
                 None => "Process killed by signal".to_string(),
             })
-            .build()
-            .with_passed(passed)
+            .check(passed)
     }
 
     /// Asserts that no errors occurred (empty stderr or known-safe warnings).
@@ -255,8 +404,7 @@ impl Assertions {
             } else {
                 "Only warnings/build output (OK)".to_string()
             })
-            .build()
-            .with_passed(!has_error)
+            .check(!has_error)
     }
 
     /// Asserts that stdout contains the expected substring.
@@ -269,8 +417,7 @@ impl Assertions {
             } else {
                 format!("Not found. Output: {}", truncate(&result.stdout, 100))
             })
-            .build()
-            .with_passed(contains)
+            .check(contains)
     }
 
     /// Asserts that a specific event was emitted.
@@ -286,8 +433,7 @@ impl Assertions {
                     result.events.iter().map(|e| &e.topic).collect::<Vec<_>>()
                 )
             })
-            .build()
-            .with_passed(found)
+            .check(found)
     }
 
     /// Asserts that the execution completed within the expected iteration count.
@@ -296,8 +442,7 @@ impl Assertions {
         AssertionBuilder::new(format!("Iterations ≤ {}", max))
             .expected(format!("At most {} iterations", max))
             .actual(format!("{} iterations", result.iterations))
-            .build()
-            .with_passed(within)
+            .check(within)
     }
 
     /// Asserts that the execution did not time out.
@@ -309,8 +454,7 @@ impl Assertions {
             } else {
                 format!("Completed in {:?}", result.duration)
             })
-            .build()
-            .with_passed(!result.timed_out)
+            .check(!result.timed_out)
     }
 
     /// Asserts that the execution completed within the given duration.
@@ -319,8 +463,7 @@ impl Assertions {
         AssertionBuilder::new(format!("Duration ≤ {:?}", max))
             .expected(format!("At most {:?}", max))
             .actual(format!("{:?}", result.duration))
-            .build()
-            .with_passed(within)
+            .check(within)
     }
 
     /// Asserts that exit code is 0 (completion) or 2 (limit reached).
@@ -342,20 +485,7 @@ impl Assertions {
                 Some(code) => format!("Exit code {}", code),
                 None => "Process killed by signal".to_string(),
             })
-            .build()
-            .with_passed(passed)
-    }
-}
-
-/// Extension trait for Assertion to allow chained modification.
-trait AssertionExt {
-    fn with_passed(self, passed: bool) -> Self;
-}
-
-impl AssertionExt for Assertion {
-    fn with_passed(mut self, passed: bool) -> Self {
-        self.passed = passed;
-        self
+            .check(passed)
     }
 }
 
@@ -364,44 +494,181 @@ fn truncate(s: &str, max_len: usize) -> String {
     if s.len() <= max_len {
         s.to_string()
     } else {
-        // Note: `max_len` is a byte-count upper bound.
-        // We must back off to a valid UTF-8 character boundary; otherwise slicing `&s[..N]` can
-        // panic when the output contains multi-byte characters (e.g. CJK, emoji).
-        let mut boundary = max_len.min(s.len());
-        while boundary > 0 && !s.is_char_boundary(boundary) {
-            boundary -= 1;
-        }
+        let boundary = ralph_core::floor_char_boundary(s, max_len);
         format!("{}...", &s[..boundary])
+    }
+}
+
+#[cfg(test)]
+mod support {
+    use super::{Backend, RalphExecutor, TestScenario};
+    use crate::executor::{EventRecord, ExecutionResult};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    pub(super) fn event(topic: &str, payload: &str) -> EventRecord {
+        EventRecord {
+            topic: topic.into(),
+            payload: payload.into(),
+        }
+    }
+
+    pub(super) fn completed(stdout: &str, duration_secs: u64) -> ExecutionResult {
+        ExecutionResult {
+            exit_code: Some(0),
+            stdout: stdout.into(),
+            stderr: String::new(),
+            duration: Duration::from_secs(duration_secs),
+            scratchpad: None,
+            events: vec![],
+            iterations: 1,
+            termination_reason: Some("LOOP_COMPLETE".to_string()),
+            timed_out: false,
+        }
+    }
+
+    pub(super) fn test_workspace(suite: &str, name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ralph-e2e-{suite}-{name}-{}", std::process::id()))
+    }
+
+    pub(super) fn cleanup_workspace(path: &Path) {
+        if path.exists() {
+            std::fs::remove_dir_all(path).ok();
+        }
+    }
+
+    pub(super) async fn run_live(
+        scenario: impl TestScenario,
+        workspace: PathBuf,
+        (pass, fail): (&str, &str),
+    ) {
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
+        let executor = RalphExecutor::new(workspace.clone());
+        let result = scenario.run(&executor, &config).await;
+        cleanup_workspace(&workspace);
+
+        let result = result.expect("run should succeed");
+        println!("Assertions:");
+        for a in result.assertions {
+            println!(
+                "  {} - {}: {} (expected: {})",
+                if a.passed { pass } else { fail },
+                a.name,
+                a.actual,
+                a.expected
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::EventRecord;
+    use crate::scenarios::support::{completed, event};
+
+    fn check_metadata<S: TestScenario + Default>(scenario: S, id: &str, tier: &str) {
+        for instance in [scenario, S::default()] {
+            assert_eq!(instance.id(), id);
+            assert_eq!(instance.tier(), tier, "{id}");
+            assert!(
+                instance.supported_backends().contains(&Backend::Claude),
+                "{id}"
+            );
+        }
+    }
 
     #[test]
-    fn test_truncate_does_not_panic_on_multibyte_chars() {
+    fn connectivity_scenario_metadata() {
+        let tier = "Tier 1: Connectivity";
+        check_metadata(ConnectivityScenario::new(), "connect", tier);
+    }
+
+    #[test]
+    fn orchestration_scenario_metadata() {
+        let tier = "Tier 2: Orchestration Loop";
+        check_metadata(SingleIterScenario::new(), "single-iter", tier);
+        check_metadata(MultiIterScenario::new(), "multi-iter", tier);
+        check_metadata(CompletionScenario::new(), "completion", tier);
+    }
+
+    #[test]
+    fn events_scenario_metadata() {
+        let tier = "Tier 3: Events";
+        check_metadata(EventsScenario::new(), "events", tier);
+        check_metadata(BackpressureScenario::new(), "backpressure", tier);
+    }
+
+    #[test]
+    fn capabilities_scenario_metadata() {
+        let tier = "Tier 4: Capabilities";
+        check_metadata(ToolUseScenario::new(), "tool-use", tier);
+        check_metadata(StreamingScenario::new(), "streaming", tier);
+    }
+
+    #[test]
+    fn hats_scenario_metadata() {
+        let tier = "Tier 5: Hat Collections";
+        check_metadata(HatSingleScenario::new(), "hat-single", tier);
+        check_metadata(HatMultiWorkflowScenario::new(), "hat-multi-workflow", tier);
+        check_metadata(HatInstructionsScenario::new(), "hat-instructions", tier);
+        check_metadata(HatEventRoutingScenario::new(), "hat-event-routing", tier);
+        check_metadata(
+            HatBackendOverrideScenario::new(),
+            "hat-backend-override",
+            tier,
+        );
+    }
+
+    #[test]
+    fn memory_scenario_metadata() {
+        let tier = "Tier 6: Memory System";
+        check_metadata(MemoryAddScenario::new(), "memory-add", tier);
+        check_metadata(MemorySearchScenario::new(), "memory-search", tier);
+        check_metadata(MemoryInjectionScenario::new(), "memory-injection", tier);
+        check_metadata(MemoryPersistenceScenario::new(), "memory-persistence", tier);
+    }
+
+    #[test]
+    fn incremental_scenario_metadata() {
+        let tier = "Tier 7: Incremental Development";
+        check_metadata(
+            IncrementalFeatureScenario::new(),
+            "incremental-feature",
+            tier,
+        );
+        check_metadata(ChainedLoopScenario::new(), "chained-loops", tier);
+    }
+
+    #[test]
+    fn errors_scenario_metadata() {
+        let tier = "Tier 7: Error Handling";
+        check_metadata(TimeoutScenario::new(), "timeout-handling", tier);
+        check_metadata(MaxIterationsScenario::new(), "max-iterations", tier);
+        check_metadata(AuthFailureScenario::new(), "auth-failure", tier);
+        check_metadata(
+            BackendUnavailableScenario::new(),
+            "backend-unavailable",
+            tier,
+        );
+    }
+
+    #[test]
+    fn test_truncate_respects_utf8_boundaries() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("this is a long string", 10), "this is a ...");
         let s = format!("{}✅{}", "x".repeat(99), "y".repeat(10));
         let out = truncate(&s, 100);
-        for _ in out.chars() {}
+        assert_eq!(out, format!("{}...", "x".repeat(99)));
     }
 
     fn mock_execution_result() -> ExecutionResult {
         ExecutionResult {
-            exit_code: Some(0),
-            stdout: "Hello, I'm Claude!".to_string(),
-            stderr: String::new(),
-            duration: Duration::from_secs(5),
-            scratchpad: None,
-            events: vec![EventRecord {
-                topic: "build.done".to_string(),
-                payload: "tests: pass, lint: pass, typecheck: pass, audit: pass, coverage: pass"
-                    .to_string(),
-            }],
-            iterations: 1,
-            termination_reason: Some("LOOP_COMPLETE".to_string()),
-            timed_out: false,
+            events: vec![event(
+                "build.done",
+                "tests: pass, lint: pass, typecheck: pass, audit: pass, coverage: pass",
+            )],
+            ..completed("Hello, I'm Claude!", 5)
         }
     }
 
@@ -431,171 +698,87 @@ mod tests {
     }
 
     #[test]
-    fn test_response_received_passed() {
-        let result = mock_execution_result();
+    fn response_requires_nonempty_stdout() {
+        let mut result = mock_execution_result();
         let assertion = Assertions::response_received(&result);
         assert!(assertion.passed);
         assert_eq!(assertion.name, "Response received");
+
+        result.stdout.clear();
+        assert!(!Assertions::response_received(&result).passed);
     }
 
     #[test]
-    fn test_response_received_failed() {
+    fn exit_code_matches_expected_status() {
         let mut result = mock_execution_result();
-        result.stdout = String::new();
-        let assertion = Assertions::response_received(&result);
-        assert!(!assertion.passed);
-    }
-
-    #[test]
-    fn test_exit_code_passed() {
-        let result = mock_execution_result();
-        let assertion = Assertions::exit_code(&result, 0);
-        assert!(assertion.passed);
-    }
-
-    #[test]
-    fn test_exit_code_failed() {
-        let mut result = mock_execution_result();
+        assert!(Assertions::exit_code(&result, 0).passed);
         result.exit_code = Some(1);
-        let assertion = Assertions::exit_code(&result, 0);
-        assert!(!assertion.passed);
+        assert!(!Assertions::exit_code(&result, 0).passed);
     }
 
     #[test]
-    fn test_no_errors_passed() {
-        let result = mock_execution_result();
-        let assertion = Assertions::no_errors(&result);
-        assert!(assertion.passed);
-    }
-
-    #[test]
-    fn test_no_errors_failed() {
+    fn no_errors_allows_warnings_but_rejects_errors() {
         let mut result = mock_execution_result();
-        result.stderr = "Error: something went wrong".to_string();
-        let assertion = Assertions::no_errors(&result);
-        assert!(!assertion.passed);
-    }
-
-    #[test]
-    fn test_no_errors_allows_warnings() {
-        let mut result = mock_execution_result();
+        assert!(Assertions::no_errors(&result).passed);
         result.stderr = "warning: unused variable".to_string();
-        let assertion = Assertions::no_errors(&result);
-        assert!(assertion.passed);
+        assert!(Assertions::no_errors(&result).passed);
+        result.stderr = "Error: something went wrong".to_string();
+        assert!(!Assertions::no_errors(&result).passed);
     }
 
     #[test]
-    fn test_output_contains_passed() {
+    fn output_contains_requires_matching_text() {
         let result = mock_execution_result();
-        let assertion = Assertions::output_contains(&result, "Claude");
-        assert!(assertion.passed);
+        assert!(Assertions::output_contains(&result, "Claude").passed);
+        assert!(!Assertions::output_contains(&result, "NotPresent").passed);
     }
 
     #[test]
-    fn test_output_contains_failed() {
+    fn event_emitted_requires_matching_topic() {
         let result = mock_execution_result();
-        let assertion = Assertions::output_contains(&result, "NotPresent");
-        assert!(!assertion.passed);
+        assert!(Assertions::event_emitted(&result, "build.done").passed);
+        assert!(!Assertions::event_emitted(&result, "nonexistent.event").passed);
     }
 
     #[test]
-    fn test_event_emitted_passed() {
-        let result = mock_execution_result();
-        let assertion = Assertions::event_emitted(&result, "build.done");
-        assert!(assertion.passed);
-    }
-
-    #[test]
-    fn test_event_emitted_failed() {
-        let result = mock_execution_result();
-        let assertion = Assertions::event_emitted(&result, "nonexistent.event");
-        assert!(!assertion.passed);
-    }
-
-    #[test]
-    fn test_iterations_within_passed() {
-        let result = mock_execution_result();
-        let assertion = Assertions::iterations_within(&result, 3);
-        assert!(assertion.passed);
-    }
-
-    #[test]
-    fn test_iterations_within_failed() {
+    fn iterations_within_checks_limit() {
         let mut result = mock_execution_result();
+        assert!(Assertions::iterations_within(&result, 3).passed);
         result.iterations = 5;
-        let assertion = Assertions::iterations_within(&result, 3);
-        assert!(!assertion.passed);
+        assert!(!Assertions::iterations_within(&result, 3).passed);
     }
 
     #[test]
-    fn test_no_timeout_passed() {
-        let result = mock_execution_result();
-        let assertion = Assertions::no_timeout(&result);
-        assert!(assertion.passed);
-    }
-
-    #[test]
-    fn test_no_timeout_failed() {
+    fn no_timeout_rejects_timed_out_results() {
         let mut result = mock_execution_result();
+        assert!(Assertions::no_timeout(&result).passed);
         result.timed_out = true;
-        let assertion = Assertions::no_timeout(&result);
-        assert!(!assertion.passed);
+        assert!(!Assertions::no_timeout(&result).passed);
     }
 
     #[test]
-    fn test_duration_within_passed() {
+    fn duration_within_checks_limit() {
         let result = mock_execution_result();
-        let assertion = Assertions::duration_within(&result, Duration::from_secs(10));
-        assert!(assertion.passed);
+        assert!(Assertions::duration_within(&result, Duration::from_secs(10)).passed);
+        assert!(!Assertions::duration_within(&result, Duration::from_secs(1)).passed);
     }
 
     #[test]
-    fn test_duration_within_failed() {
-        let result = mock_execution_result();
-        let assertion = Assertions::duration_within(&result, Duration::from_secs(1));
-        assert!(!assertion.passed);
-    }
-
-    #[test]
-    fn test_truncate_short_string() {
-        assert_eq!(truncate("short", 10), "short");
-    }
-
-    #[test]
-    fn test_truncate_long_string() {
-        assert_eq!(truncate("this is a long string", 10), "this is a ...");
-    }
-
-    #[test]
-    fn test_exit_code_success_or_limit_passed_with_0() {
-        let result = mock_execution_result();
-        let assertion = Assertions::exit_code_success_or_limit(&result);
-        assert!(assertion.passed);
-        assert_eq!(assertion.name, "Exit code (success or limit)");
-    }
-
-    #[test]
-    fn test_exit_code_success_or_limit_passed_with_2() {
+    fn exit_code_success_or_limit_distinguishes_failure_and_signal() {
         let mut result = mock_execution_result();
-        result.exit_code = Some(2);
-        let assertion = Assertions::exit_code_success_or_limit(&result);
-        assert!(assertion.passed);
-    }
-
-    #[test]
-    fn test_exit_code_success_or_limit_failed_with_1() {
-        let mut result = mock_execution_result();
-        result.exit_code = Some(1);
-        let assertion = Assertions::exit_code_success_or_limit(&result);
-        assert!(!assertion.passed);
-    }
-
-    #[test]
-    fn test_exit_code_success_or_limit_failed_with_signal() {
-        let mut result = mock_execution_result();
-        result.exit_code = None;
-        let assertion = Assertions::exit_code_success_or_limit(&result);
-        assert!(!assertion.passed);
-        assert!(assertion.actual.contains("signal"));
+        for (code, passed) in [
+            (Some(0), true),
+            (Some(2), true),
+            (Some(1), false),
+            (None, false),
+        ] {
+            result.exit_code = code;
+            let assertion = Assertions::exit_code_success_or_limit(&result);
+            assert_eq!(assertion.passed, passed, "exit code {code:?}");
+            assert_eq!(assertion.name, "Exit code (success or limit)");
+            if code.is_none() {
+                assert!(assertion.actual.contains("signal"));
+            }
+        }
     }
 }

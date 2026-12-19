@@ -9,26 +9,17 @@
 //! 4. Merge commit conventional format
 
 mod common;
+#[path = "common/merge.rs"]
+mod merge;
 
 use anyhow::Result;
+use merge::{ralph_loops, setup_workspace};
 use ralph_core::truncate_with_ellipsis;
 use std::fs;
-use std::process::Command;
-use tempfile::TempDir;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helper Functions
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Run ralph loops command with given args in the temp directory.
-fn ralph_loops(temp_path: &std::path::Path, args: &[&str]) -> std::process::Output {
-    common::ralph_command()
-        .arg("loops")
-        .args(args)
-        .current_dir(temp_path)
-        .output()
-        .expect("Failed to execute ralph loops command")
-}
 
 /// Run ralph loops and assert success, returning stdout.
 fn ralph_loops_ok(temp_path: &std::path::Path, args: &[&str]) -> String {
@@ -40,44 +31,6 @@ fn ralph_loops_ok(temp_path: &std::path::Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).to_string()
-}
-
-/// Set up a temp directory with git repo and .ralph directory.
-fn setup_workspace() -> Result<TempDir> {
-    let temp_dir = TempDir::new()?;
-    let temp_path = temp_dir.path();
-
-    // Initialize git repo
-    Command::new("git")
-        .args(["init"])
-        .current_dir(temp_path)
-        .output()?;
-
-    Command::new("git")
-        .args(["config", "user.email", "test@example.com"])
-        .current_dir(temp_path)
-        .output()?;
-
-    Command::new("git")
-        .args(["config", "user.name", "Test User"])
-        .current_dir(temp_path)
-        .output()?;
-
-    // Create initial commit
-    fs::write(temp_path.join("README.md"), "# Test Repo")?;
-    Command::new("git")
-        .args(["add", "."])
-        .current_dir(temp_path)
-        .output()?;
-    Command::new("git")
-        .args(["commit", "-m", "Initial commit"])
-        .current_dir(temp_path)
-        .output()?;
-
-    // Create .ralph directory
-    fs::create_dir_all(temp_path.join(".ralph"))?;
-
-    Ok(temp_dir)
 }
 
 /// Write a merge queue entry directly to the JSONL file for testing.
@@ -100,7 +53,7 @@ fn write_merge_queue_entry(temp_path: &std::path::Path, entry: &str) -> Result<(
 
 #[test]
 fn test_merge_queue_transition_queued_to_merging() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(None)?;
     let temp_path = temp_dir.path();
 
     // Given: A loop in "queued" state
@@ -131,7 +84,7 @@ fn test_merge_queue_transition_queued_to_merging() -> Result<()> {
 
 #[test]
 fn test_merge_queue_transition_merging_to_merged() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(None)?;
     let temp_path = temp_dir.path();
 
     // Given: A loop in "merging" state
@@ -154,7 +107,7 @@ fn test_merge_queue_transition_merging_to_merged() -> Result<()> {
 
 #[test]
 fn test_merge_queue_transition_merging_to_needs_review() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(None)?;
     let temp_path = temp_dir.path();
 
     // Given: A loop in "merging" state
@@ -180,7 +133,7 @@ fn test_merge_queue_transition_merging_to_needs_review() -> Result<()> {
 
 #[test]
 fn test_merge_queue_cannot_skip_merging_state() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(None)?;
     let temp_path = temp_dir.path();
 
     // Given: A loop in "queued" state
@@ -205,7 +158,7 @@ fn test_merge_queue_cannot_skip_merging_state() -> Result<()> {
 
 #[test]
 fn test_loops_list_shows_summary_header() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(None)?;
     let temp_path = temp_dir.path();
 
     // Given: Some loops in various states
@@ -235,7 +188,7 @@ fn test_loops_list_shows_summary_header() -> Result<()> {
 
 #[test]
 fn test_loops_list_shows_age_column() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(None)?;
     let temp_path = temp_dir.path();
 
     // Given: A loop queued some time ago
@@ -258,7 +211,7 @@ fn test_loops_list_shows_age_column() -> Result<()> {
 
 #[test]
 fn test_loops_list_hides_terminal_states_by_default() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(None)?;
     let temp_path = temp_dir.path();
 
     // Given: Loops in both active and terminal states
@@ -289,7 +242,7 @@ fn test_loops_list_hides_terminal_states_by_default() -> Result<()> {
 
 #[test]
 fn test_loops_list_all_shows_terminal_states() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(None)?;
     let temp_path = temp_dir.path();
 
     // Given: A loop in terminal (merged) state
@@ -319,7 +272,7 @@ fn test_loops_list_all_shows_terminal_states() -> Result<()> {
 
 #[test]
 fn test_loops_list_shows_footer_hints() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(None)?;
     let temp_path = temp_dir.path();
 
     // Given: A loop in needs-review state
@@ -346,80 +299,58 @@ fn test_loops_list_shows_footer_hints() -> Result<()> {
 // 3. --exclusive Flag Tests for Merge-Ralph Spawns
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[test]
-fn test_spawn_merge_ralph_uses_exclusive_flag() -> Result<()> {
-    // This test verifies that process_pending_merges passes --exclusive to ralph run
-    // Per spec: "Auto-spawned merge loops use --exclusive to wait for the primary lock"
-    //
-    // We verify this by checking the spawn command construction in loop_runner.rs
-    // The implementation should include "--exclusive" in the args array
-    //
-    // Since we can't easily intercept the spawn call, we verify the source code
-    // contains the expected flag. This is a meta-test that ensures the implementation
-    // matches the spec.
-    let source = include_str!("../src/loop_runner.rs");
-
-    // Verify --exclusive is used in the merge-ralph spawn path
-    assert!(
-        source.contains(r#""--exclusive""#),
-        "loop_runner.rs should use --exclusive flag for merge-ralph spawns.\n\
-         Per spec: 'Auto-spawned merge loops use --exclusive to wait for the primary lock'"
-    );
-
-    Ok(())
-}
-
+#[cfg(unix)]
 #[test]
 fn test_manual_merge_uses_exclusive_flag() -> Result<()> {
-    // This test verifies that spawn_merge_ralph (used by `ralph loops merge`)
-    // also uses --exclusive flag
-    // Per spec: "Manual merge (ralph loops merge) uses --exclusive as well"
-    let source = include_str!("../src/loops.rs");
+    use std::os::unix::fs::PermissionsExt;
 
-    // Verify the spawn_merge_ralph helper function uses --exclusive
-    // The function should call `ralph run ... --exclusive ...`
+    let workspace = setup_workspace(None)?;
+    let dir = workspace.path();
+    ralph_core::MergeQueue::new(dir).enqueue("test-loop", "merge prompt")?;
+    let stub = dir.join("ralph");
+    fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\" > merge.args\n")?;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+    let output = common::ralph_command()
+        .args(["loops", "merge", "test-loop"])
+        .current_dir(dir)
+        .env(
+            "PATH",
+            std::env::join_paths([
+                dir,
+                std::path::Path::new("/usr/bin"),
+                std::path::Path::new("/bin"),
+            ])?,
+        )
+        .output()?;
     assert!(
-        source.contains(r#""--exclusive""#),
-        "loops.rs spawn_merge_ralph should use --exclusive flag.\n\
-         Per spec: 'Manual merge (ralph loops merge) uses --exclusive as well'\n\
-         The spawn_merge_ralph helper must pass --exclusive to ralph run."
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-
+    let args = fs::read_to_string(dir.join("merge.args"))?;
+    assert_eq!(args.lines().next(), Some("run"));
+    assert!(args.lines().any(|arg| arg == "--exclusive"), "{args}");
     Ok(())
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 4. Merge Commit Conventional Format Tests
-// ─────────────────────────────────────────────────────────────────────────────
+// On other platforms retain the structural guard where shell stubs cannot run.
+#[cfg(not(unix))]
+#[test]
+fn merge_spawns_use_exclusive_flag() {
+    for source in [
+        include_str!("../src/loop_runner.rs"),
+        include_str!("../src/loops.rs"),
+    ] {
+        assert!(source.contains(r#""--exclusive""#));
+    }
+}
 
 #[test]
-fn test_merge_commit_format_conventional() -> Result<()> {
-    // Per spec: "Use conventional commit format: merge(ralph): <summary> (loop <id>)"
-    //
-    // This test verifies the merge-loop preset or merge logic generates
-    // conventional commit messages.
-    //
-    // Check the merge-loop preset contains instructions for conventional commits
-    let preset_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("presets/merge-loop.yml");
-
-    if preset_path.exists() {
-        let content = fs::read_to_string(&preset_path)?;
-
-        // The preset should instruct the agent to use conventional commit format
-        assert!(
-            content.contains("merge(ralph)")
-                || content.contains("conventional")
-                || content.contains("commit format")
-                || content.contains("commit message"),
-            "merge-loop preset should specify conventional commit format.\n\
-             Per spec: 'merge(ralph): <summary> (loop <id>)'\n\
-             Preset content: {}",
-            &content[..content.len().min(500)]
-        );
-    }
-
-    Ok(())
+fn test_merge_preset_requires_explicit_conventional_commit() {
+    let preset = include_str!("../presets/merge-loop.yml");
+    assert!(preset.contains("merge(ralph): <summary> (loop <id>)"));
+    assert!(preset.contains("72 characters or fewer"));
+    assert!(preset.contains("git merge ralph/{loop_id} --no-ff -m"));
 }
 
 #[test]
@@ -451,29 +382,6 @@ fn test_merge_commit_subject_length_limit() -> Result<()> {
         commit_message.len(),
         commit_message
     );
-
-    Ok(())
-}
-
-#[test]
-fn test_merge_uses_no_ff_flag() -> Result<()> {
-    // Per spec: "Prefer `git merge ralph/<id> --no-ff -m <message>` so the message is explicit"
-    //
-    // Check the merge-loop preset instructs use of --no-ff
-    let preset_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("presets/merge-loop.yml");
-
-    if preset_path.exists() {
-        let content = fs::read_to_string(&preset_path)?;
-
-        assert!(
-            content.contains("--no-ff") || content.contains("no-ff"),
-            "merge-loop preset should specify --no-ff for merge.\n\
-             Per spec: 'Prefer git merge ralph/<id> --no-ff -m <message>'\n\
-             Preset content: {}",
-            &content[..content.len().min(500)]
-        );
-    }
 
     Ok(())
 }

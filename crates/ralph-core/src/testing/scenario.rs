@@ -91,47 +91,16 @@ mod tests {
     }
 
     #[test]
-    fn test_scenario_runner_executes() {
-        let backend = MockBackend::new(vec!["ok".into()]);
-        let runner = ScenarioRunner::new(backend);
-
-        let config = RalphConfig::default();
-        let scenario = Scenario::new("test", config).with_iterations(1);
-
-        let trace = runner.run(&scenario);
-        assert_eq!(trace.iterations, 1);
-    }
-
-    #[test]
-    fn test_mock_backend_simulates_hat_execution() {
-        // Demo: Simulate a hat execution with scripted response
-        let responses = vec![
-            r#"Building feature...
-<event topic="build.done">
-tests: pass
-lint: pass
-typecheck: pass
-audit: pass
-coverage: pass
-</event>"#
-                .to_string(),
-        ];
-
-        let backend = MockBackend::new(responses);
-
-        // Execute once
-        let output = backend.execute("You are the builder hat. Build feature X.");
-
-        // Verify response
-        assert!(output.contains("build.done"));
-        assert!(output.contains("tests: pass"));
-
-        // Verify execution was tracked
-        assert_eq!(backend.execution_count(), 1);
-        let executions = backend.executions();
-        assert_eq!(
-            executions[0].prompt,
-            "You are the builder hat. Build feature X."
-        );
+    fn runner_records_each_scripted_response_in_order() {
+        let backend = MockBackend::new(vec!["ok".into(), "done".into()]);
+        let scenario = Scenario::new("test", RalphConfig::default()).with_iterations(2);
+        let trace = ScenarioRunner::new(backend.clone()).run(&scenario);
+        let calls = backend.executions();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(trace.iterations, calls.len());
+        assert_eq!(calls[0].prompt, "Iteration 1");
+        assert_eq!(calls[0].response, "ok");
+        assert_eq!(calls[1].prompt, "Iteration 2");
+        assert_eq!(calls[1].response, "done");
     }
 }

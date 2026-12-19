@@ -1,7 +1,7 @@
 use crate::state::{TuiState, UpdateStatus};
 use ralph_core::truncate_with_ellipsis;
 use ratatui::{
-    style::{Color, Style},
+    style::Color,
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -35,6 +35,7 @@ const WIDTH_MINIMAL: u16 = 40; // Hide idle countdown
 /// to ensure critical information (iteration, mode) remains visible.
 pub fn render(state: &TuiState, width: u16) -> Paragraph<'static> {
     let mut left_spans = vec![];
+    let wide = width > WIDTH_COMPRESS;
 
     // Priority 1: Iteration counter or status indicator - ALWAYS shown
     if state.wave_view_active {
@@ -44,21 +45,12 @@ pub fn render(state: &TuiState, width: u16) -> Paragraph<'static> {
             .map(|w| w.total)
             .unwrap_or(0);
         let worker_display = format!("[worker {}/{}]", state.wave_view_index + 1, total);
-        left_spans.push(Span::styled(
-            worker_display,
-            Style::default().fg(Color::Magenta),
-        ));
+        left_spans.push(Span::styled(worker_display, Color::Magenta));
     } else if state.subprocess_error.is_some() {
-        left_spans.push(Span::styled(
-            "[ERROR]".to_string(),
-            Style::default().fg(Color::Red),
-        ));
+        left_spans.push(Span::styled("[ERROR]", Color::Red));
     } else if state.iterations.is_empty() && state.last_event.is_none() {
         // No events received yet — subprocess RPC connection not established
-        left_spans.push(Span::styled(
-            "[connecting]".to_string(),
-            Style::default().fg(Color::DarkGray),
-        ));
+        left_spans.push(Span::styled("[connecting]", Color::DarkGray));
     } else {
         // Uses TUI pagination state (current_view/total_iterations) not Ralph loop iteration
         let current = state
@@ -72,7 +64,7 @@ pub fn render(state: &TuiState, width: u16) -> Paragraph<'static> {
     }
 
     // Priority 4: Elapsed time (iteration or wave) - hidden at WIDTH_COMPRESS and below
-    if width > WIDTH_COMPRESS {
+    if wide {
         let elapsed = if let Some(ref wave) = state.wave_active {
             // Live wave timer replaces the iteration timer
             Some(wave.started_at.elapsed())
@@ -100,29 +92,21 @@ pub fn render(state: &TuiState, width: u16) -> Paragraph<'static> {
             .map(|d| d.to_string())
             .unwrap_or_else(|| state.get_pending_hat_display())
     };
-    let hat_with_backend = if let Some(backend) = state.current_iteration_backend()
-        && width > WIDTH_COMPRESS
-    {
-        format!("{hat_display} @{backend}")
-    } else {
-        hat_display.clone()
-    };
-    if width > WIDTH_COMPRESS {
-        // Full hat display: "🔨 Builder"
-        // When a wave is active, show the wave hat name instead and append [wave N/M]
-        if let Some(ref wave) = state.wave_active {
-            left_spans.push(Span::raw(format!("{} ", wave.hat_name)));
-            left_spans.push(Span::styled(
-                format!("[wave {}/{}]", wave.completed, wave.total),
-                Style::default().fg(Color::Magenta),
-            ));
-        } else {
-            left_spans.push(Span::raw(hat_with_backend));
-        }
-    } else {
-        // Compressed: emoji only (first character cluster)
+    if !wide {
         let emoji = hat_display.chars().next().unwrap_or('?');
         left_spans.push(Span::raw(emoji.to_string()));
+    } else if let Some(wave) = &state.wave_active {
+        left_spans.push(Span::raw(format!("{} ", wave.hat_name)));
+        left_spans.push(Span::styled(
+            format!("[wave {}/{}]", wave.completed, wave.total),
+            Color::Magenta,
+        ));
+    } else {
+        let label = match state.current_iteration_backend() {
+            Some(backend) => format!("{hat_display} @{backend}"),
+            None => hat_display,
+        };
+        left_spans.push(Span::raw(label));
     }
 
     // Priority 5: Idle countdown - hidden at WIDTH_MINIMAL and below
@@ -135,32 +119,17 @@ pub fn render(state: &TuiState, width: u16) -> Paragraph<'static> {
     // Priority 2: Mode indicator - ALWAYS shown (compressed at WIDTH_COMPRESS and below)
     // Shows [WAVE] in wave view, [LIVE] when following latest, [REVIEW] when viewing history
     left_spans.push(Span::raw(" | "));
-    let mode = if state.wave_view_active {
-        if width > WIDTH_COMPRESS {
-            Span::styled("[WAVE]", Style::default().fg(Color::Magenta))
-        } else {
-            Span::styled("W", Style::default().fg(Color::Magenta))
-        }
+    let (label, icon, color) = if state.wave_view_active {
+        ("[WAVE]", "W", Color::Magenta)
     } else if state.following_latest {
-        if width > WIDTH_COMPRESS {
-            Span::styled("[LIVE]", Style::default().fg(Color::Green))
-        } else {
-            Span::styled("▶", Style::default().fg(Color::Green))
-        }
-    } else if width > WIDTH_COMPRESS {
-        Span::styled("[REVIEW]", Style::default().fg(Color::Yellow))
+        ("[LIVE]", "▶", Color::Green)
     } else {
-        Span::styled("◀", Style::default().fg(Color::Yellow))
+        ("[REVIEW]", "◀", Color::Yellow)
     };
-    left_spans.push(mode);
-
-    // Priority 3: Scroll indicator - compressed at WIDTH_COMPRESS and below
+    left_spans.push(Span::styled(if wide { label } else { icon }, color));
     if state.in_scroll_mode {
-        if width > WIDTH_COMPRESS {
-            left_spans.push(Span::styled(" [SCROLL]", Style::default().fg(Color::Cyan)));
-        } else {
-            left_spans.push(Span::styled(" [S]", Style::default().fg(Color::Cyan)));
-        }
+        let scroll = if wide { " [SCROLL]" } else { " [S]" };
+        left_spans.push(Span::styled(scroll, Color::Cyan));
     }
 
     if let Some(branch) = state.current_branch()
@@ -171,31 +140,24 @@ pub fn render(state: &TuiState, width: u16) -> Paragraph<'static> {
 
         if available_width > prefix.len() + 3 {
             let branch = truncate_with_ellipsis(branch, available_width - prefix.len());
-            left_spans.push(Span::styled(
-                format!("{prefix}{branch}"),
-                Style::default().fg(Color::Cyan),
-            ));
+            left_spans.push(Span::styled(format!("{prefix}{branch}"), Color::Cyan));
         }
     }
 
     // Priority 6: Help hint - shown only at WIDTH_FULL (80+)
     let help_hint = " | ? help";
     if width >= WIDTH_FULL && spans_width(&left_spans) + help_hint.len() <= width as usize {
-        left_spans.push(Span::styled(
-            help_hint,
-            Style::default().fg(Color::DarkGray),
-        ));
+        left_spans.push(Span::styled(help_hint, Color::DarkGray));
     }
 
     let left_width = spans_width(&left_spans);
-    let mut spans = left_spans;
     if let Some(right_spans) = update_badge_spans(state, width, left_width) {
         let gap = width as usize - left_width - spans_width(&right_spans);
-        spans.push(Span::raw(" ".repeat(gap)));
-        spans.extend(right_spans);
+        left_spans.push(Span::raw(" ".repeat(gap)));
+        left_spans.extend(right_spans);
     }
 
-    let line = Line::from(spans);
+    let line = Line::from(left_spans);
     let block = Block::default().borders(Borders::BOTTOM);
     Paragraph::new(line).block(block)
 }
@@ -236,19 +198,13 @@ fn update_badge_spans(
     let badges = |update: &Option<String>, major: &Option<String>| {
         let mut spans = Vec::new();
         if let Some(label) = update {
-            spans.push(Span::styled(
-                label.clone(),
-                Style::default().fg(Color::Yellow),
-            ));
+            spans.push(Span::styled(label.clone(), Color::Yellow));
         }
         if let Some(label) = major {
             if !spans.is_empty() {
                 spans.push(Span::raw(" "));
             }
-            spans.push(Span::styled(
-                label.clone(),
-                Style::default().fg(Color::Magenta),
-            ));
+            spans.push(Span::styled(label.clone(), Color::Magenta));
         }
         spans
     };
@@ -265,9 +221,8 @@ fn update_badge_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::tests::{assert_hides, assert_shows, render_bar};
     use ralph_proto::{Event, HatId};
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
     use std::time::{Duration, Instant};
 
     fn render_to_string(state: &TuiState) -> String {
@@ -275,23 +230,7 @@ mod tests {
     }
 
     fn render_to_string_with_width(state: &TuiState, width: u16) -> String {
-        // Height of 2: 1 for content + 1 for bottom border
-        let backend = TestBackend::new(width, 2);
-        let mut terminal = Terminal::new(backend).unwrap();
-
-        terminal
-            .draw(|f| {
-                let widget = render(state, width);
-                f.render_widget(widget, f.area());
-            })
-            .unwrap();
-
-        let buffer = terminal.backend().buffer();
-        buffer
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>()
+        render_bar(render(state, width), width)
     }
 
     #[test]
@@ -304,11 +243,7 @@ mod tests {
         state.current_view = 2; // Viewing iteration 3
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("[iter 3/3]"),
-            "should show [iter 3/3], got: {}",
-            text
-        );
+        assert_shows(&text, "[iter 3/3]");
     }
 
     #[test]
@@ -321,11 +256,7 @@ mod tests {
         state.current_view = 0; // Viewing first iteration
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("[iter 1/3]"),
-            "should show [iter 1/3], got: {}",
-            text
-        );
+        assert_shows(&text, "[iter 1/3]");
     }
 
     #[test]
@@ -335,11 +266,7 @@ mod tests {
         state.start_new_iteration();
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("[iter 1/50]"),
-            "should show [iter 1/50], got: {}",
-            text
-        );
+        assert_shows(&text, "[iter 1/50]");
     }
 
     #[test]
@@ -356,7 +283,7 @@ mod tests {
         );
 
         let text = render_to_string(&state);
-        assert!(text.contains("04:32"), "should show 04:32, got: {}", text);
+        assert_shows(&text, "04:32");
     }
 
     #[test]
@@ -365,7 +292,7 @@ mod tests {
         state.pending_hat = Some((HatId::new("builder"), "🔨Builder".to_string()));
 
         let text = render_to_string(&state);
-        assert!(text.contains("Builder"), "should show hat, got: {}", text);
+        assert_shows(&text, "Builder");
     }
 
     #[test]
@@ -385,13 +312,9 @@ mod tests {
         state.current_view = 0; // Review first iteration
 
         let text = render_to_string(&state);
-        assert!(text.contains("Builder"), "should show hat, got: {}", text);
-        assert!(
-            text.contains("@claude"),
-            "should show backend, got: {}",
-            text
-        );
-        assert!(text.contains("02:05"), "should show 02:05, got: {}", text);
+        assert_shows(&text, "Builder");
+        assert_shows(&text, "@claude");
+        assert_shows(&text, "02:05");
     }
 
     #[test]
@@ -423,16 +346,8 @@ mod tests {
         state.following_latest = false;
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("Security"),
-            "should show iteration 1 hat, got: {}",
-            text
-        );
-        assert!(
-            !text.contains("Correctness"),
-            "should not show current hat while reviewing, got: {}",
-            text
-        );
+        assert_shows(&text, "Security");
+        assert_hides(&text, "Correctness");
     }
 
     #[test]
@@ -479,21 +394,9 @@ mod tests {
         let expected_time = format!("{mins:02}:{secs:02}");
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("@claude"),
-            "should show iteration backend, got: {}",
-            text
-        );
-        assert!(
-            text.contains(&expected_time),
-            "should show frozen elapsed time, got: {}",
-            text
-        );
-        assert!(
-            !text.contains("@kiro"),
-            "should not show current backend while reviewing, got: {}",
-            text
-        );
+        assert_shows(&text, "@claude");
+        assert_shows(&text, &expected_time);
+        assert_hides(&text, "@kiro");
     }
 
     #[test]
@@ -502,11 +405,7 @@ mod tests {
         state.idle_timeout_remaining = Some(Duration::from_secs(25));
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("idle: 25s"),
-            "should show idle countdown, got: {}",
-            text
-        );
+        assert_shows(&text, "idle: 25s");
     }
 
     #[test]
@@ -515,11 +414,7 @@ mod tests {
         state.idle_timeout_remaining = None;
 
         let text = render_to_string(&state);
-        assert!(
-            !text.contains("idle:"),
-            "should not show idle when None, got: {}",
-            text
-        );
+        assert_hides(&text, "idle:");
     }
 
     #[test]
@@ -528,11 +423,7 @@ mod tests {
         state.in_scroll_mode = true;
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("[SCROLL]"),
-            "should show scroll indicator, got: {}",
-            text
-        );
+        assert_shows(&text, "[SCROLL]");
     }
 
     #[test]
@@ -559,33 +450,13 @@ mod tests {
         let text = render_to_string(&state);
 
         // Verify all components present
-        assert!(
-            text.contains("[iter 3/10]"),
-            "missing iteration, got: {}",
-            text
-        );
-        assert!(
-            text.contains("04:32"),
-            "missing elapsed time, got: {}",
-            text
-        );
-        assert!(text.contains("Builder"), "missing hat, got: {}", text);
-        assert!(
-            text.contains("idle: 25s"),
-            "missing idle countdown, got: {}",
-            text
-        );
-        assert!(text.contains("[LIVE]"), "missing mode, got: {}", text);
-        assert!(
-            text.contains("[SCROLL]"),
-            "missing scroll indicator, got: {}",
-            text
-        );
-        assert!(
-            text.contains("? help"),
-            "missing help hint at width 80, got: {}",
-            text
-        );
+        assert_shows(&text, "[iter 3/10]");
+        assert_shows(&text, "04:32");
+        assert_shows(&text, "Builder");
+        assert_shows(&text, "idle: 25s");
+        assert_shows(&text, "[LIVE]");
+        assert_shows(&text, "[SCROLL]");
+        assert_shows(&text, "? help");
     }
 
     // =========================================================================
@@ -621,23 +492,11 @@ mod tests {
         let text = render_to_string_with_width(&state, 80);
 
         // Should contain help hint
-        assert!(
-            text.contains("? help"),
-            "help hint should be visible at 80 chars, got: {}",
-            text
-        );
+        assert_shows(&text, "? help");
 
         // Should still show all other components
-        assert!(
-            text.contains("[iter 3/10]"),
-            "iteration should be visible, got: {}",
-            text
-        );
-        assert!(
-            text.contains("[LIVE]"),
-            "mode should be visible, got: {}",
-            text
-        );
+        assert_shows(&text, "[iter 3/10]");
+        assert_shows(&text, "[LIVE]");
     }
 
     #[test]
@@ -647,23 +506,11 @@ mod tests {
         let text = render_to_string_with_width(&state, 65);
 
         // Should NOT contain help hint
-        assert!(
-            !text.contains("? help"),
-            "help hint should be hidden at 65 chars, got: {}",
-            text
-        );
+        assert_hides(&text, "? help");
 
         // Should still show core components
-        assert!(
-            text.contains("[iter 3/10]"),
-            "iteration should be visible, got: {}",
-            text
-        );
-        assert!(
-            text.contains("[LIVE]"),
-            "mode should be visible (not compressed), got: {}",
-            text
-        );
+        assert_shows(&text, "[iter 3/10]");
+        assert_shows(&text, "[LIVE]");
     }
 
     #[test]
@@ -674,30 +521,14 @@ mod tests {
 
         // Mode should be compressed: "[LIVE]" -> "▶"
         // Should have the icon but not "[LIVE]"
-        assert!(
-            text.contains('▶'),
-            "mode icon should be visible, got: {}",
-            text
-        );
-        assert!(
-            !text.contains("[LIVE]"),
-            "mode text '[LIVE]' should be hidden at 50 chars, got: {}",
-            text
-        );
+        assert_shows(&text, "▶");
+        assert_hides(&text, "[LIVE]");
 
         // Time should be hidden at 50 chars
-        assert!(
-            !text.contains("04:32"),
-            "elapsed time should be hidden at 50 chars, got: {}",
-            text
-        );
+        assert_hides(&text, "04:32");
 
         // Iteration should always be visible
-        assert!(
-            text.contains("[iter 3/10]"),
-            "iteration should be visible, got: {}",
-            text
-        );
+        assert_shows(&text, "[iter 3/10]");
     }
 
     #[test]
@@ -707,25 +538,13 @@ mod tests {
         let text = render_to_string_with_width(&state, 40);
 
         // Iteration (priority 1) always visible
-        assert!(
-            text.contains("[iter"),
-            "iteration should be visible at 40 chars, got: {}",
-            text
-        );
+        assert_shows(&text, "[iter");
 
         // Mode icon (priority 2) always visible
-        assert!(
-            text.contains('▶'),
-            "mode icon should be visible at 40 chars, got: {}",
-            text
-        );
+        assert_shows(&text, "▶");
 
         // Idle should be hidden (priority 5)
-        assert!(
-            !text.contains("idle"),
-            "idle should be hidden at 40 chars, got: {}",
-            text
-        );
+        assert_hides(&text, "idle");
     }
 
     #[test]
@@ -735,18 +554,10 @@ mod tests {
         let text = render_to_string_with_width(&state, 30);
 
         // Should at least show iteration
-        assert!(
-            text.contains("[iter"),
-            "iteration should be visible even at 30 chars, got: {}",
-            text
-        );
+        assert_shows(&text, "[iter");
 
         // Mode icon should be visible (critical)
-        assert!(
-            text.contains('▶'),
-            "mode icon should be visible even at 30 chars, got: {}",
-            text
-        );
+        assert_shows(&text, "▶");
     }
 
     #[test]
@@ -755,16 +566,8 @@ mod tests {
         state.set_current_branch(Some("feature/show-branch".to_string()));
 
         let text = render_to_string_with_width(&state, 80);
-        assert!(
-            text.contains("git:feature"),
-            "branch prefix should be visible on wide terminals, got: {}",
-            text
-        );
-        assert!(
-            text.contains("..."),
-            "long branch names should use an ellipsis, got: {}",
-            text
-        );
+        assert_shows(&text, "git:feature");
+        assert_shows(&text, "...");
     }
 
     #[test]
@@ -773,11 +576,7 @@ mod tests {
         state.set_current_branch(Some("main".to_string()));
 
         let text = render_to_string_with_width(&state, 50);
-        assert!(
-            !text.contains("git:main"),
-            "branch should be hidden on compact terminals, got: {}",
-            text
-        );
+        assert_hides(&text, "git:main");
     }
 
     // =========================================================================
@@ -795,11 +594,7 @@ mod tests {
         state.current_view = 2; // Viewing iteration 3
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("[iter 3/5]"),
-            "should show [iter 3/5] for current_view=2, total=5, got: {}",
-            text
-        );
+        assert_shows(&text, "[iter 3/5]");
     }
 
     #[test]
@@ -809,11 +604,7 @@ mod tests {
         state.start_new_iteration();
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("[iter 1/1]"),
-            "should show [iter 1/1] for single iteration, got: {}",
-            text
-        );
+        assert_shows(&text, "[iter 1/1]");
     }
 
     #[test]
@@ -824,11 +615,7 @@ mod tests {
         state.following_latest = true;
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("[LIVE]"),
-            "should show [LIVE] when following_latest=true, got: {}",
-            text
-        );
+        assert_shows(&text, "[LIVE]");
     }
 
     #[test]
@@ -841,11 +628,7 @@ mod tests {
         state.following_latest = false;
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("[REVIEW]"),
-            "should show [REVIEW] when following_latest=false, got: {}",
-            text
-        );
+        assert_shows(&text, "[REVIEW]");
     }
 
     #[test]
@@ -856,11 +639,7 @@ mod tests {
         state.pending_hat = Some((HatId::new("builder"), "🔨Builder".to_string()));
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("Builder"),
-            "should preserve hat display, got: {}",
-            text
-        );
+        assert_shows(&text, "Builder");
     }
 
     #[test]
@@ -875,11 +654,7 @@ mod tests {
         }
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("05:00"),
-            "should preserve elapsed time display, got: {}",
-            text
-        );
+        assert_shows(&text, "05:00");
     }
 
     #[test]
@@ -889,11 +664,7 @@ mod tests {
 
         let text = render_to_string(&state);
         // Before any events arrive, shows connecting state
-        assert!(
-            text.contains("[connecting]"),
-            "should show [connecting] when no events received, got: {}",
-            text
-        );
+        assert_shows(&text, "[connecting]");
     }
 
     #[test]
@@ -904,11 +675,7 @@ mod tests {
 
         let text = render_to_string(&state);
         // With events but no iteration buffers, falls back to iter counter
-        assert!(
-            text.contains("[iter 1/0]"),
-            "should show [iter 1/0] when events exist but no iterations, got: {}",
-            text
-        );
+        assert_shows(&text, "[iter 1/0]");
     }
 
     #[test]
@@ -918,11 +685,7 @@ mod tests {
         state.subprocess_error = Some("Subprocess exited before starting".to_string());
 
         let text = render_to_string(&state);
-        assert!(
-            text.contains("[ERROR]"),
-            "should show [ERROR] when subprocess died, got: {}",
-            text
-        );
+        assert_shows(&text, "[ERROR]");
     }
 
     #[test]
@@ -934,11 +697,7 @@ mod tests {
         };
 
         let text = render_to_string_with_width(&state, 80);
-        assert!(
-            text.contains("[update 2.8.0]"),
-            "should show full update badge at wide widths, got: {}",
-            text
-        );
+        assert_shows(&text, "[update 2.8.0]");
     }
 
     fn later_major(version: &str) -> crate::state::MajorRelease {
@@ -957,23 +716,11 @@ mod tests {
         state.new_major = Some(later_major("3.0.0"));
 
         let wide = render_to_string_with_width(&state, 120);
-        assert!(
-            wide.contains("[3.0.0 is out: breaking changes]"),
-            "should name the later major and its breaking changes, got: {}",
-            wide
-        );
-        assert!(
-            !wide.contains("[update"),
-            "a later major is not an update, got: {}",
-            wide
-        );
+        assert_shows(&wide, "[3.0.0 is out: breaking changes]");
+        assert_hides(&wide, "[update");
 
         let medium = render_to_string_with_width(&state, 70);
-        assert!(
-            medium.contains("[3.0.0: breaking]"),
-            "should keep the warning at medium widths, got: {}",
-            medium
-        );
+        assert_shows(&medium, "[3.0.0: breaking]");
     }
 
     #[test]
@@ -986,11 +733,7 @@ mod tests {
         state.new_major = Some(later_major("3.0.0"));
 
         let wide = render_to_string_with_width(&state, 140);
-        assert!(
-            wide.contains("[update 2.12.1] [3.0.0 is out: breaking changes]"),
-            "should show both badges when there is room, got: {}",
-            wide
-        );
+        assert_shows(&wide, "[update 2.12.1] [3.0.0 is out: breaking changes]");
 
         let narrow = render_to_string_with_width(&state, 50);
         assert!(
@@ -1009,16 +752,8 @@ mod tests {
         };
 
         let text = render_to_string_with_width(&state, 65);
-        assert!(
-            text.contains("[↑ 2.8.0]"),
-            "should show compact update badge at medium widths, got: {}",
-            text
-        );
-        assert!(
-            !text.contains("[update 2.8.0]"),
-            "should not show full badge at medium widths, got: {}",
-            text
-        );
+        assert_shows(&text, "[↑ 2.8.0]");
+        assert_hides(&text, "[update 2.8.0]");
     }
 
     #[test]
@@ -1030,16 +765,8 @@ mod tests {
         };
 
         let text = render_to_string_with_width(&state, 45);
-        assert!(
-            text.contains('↑'),
-            "should show icon-only update indicator on narrow widths, got: {}",
-            text
-        );
-        assert!(
-            !text.contains("2.8.0"),
-            "should hide version text on narrow widths, got: {}",
-            text
-        );
+        assert_shows(&text, "↑");
+        assert_hides(&text, "2.8.0");
     }
 
     #[test]
@@ -1088,16 +815,8 @@ mod tests {
         let text = render_to_string(&state);
 
         // Should show the NEW pending hat, not the old frozen one
-        assert!(
-            text.contains("Builder"),
-            "should show pending hat 'Builder' when iteration is finished, got: {}",
-            text
-        );
-        assert!(
-            !text.contains("Planner"),
-            "should NOT show stale frozen hat 'Planner' when iteration is finished, got: {}",
-            text
-        );
+        assert_shows(&text, "Builder");
+        assert_hides(&text, "Planner");
     }
 
     #[test]

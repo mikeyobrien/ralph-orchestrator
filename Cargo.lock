@@ -2842,6 +2842,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "tempfile",
  "thiserror 2.0.17",
  "tokio",
@@ -2930,7 +2931,6 @@ dependencies = [
 name = "ralph-tui"
 version = "2.13.0"
 dependencies = [
- "ansi-to-tui",
  "anyhow",
  "chrono",
  "crossterm 0.28.1",
@@ -2945,7 +2945,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "termimad",
  "tokio",
  "tokio-tungstenite 0.24.0",
  "tracing",
