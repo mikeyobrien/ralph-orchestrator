@@ -1,0 +1,5 @@
+# Risk-based QA for Code Assist Astra
+
+Approved amendment to v2-frontier. Keep the v2 engine unchanged. For bounded, reversible changes with clear acceptance tests, let Astra High complete related work in one turn. Neon High independently inspects scope, exercises the highest-risk behavior, checks mandatory project gates and records a short signoff with commands, outcomes, file hashes and residual risk. On success emit qa.signed then LOOP_COMPLETE in the same turn. No separate planning file, packet or finalizer for this path. Reopen only for concrete failures. No duplicate checks solely for formatting.
+
+Use full review when the user or project requires a packet or Astra finalization, or when scope, risk or evidence warrants it (security, data integrity, migrations, compatibility, broad changes or uncertain correctness). Preserve independent review, signed HTML, browser and print checks, and Astra Medium finalization there. Test both routes, early completion rejection, failure handling and a live lean run against the same behavior tests. Compare the different evidence requirements explicitly.
