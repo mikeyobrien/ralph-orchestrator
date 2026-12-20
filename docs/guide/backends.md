@@ -464,21 +464,36 @@ hats:
 
 ## Custom Backends
 
-For unsupported CLIs, use the custom backend:
+For a CLI without a built-in backend, set `cli.command` to the executable and
+put any subcommands or fixed options in `cli.args`. For example, the standalone
+[Rovo CLI](https://community.atlassian.com/forums/discussion/3315222/introducing-rovo-cli-beta)
+accepts a single instruction after `run`.
 
 ```yaml
 cli:
   backend: "custom"
-  custom_command: "my-ai-cli"
-  prompt_mode: "arg"  # or "stdin"
+  command: "rovo"
+  args: ["run"]
+  prompt_mode: "arg"
 ```
 
-**Prompt modes:**
+In `arg` mode, Ralph appends one positional argument after `args`, as in
+`rovo run "Explain this project"`. Set `prompt_flag` only if the CLI expects
+a flag before that argument.
 
-| Mode | How Prompt is Passed |
-|------|---------------------|
-| `arg` | `my-ai-cli -p "prompt"` |
-| `stdin` | `echo "prompt" \| my-ai-cli` |
+Ralph adds instructions to the task you supply. In `arg` mode, if the resulting
+prompt exceeds 7,000 bytes, Ralph normally writes it to a temporary file and
+passes an instruction to read that file. Check that your CLI can read it.
+
+| Prompt mode | Prompt flag | Example with `command: "my-ai-cli"` |
+|-------------|-------------|-----------------------------------|
+| `arg` | omitted | `my-ai-cli "prompt"` |
+| `arg` | `-p` | `my-ai-cli -p "prompt"` |
+| `stdin` | omitted | `my-ai-cli` with `prompt` on standard input |
+
+For prompts larger than 4,000 bytes in a non-interactive pseudo-terminal
+(PTY), Ralph converts `stdin` to `arg` mode and uses `-p` unless you set a
+different `prompt_flag`.
 
 ## Backend Comparison
 
