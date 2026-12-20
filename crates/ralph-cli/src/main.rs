@@ -1086,11 +1086,13 @@ fn init_logging(cli: &Cli) -> Option<DiagnosticsCollector> {
     };
 
     let filter = if cli.verbose { "debug" } else { "info" };
+    let use_ansi = cli.color.should_use_colors();
     if protocol {
         // Protocol messages own stdout.
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
+            .with_ansi(use_ansi)
             .init();
         return None;
     }
@@ -1118,7 +1120,11 @@ fn init_logging(cli: &Cli) -> Option<DiagnosticsCollector> {
         }
     } else {
         registry
-            .with(tracing_subscriber::fmt::layer())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .with_ansi(use_ansi),
+            )
             .with(trace)
             .init();
     }
