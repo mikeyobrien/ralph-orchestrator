@@ -94,6 +94,7 @@ ralph run [OPTIONS]
 | `--completion-promise <TEXT>` | Override completion trigger |
 | `--dry-run` | Show what would execute |
 | `--no-tui` | Disable TUI mode |
+| `--rpc` | Read JSON commands from stdin and write JSON Lines events to stdout |
 | `-a, --autonomous` | Force headless mode |
 | `--idle-timeout <SECS>` | TUI idle timeout |
 | `--exclusive` | Wait for primary loop slot |
@@ -102,6 +103,18 @@ ralph run [OPTIONS]
 | `--record-session <FILE>` | Record session JSONL |
 | `-q, --quiet` | Suppress streaming output |
 | `--continue` | Resume from existing state |
+
+In `--rpc` mode, the `loop_terminated` event reports the loop's `reason` and numeric `exit_code`.
+Older senders may omit `exit_code`. For `restart_requested`, the code describes the loop outcome
+even when the CLI handles the restart itself.
+
+| `exit_code` | `reason` |
+|-------------|----------|
+| 0 | `completed`, `cancelled` |
+| 1 | `consecutive_failures`, `loop_thrashing`, `loop_stale`, `validation_failure`, `stopped`, `workspace_gone` |
+| 2 | `max_iterations`, `max_script_runs`, `max_runtime`, `max_cost` |
+| 3 | `restart_requested` |
+| 130 | `interrupted` |
 
 ### ralph init
 
