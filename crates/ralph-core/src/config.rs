@@ -1574,7 +1574,7 @@ pub struct CliConfig {
     pub args: Vec<String>,
 
     /// Custom prompt flag for arg mode (for backend: "custom").
-    /// If None, defaults to "-p" for arg mode.
+    /// When omitted, the prompt follows `args` as a positional argument.
     #[serde(default)]
     pub prompt_flag: Option<String>,
 
