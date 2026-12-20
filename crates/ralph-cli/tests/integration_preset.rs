@@ -1,15 +1,51 @@
 //! Integration tests for preset import via the `-H` flag.
 //!
 //! Covers:
+//! - Config validation of all shipped YAML presets.
 //! - `-H <dir>` where the directory is a TOML multi-file preset (auto-detect).
 //! - `-H <name>` where `<name>` resolves via cwd-local `presets/`.
 //! - Error messaging when a preset name fails to resolve.
 
 mod common;
 
+use anyhow::Context;
+use ralph_core::RalphConfig;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
+
+#[test]
+fn shipped_yaml_presets_validate() -> anyhow::Result<()> {
+    fn validate_tree(dir: &Path) -> anyhow::Result<usize> {
+        let mut count = 0;
+        for entry in fs::read_dir(dir).with_context(|| dir.display().to_string())? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                count += validate_tree(&path)?;
+            } else if matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("yml" | "yaml")
+            ) {
+                RalphConfig::from_file(&path)
+                    .and_then(|config| config.validate())
+                    .with_context(|| path.display().to_string())?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(validate_tree(&manifest.join("presets"))? > 0);
+
+    // The published CLI crate contains only its own preset tree.
+    let workspace = manifest.join("../..");
+    if workspace.join("crates/ralph-cli/Cargo.toml").is_file() {
+        assert!(validate_tree(&workspace.join("presets"))? > 0);
+    }
+    Ok(())
+}
 
 const MIN_AUTOLOOPS_TOML: &str = r#"
 event_loop.max_iterations = 17
