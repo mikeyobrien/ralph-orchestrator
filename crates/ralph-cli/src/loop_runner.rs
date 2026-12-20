@@ -1902,8 +1902,18 @@ fn report_rpc_termination(
         let rpc_reason = match reason {
             TerminationReason::CompletionPromise => RpcReason::Completed,
             TerminationReason::MaxIterations => RpcReason::MaxIterations,
-            TerminationReason::Interrupted | TerminationReason::Stopped => RpcReason::Interrupted,
-            _ => RpcReason::Error,
+            TerminationReason::MaxScriptRuns => RpcReason::MaxScriptRuns,
+            TerminationReason::MaxRuntime => RpcReason::MaxRuntime,
+            TerminationReason::MaxCost => RpcReason::MaxCost,
+            TerminationReason::ConsecutiveFailures => RpcReason::ConsecutiveFailures,
+            TerminationReason::LoopThrashing => RpcReason::LoopThrashing,
+            TerminationReason::LoopStale => RpcReason::LoopStale,
+            TerminationReason::ValidationFailure => RpcReason::ValidationFailure,
+            TerminationReason::Stopped => RpcReason::Stopped,
+            TerminationReason::Interrupted => RpcReason::Interrupted,
+            TerminationReason::RestartRequested => RpcReason::RestartRequested,
+            TerminationReason::WorkspaceGone => RpcReason::WorkspaceGone,
+            TerminationReason::Cancelled => RpcReason::Cancelled,
         };
 
         let accumulated_cost = shared
@@ -1912,6 +1922,7 @@ fn report_rpc_termination(
 
         let terminate_event = RpcEvent::LoopTerminated {
             reason: rpc_reason,
+            exit_code: Some(reason.exit_code()),
             total_iterations: state.iteration,
             duration_ms: state.elapsed().as_millis() as u64,
             total_cost_usd: accumulated_cost,
@@ -5431,6 +5442,40 @@ mod tests {
     use std::ffi::OsStr;
     use std::sync::Arc;
     use std::sync::Mutex;
+
+    #[test]
+    fn test_report_rpc_termination_preserves_reason_and_exit_code() {
+        use super::TerminationReason::*;
+
+        let cases = [
+            (CompletionPromise, "completed", 0),
+            (MaxIterations, "max_iterations", 2),
+            (MaxScriptRuns, "max_script_runs", 2),
+            (MaxRuntime, "max_runtime", 2),
+            (MaxCost, "max_cost", 2),
+            (ConsecutiveFailures, "consecutive_failures", 1),
+            (LoopThrashing, "loop_thrashing", 1),
+            (LoopStale, "loop_stale", 1),
+            (ValidationFailure, "validation_failure", 1),
+            (Stopped, "stopped", 1),
+            (Interrupted, "interrupted", 130),
+            (RestartRequested, "restart_requested", 3),
+            (WorkspaceGone, "workspace_gone", 1),
+            (Cancelled, "cancelled", 0),
+        ];
+        let state = ralph_core::LoopState::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+
+        for (reason, expected_reason, expected_code) in cases {
+            report_rpc_termination(&reason, &state, None, Some(&tx));
+            let event = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
+            assert_eq!(event["type"], "loop_terminated", "{reason:?}");
+            assert_eq!(event["reason"], expected_reason, "{reason:?}");
+            assert_eq!(event["reason"], reason.as_str(), "{reason:?}");
+            assert_eq!(event["exit_code"], expected_code, "{reason:?}");
+            assert_eq!(event["exit_code"], reason.exit_code(), "{reason:?}");
+        }
+    }
 
     #[test]
     fn test_context_tokens_from_pty_result_uses_live_peak_without_cache_double_count() {
