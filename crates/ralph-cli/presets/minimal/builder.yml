@@ -12,6 +12,7 @@
 #   ralph run -c presets/minimal/builder.yml -p "Fix the login bug"
 
 event_loop:
+  starting_event: "build.task"
   completion_promise: "LOOP_COMPLETE"
   max_iterations: 50
   max_runtime_seconds: 7200            # 2 hours
@@ -32,7 +33,9 @@ hats:
   builder:
     name: "Builder"
     description: "Builds directly from the prompt. No planning phase."
-    triggers: ["task.start"]
+    triggers: ["build.task"]
     publishes: ["build.done", "build.blocked"]
     default_publishes: "build.done"
-    # No instructions - derived from pub/sub contract
+    instructions: |
+      Implement the task directly and verify the change.
+      Emit `build.done` once verified, or `build.blocked` with the reason you cannot finish.
