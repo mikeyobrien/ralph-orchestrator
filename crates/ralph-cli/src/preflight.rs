@@ -289,17 +289,12 @@ async fn load_core_value(
     {
         match source {
             ConfigSource::File(path) => {
-                if path.exists() {
-                    let label = path.display().to_string();
-                    let content = std::fs::read_to_string(path)
-                        .with_context(|| format!("Failed to load config from {}", label))?;
-                    let mut value = config_resolution::parse_yaml_value(&content, &label)?;
-                    resolve_hat_imports_in_config_value(&mut value, source_base_dir(path), &label)?;
-                    (Some(value), label, false)
-                } else {
-                    warn!("Config file {:?} not found, using defaults", path);
-                    (None, path.display().to_string(), false)
-                }
+                let label = path.display().to_string();
+                let content = std::fs::read_to_string(path)
+                    .with_context(|| format!("Failed to load config from {}", label))?;
+                let mut value = config_resolution::parse_yaml_value(&content, &label)?;
+                resolve_hat_imports_in_config_value(&mut value, source_base_dir(path), &label)?;
+                (Some(value), label, false)
             }
             ConfigSource::Builtin(name) => {
                 anyhow::bail!(
