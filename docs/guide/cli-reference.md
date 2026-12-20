@@ -93,8 +93,8 @@ ralph run [OPTIONS]
 | `--max-iterations <N>` | Override max iterations |
 | `--completion-promise <TEXT>` | Override completion trigger |
 | `--dry-run` | Show what would execute |
-| `--no-tui` | Disable TUI mode |
-| `-a, --autonomous` | Force headless mode |
+| `--no-tui` | Disable the TUI without changing the configured mode. Add `--autonomous` to force non-interactive mode. |
+| `-a, --autonomous` | Force non-interactive mode and disable the TUI. You can also pass `--no-tui`, but it is redundant. |
 | `--idle-timeout <SECS>` | TUI idle timeout |
 | `--exclusive` | Wait for primary loop slot |
 | `--no-auto-merge` | Skip automatic merge after worktree loops complete |

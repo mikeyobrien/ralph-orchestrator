@@ -780,13 +780,14 @@ struct RunArgs {
     // ─────────────────────────────────────────────────────────────────────────
     // Execution Mode Options
     // ─────────────────────────────────────────────────────────────────────────
-    /// Disable TUI observation mode (TUI is enabled by default)
-    #[arg(long, conflicts_with = "autonomous")]
+    /// Disable the TUI without changing the configured mode.
+    /// Add --autonomous to force non-interactive mode.
+    #[arg(long)]
     no_tui: bool,
 
-    /// Force autonomous mode (headless, non-interactive).
-    /// Overrides default_mode from config.
-    #[arg(short, long, conflicts_with = "no_tui", conflicts_with = "rpc")]
+    /// Force headless, non-interactive mode regardless of default_mode.
+    /// This implies --no-tui.
+    #[arg(short, long, conflicts_with = "rpc")]
     autonomous: bool,
 
     /// Run in RPC mode with JSON-lines protocol on stdin/stdout.
@@ -2794,6 +2795,42 @@ mod tests {
             HatsSource::PresetDir(path) => assert_eq!(path, tmp.path().to_path_buf()),
             other => panic!("PresetDir label didn't round-trip: got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_run_accepts_autonomous_with_no_tui() {
+        for flag in ["-a", "--autonomous"] {
+            for [first, second] in [[flag, "--no-tui"], ["--no-tui", flag]] {
+                let cli = Cli::try_parse_from(["ralph", "run", first, second, "-p", "x"])
+                    .expect("autonomous mode accepts --no-tui");
+                let Some(Commands::Run(args)) = cli.command else {
+                    panic!("expected run command");
+                };
+                assert!(args.autonomous && args.no_tui);
+            }
+        }
+    }
+
+    #[test]
+    fn test_run_rejects_conflicting_ui_flags() {
+        for flags in [
+            &["--rpc", "-a"][..],
+            &["--rpc", "--no-tui"],
+            &["--rpc", "-a", "--no-tui"],
+            &["--legacy-tui", "--no-tui"],
+        ] {
+            let err = Cli::try_parse_from(["ralph", "run"].iter().chain(flags)).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn test_run_help_explains_autonomous_and_no_tui() {
+        let err = Cli::try_parse_from(["ralph", "run", "--help"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = err.to_string();
+        assert!(help.contains("Add --autonomous"));
+        assert!(help.contains("implies --no-tui"));
     }
 
     #[test]
