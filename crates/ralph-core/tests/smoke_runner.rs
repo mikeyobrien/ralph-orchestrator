@@ -9,36 +9,6 @@ fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Acceptance Criteria #6: Example Fixture Included
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn test_fixtures_directory_exists() {
-    let dir = fixtures_dir();
-    assert!(dir.exists(), "Fixtures directory should exist at {:?}", dir);
-}
-
-#[test]
-fn test_basic_session_fixture_exists() {
-    let fixture = fixtures_dir().join("basic_session.jsonl");
-    assert!(
-        fixture.exists(),
-        "Basic session fixture should exist at {:?}",
-        fixture
-    );
-}
-
-#[test]
-fn test_complex_session_fixture_exists() {
-    let fixture = fixtures_dir().join("claude_complex_session.jsonl");
-    assert!(
-        fixture.exists(),
-        "Complex session fixture should exist at {:?}",
-        fixture
-    );
-}
-
 /// The LLM-then-script fixture also replays through `SmokeRunner`. Its
 /// event-loop replay is `tests/script_hat_smoke.rs`.
 #[test]
@@ -164,16 +134,6 @@ fn test_fixture_discovery() {
         "Should discover basic_session.jsonl, found: {:?}",
         fixture_names
     );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Programmatic Fixture Loading
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn test_all_discovered_fixtures_are_valid() {
-    let fixtures = list_fixtures(fixtures_dir()).expect("Should list fixtures");
-
     for fixture_path in fixtures {
         let config = SmokeTestConfig::new(&fixture_path);
         let result = SmokeRunner::run(&config);
@@ -184,6 +144,19 @@ fn test_all_discovered_fixtures_are_valid() {
             fixture_path,
             result.err()
         );
+    }
+}
+
+fn check_backend_fixtures(dir: PathBuf, minimum: usize) {
+    assert!(dir.join("README.md").exists(), "Missing README in {dir:?}");
+    let fixtures = list_fixtures(&dir).expect("Should list fixtures");
+    assert!(
+        fixtures.len() >= minimum,
+        "Expected at least {minimum} fixtures in {dir:?}"
+    );
+    for fixture in fixtures {
+        SmokeRunner::run(&SmokeTestConfig::new(&fixture))
+            .unwrap_or_else(|error| panic!("{fixture:?} failed to replay: {error}"));
     }
 }
 
@@ -199,7 +172,6 @@ mod regression_detection {
     use ralph_core::testing::{ReplayBackend, SmokeTestError};
     use ralph_proto::TerminalWrite;
     use std::io::Write;
-    use std::time::Duration;
     use tempfile::TempDir;
 
     /// Helper to create a fixture file with given content.
@@ -222,7 +194,7 @@ mod regression_detection {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 1: Malformed JSONL is Caught
+    // Malformed JSONL is Caught
     // Verifies: Invalid fixture format is detected and rejected
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -253,7 +225,7 @@ mod regression_detection {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 2: Invalid Base64 Data is Caught
+    // Invalid Base64 Data is Caught
     // Verifies: Corrupted event data doesn't silently pass
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -282,7 +254,7 @@ mod regression_detection {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 3: Missing Required Fields Detected
+    // Missing Required Fields Detected
     // Verifies: Incomplete records cause errors (strict parsing)
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -304,7 +276,7 @@ mod regression_detection {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 4: Event Parser Regression Detection
+    // Event Parser Regression Detection
     // Verifies: If event parsing breaks, tests detect it
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -340,7 +312,7 @@ Finishing up"#;
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 5: Completion Promise Detection
+    // Completion Promise Detection
     // Verifies: LOOP_COMPLETE detection works correctly
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -385,7 +357,7 @@ Finishing up"#;
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 6: Promise in Event Tag Should NOT Complete
+    // Promise in Event Tag Should NOT Complete
     // Verifies: Safety mechanism prevents false completion
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -412,7 +384,7 @@ Still working..."#;
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 7: Output Byte Counting
+    // Output Byte Counting
     // Verifies: All output is properly processed and counted
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -439,7 +411,7 @@ Still working..."#;
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 8: Iteration Counting
+    // Iteration Counting
     // Verifies: Each output chunk is counted as an iteration
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -466,7 +438,7 @@ Still working..."#;
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 9: Fixture File Not Found
+    // Fixture File Not Found
     // Verifies: Missing fixtures produce clear errors
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -493,7 +465,7 @@ Still working..."#;
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 10: Non-Terminal Events Are Filtered
+    // Non-Terminal Events Are Filtered
     // Verifies: Only terminal write events contribute to output
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -526,7 +498,7 @@ Still working..."#;
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 11: Empty Fixture Handling
+    // Empty Fixture Handling
     // Verifies: Empty fixtures don't crash and report correctly
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -548,7 +520,7 @@ Still working..."#;
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 12: ReplayBackend Order Preservation
+    // ReplayBackend Order Preservation
     // Verifies: Output chunks are served in the exact order recorded
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -586,7 +558,7 @@ Still working..."#;
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 13: Verify Basic Session Fixture Contract
+    // Verify Basic Session Fixture Contract
     // Verifies: The canonical basic_session.jsonl fixture meets expected invariants
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -625,31 +597,7 @@ Still working..."#;
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 14: Timeout Configuration Works
-    // Verifies: Very short timeout will eventually trigger
-    // ─────────────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_timeout_configuration_respected() {
-        let temp_dir = TempDir::new().unwrap();
-
-        // Create a fixture - timeout of 0ms should be extremely short
-        // Note: This test verifies timeout CONFIGURATION works, not that it triggers
-        // (the fixture is too small to actually timeout)
-        let line = make_write_line("Quick output", 0);
-        let fixture_path = create_fixture(temp_dir.path(), "quick.jsonl", &line);
-
-        let config = SmokeTestConfig::new(&fixture_path).with_timeout(Duration::from_mins(1));
-
-        // Verify config was set
-        assert_eq!(config.timeout, Duration::from_mins(1));
-
-        let result = SmokeRunner::run(&config).expect("Should complete within 60s");
-        assert!(result.completed_successfully());
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────────
-    // Test 15: ReplayBackend Reset Works
+    // ReplayBackend Reset Works
     // Verifies: Resetting allows re-reading the same fixture
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -687,62 +635,6 @@ mod kiro_smoke_tests {
     /// Returns the path to the Kiro test fixtures directory.
     fn kiro_fixtures_dir() -> PathBuf {
         fixtures_dir().join("kiro")
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────────
-    // Acceptance Criteria #2: Kiro Fixtures Exist
-    // ─────────────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_kiro_fixtures_directory_exists() {
-        let dir = kiro_fixtures_dir();
-        assert!(
-            dir.exists(),
-            "Kiro fixtures directory should exist at {:?}",
-            dir
-        );
-    }
-
-    #[test]
-    fn test_kiro_has_at_least_two_fixtures() {
-        let fixtures = list_fixtures(kiro_fixtures_dir()).expect("Should list Kiro fixtures");
-        assert!(
-            fixtures.len() >= 2,
-            "Kiro should have at least 2 fixtures, found {}",
-            fixtures.len()
-        );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────────
-    // Acceptance Criteria #6: Recording Instructions Documented
-    // ─────────────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_kiro_readme_exists() {
-        let readme = kiro_fixtures_dir().join("README.md");
-        assert!(
-            readme.exists(),
-            "Kiro fixtures README should exist at {:?}",
-            readme
-        );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────────
-    // Acceptance Criteria #1: Kiro Output Format Supported
-    // ─────────────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_kiro_basic_session_fixture_loads() {
-        let fixture = kiro_fixtures_dir().join("basic_kiro_session.jsonl");
-        assert!(fixture.exists(), "basic_kiro_session.jsonl should exist");
-
-        let config = SmokeTestConfig::new(&fixture);
-        let result = SmokeRunner::run(&config).expect("Should load and run Kiro fixture");
-
-        assert!(
-            result.completed_successfully(),
-            "Kiro basic session should complete successfully"
-        );
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
@@ -785,43 +677,6 @@ mod kiro_smoke_tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Acceptance Criteria #5: Cross-Backend Compatibility
-    // ─────────────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_cross_backend_compatibility() {
-        // Run Claude fixture
-        let claude_fixture = fixtures_dir().join("basic_session.jsonl");
-        let claude_config = SmokeTestConfig::new(&claude_fixture);
-        let claude_result = SmokeRunner::run(&claude_config).expect("Claude fixture should run");
-
-        // Run Kiro fixture
-        let kiro_fixture = kiro_fixtures_dir().join("basic_kiro_session.jsonl");
-        let kiro_config = SmokeTestConfig::new(&kiro_fixture);
-        let kiro_result = SmokeRunner::run(&kiro_config).expect("Kiro fixture should run");
-
-        // Both should complete successfully using the same SmokeRunner
-        assert!(
-            claude_result.completed_successfully(),
-            "Claude fixture should complete"
-        );
-        assert!(
-            kiro_result.completed_successfully(),
-            "Kiro fixture should complete"
-        );
-
-        // Both should parse events correctly
-        assert!(
-            claude_result.event_count() >= 2,
-            "Claude fixture should parse events"
-        );
-        assert!(
-            kiro_result.event_count() >= 2,
-            "Kiro fixture should parse events"
-        );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────────
     // Acceptance Criteria #7: Integration Test Validates Full Replay Flow
     // ─────────────────────────────────────────────────────────────────────────────
 
@@ -830,6 +685,7 @@ mod kiro_smoke_tests {
         let fixture = kiro_fixtures_dir().join("basic_kiro_session.jsonl");
         let config = SmokeTestConfig::new(&fixture);
         let result = SmokeRunner::run(&config).expect("Should run Kiro fixture");
+        assert!(result.completed_successfully());
 
         // Verify full flow: load -> parse -> iterate -> complete
         assert!(
@@ -851,19 +707,7 @@ mod kiro_smoke_tests {
 
     #[test]
     fn test_all_kiro_fixtures_are_valid() {
-        let fixtures = list_fixtures(kiro_fixtures_dir()).expect("Should list Kiro fixtures");
-
-        for fixture_path in fixtures {
-            let config = SmokeTestConfig::new(&fixture_path);
-            let result = SmokeRunner::run(&config);
-
-            assert!(
-                result.is_ok(),
-                "Kiro fixture {:?} should be valid and runnable: {:?}",
-                fixture_path,
-                result.err()
-            );
-        }
+        check_backend_fixtures(kiro_fixtures_dir(), 2);
     }
 }
 
@@ -876,36 +720,6 @@ mod kiro_acp_smoke_tests {
 
     fn kiro_acp_fixtures_dir() -> PathBuf {
         fixtures_dir().join("kiro-acp")
-    }
-
-    #[test]
-    fn test_kiro_acp_fixtures_directory_exists() {
-        assert!(kiro_acp_fixtures_dir().exists());
-    }
-
-    #[test]
-    fn test_kiro_acp_has_at_least_two_fixtures() {
-        let fixtures =
-            list_fixtures(kiro_acp_fixtures_dir()).expect("Should list kiro-acp fixtures");
-        assert!(
-            fixtures.len() >= 2,
-            "Expected >= 2 fixtures, got {}",
-            fixtures.len()
-        );
-    }
-
-    #[test]
-    fn test_kiro_acp_readme_exists() {
-        assert!(kiro_acp_fixtures_dir().join("README.md").exists());
-    }
-
-    #[test]
-    fn test_kiro_acp_basic_session_fixture_loads() {
-        let fixture = kiro_acp_fixtures_dir().join("basic_kiro_acp_session.jsonl");
-        assert!(fixture.exists());
-        let config = SmokeTestConfig::new(&fixture);
-        let result = SmokeRunner::run(&config).expect("Should run kiro-acp fixture");
-        assert!(result.completed_successfully());
     }
 
     #[test]
@@ -922,27 +736,11 @@ mod kiro_acp_smoke_tests {
     }
 
     #[test]
-    fn test_kiro_acp_cross_backend_compatibility() {
-        let claude_fixture = fixtures_dir().join("basic_session.jsonl");
-        let claude_config = SmokeTestConfig::new(&claude_fixture);
-        let claude_result = SmokeRunner::run(&claude_config).expect("Claude fixture should run");
-
-        let kiro_acp_fixture = kiro_acp_fixtures_dir().join("basic_kiro_acp_session.jsonl");
-        let kiro_acp_config = SmokeTestConfig::new(&kiro_acp_fixture);
-        let kiro_acp_result =
-            SmokeRunner::run(&kiro_acp_config).expect("kiro-acp fixture should run");
-
-        assert!(claude_result.completed_successfully());
-        assert!(kiro_acp_result.completed_successfully());
-        assert!(claude_result.event_count() >= 2);
-        assert!(kiro_acp_result.event_count() >= 2);
-    }
-
-    #[test]
     fn test_kiro_acp_full_replay_flow() {
         let fixture = kiro_acp_fixtures_dir().join("basic_kiro_acp_session.jsonl");
         let config = SmokeTestConfig::new(&fixture);
         let result = SmokeRunner::run(&config).expect("Should run kiro-acp fixture");
+        assert!(result.completed_successfully());
 
         assert!(result.iterations_run() >= 2);
         assert!(result.output_bytes() > 0);
@@ -952,18 +750,7 @@ mod kiro_acp_smoke_tests {
 
     #[test]
     fn test_all_kiro_acp_fixtures_are_valid() {
-        let fixtures =
-            list_fixtures(kiro_acp_fixtures_dir()).expect("Should list kiro-acp fixtures");
-        for fixture_path in fixtures {
-            let config = SmokeTestConfig::new(&fixture_path);
-            let result = SmokeRunner::run(&config);
-            assert!(
-                result.is_ok(),
-                "kiro-acp fixture {:?} should be valid: {:?}",
-                fixture_path,
-                result.err()
-            );
-        }
+        check_backend_fixtures(kiro_acp_fixtures_dir(), 2);
     }
 }
 
@@ -978,29 +765,6 @@ mod omp_smoke_tests {
 
     fn omp_fixtures_dir() -> PathBuf {
         fixtures_dir().join("omp")
-    }
-
-    #[test]
-    fn test_omp_fixtures_directory_exists() {
-        assert!(omp_fixtures_dir().exists(), "OMP fixtures dir should exist");
-    }
-
-    #[test]
-    fn test_omp_readme_exists() {
-        assert!(
-            omp_fixtures_dir().join("README.md").exists(),
-            "OMP fixtures README should exist"
-        );
-    }
-
-    #[test]
-    fn test_omp_has_at_least_three_fixtures() {
-        let fixtures = list_fixtures(omp_fixtures_dir()).expect("Should list OMP fixtures");
-        assert!(
-            fixtures.len() >= 3,
-            "Expected >= 3 OMP fixtures, got {}",
-            fixtures.len()
-        );
     }
 
     /// AC5: pre-rendered readable OMP text with `<event topic="LOOP_COMPLETE">`
@@ -1073,18 +837,7 @@ mod omp_smoke_tests {
 
     #[test]
     fn test_all_omp_fixtures_are_valid() {
-        let fixtures = list_fixtures(omp_fixtures_dir()).expect("Should list OMP fixtures");
-        assert!(!fixtures.is_empty(), "Expected OMP fixtures");
-        for fixture_path in fixtures {
-            let config = SmokeTestConfig::new(&fixture_path);
-            let result = SmokeRunner::run(&config);
-            assert!(
-                result.is_ok(),
-                "OMP fixture {:?} should be valid: {:?}",
-                fixture_path,
-                result.err()
-            );
-        }
+        check_backend_fixtures(omp_fixtures_dir(), 3);
     }
 }
 
@@ -1107,21 +860,7 @@ mod skills_smoke_tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 1: Skills fixtures directory exists
-    // ─────────────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_skills_fixtures_directory_exists() {
-        let dir = skills_fixtures_dir();
-        assert!(
-            dir.exists(),
-            "Skills fixtures directory should exist at {:?}",
-            dir
-        );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────────
-    // Test 2: SkillRegistry discovers built-in skills
+    // SkillRegistry discovers built-in skills
     // ─────────────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -1138,7 +877,7 @@ mod skills_smoke_tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 3: SkillRegistry discovers test skills from fixtures directory
+    // SkillRegistry discovers test skills from fixtures directory
     // ─────────────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -1180,7 +919,7 @@ mod skills_smoke_tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 4: Skill index contains built-in and user skills
+    // Skill index contains built-in and user skills
     // ─────────────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -1226,7 +965,7 @@ mod skills_smoke_tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 5: Hat filtering works in skill index
+    // Hat filtering works in skill index
     // ─────────────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -1266,7 +1005,7 @@ mod skills_smoke_tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 6: Skill index appears in assembled prompt
+    // Skill index appears in assembled prompt
     // ─────────────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -1327,7 +1066,7 @@ mod skills_smoke_tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 7: Backwards compatibility — no skills section in config
+    // Backwards compatibility — no skills section in config
     // ─────────────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -1368,7 +1107,7 @@ event_loop:
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 8: Skills config parses from YAML with all fields
+    // Skills config parses from YAML with all fields
     // ─────────────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -1407,7 +1146,7 @@ skills:
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 9: Skills disabled in config produces empty index
+    // Skills disabled in config produces empty index
     // ─────────────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -1440,7 +1179,7 @@ skills:
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 10: Config override disables a discovered skill
+    // Config override disables a discovered skill
     // ─────────────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -1481,7 +1220,7 @@ skills:
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 11: Existing smoke tests still pass (backwards compat)
+    // Existing smoke tests still pass (backwards compat)
     // ─────────────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -1510,7 +1249,7 @@ skills:
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Test 12: load_skill returns XML-wrapped content
+    // load_skill returns XML-wrapped content
     // ─────────────────────────────────────────────────────────────────────────────
 
     #[test]

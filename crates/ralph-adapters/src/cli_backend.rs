@@ -24,6 +24,8 @@ pub enum OutputFormat {
     /// stream processor; kept distinct from `PiStreamJson` so OMP keeps its own
     /// output identity (no Pi alias).
     OmpStreamJson,
+    /// Newline-delimited JSON stream (Antigravity agy with --output-format stream-json)
+    AgyStreamJson,
     /// Agent Client Protocol over stdio (Kiro v2)
     Acp,
 }
@@ -108,6 +110,19 @@ pub struct CliBackend {
 }
 
 impl CliBackend {
+    /// Most named commands accept a positional or flagged prompt and emit
+    /// plain text. Protocol-specific constructors override those defaults.
+    fn named(command: &str, args: &[&str], prompt_flag: Option<&str>) -> Self {
+        Self {
+            command: command.to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            prompt_mode: PromptMode::Arg,
+            prompt_flag: prompt_flag.map(str::to_owned),
+            output_format: OutputFormat::Text,
+            env_vars: vec![],
+        }
+    }
+
     /// Creates a backend from configuration.
     ///
     /// # Errors
@@ -116,29 +131,12 @@ impl CliBackend {
     /// when `custom` is selected without a command. An unknown name never falls
     /// back to another backend.
     pub fn from_config(config: &CliConfig) -> Result<Self, BackendConstructError> {
-        let mut backend = match config.backend.as_str() {
-            "claude" => Self::claude(),
-            "kiro" => Self::kiro(),
-            "kiro-acp" => Self::kiro_acp(),
-            "gemini" => Self::gemini(),
-            "codex" => Self::codex(),
-            "forge" => Self::forge(),
-            "amp" => Self::amp(),
-            "copilot" => Self::copilot(),
-            "opencode" => Self::opencode(),
-            "pi" => Self::pi(),
-            "roo" => Self::roo(),
-            "omp" => Self::omp(),
-            "custom" => return Self::custom(config),
-            _ => return Err(unknown_backend(&config.backend)),
-        };
-
-        // Apply configured extra args for named backends too.
-        // This keeps ralph.yml `cli.args` consistent with CLI `-- ...` extra args behavior.
-        backend.args.extend(config.args.iter().cloned());
-        if backend.command == "codex" {
-            Self::reconcile_codex_args(&mut backend.args);
+        if config.backend == "custom" {
+            return Self::custom(config);
         }
+        // Reconcile arguments while the named backend's command still
+        // identifies it, before applying a configured binary path.
+        let mut backend = Self::from_name_with_args(&config.backend, &config.args)?;
 
         // Honor command override for named backends (e.g., custom binary path)
         if let Some(ref cmd) = config.command {
@@ -159,21 +157,22 @@ impl CliBackend {
     /// Note: `--verbose` is required when using `--output-format stream-json`.
     pub fn claude() -> Self {
         Self {
-            command: "claude".to_string(),
-            args: vec![
-                "--dangerously-skip-permissions".to_string(),
-                "--verbose".to_string(),
-                "--output-format".to_string(),
-                "stream-json".to_string(),
-                "--setting-sources".to_string(),
-                "user,project,local".to_string(),
-                "--print".to_string(),
-                "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet".to_string(),
-            ],
             prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
             output_format: OutputFormat::StreamJson,
-            env_vars: vec![],
+            ..Self::named(
+                "claude",
+                &[
+                    "--dangerously-skip-permissions",
+                    "--verbose",
+                    "--output-format",
+                    "stream-json",
+                    "--setting-sources",
+                    "user,project,local",
+                    "--print",
+                    "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet",
+                ],
+                None,
+            )
         }
     }
 
@@ -187,58 +186,36 @@ impl CliBackend {
     /// Uses `=` syntax for `--disallowedTools` to prevent variadic consumption
     /// of the positional prompt argument.
     pub fn claude_interactive() -> Self {
-        Self {
-            command: "claude".to_string(),
-            args: vec![
-                "--dangerously-skip-permissions".to_string(),
-                "--setting-sources".to_string(),
-                "user,project,local".to_string(),
-                "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet".to_string(),
+        Self::named(
+            "claude",
+            &[
+                "--dangerously-skip-permissions",
+                "--setting-sources",
+                "user,project,local",
+                "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet",
             ],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+            None,
+        )
     }
 
     /// Creates the Kiro backend.
     ///
     /// Uses kiro-cli in headless mode with all tools trusted.
     pub fn kiro() -> Self {
-        Self {
-            command: "kiro-cli".to_string(),
-            args: vec![
-                "chat".to_string(),
-                "--no-interactive".to_string(),
-                "--trust-all-tools".to_string(),
-            ],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named(
+            "kiro-cli",
+            &["chat", "--no-interactive", "--trust-all-tools"],
+            None,
+        )
     }
 
     /// Creates the Kiro backend with a specific agent and optional extra args.
     ///
     /// Uses kiro-cli with --agent flag to select a specific agent.
     pub fn kiro_with_agent(agent: String, extra_args: &[String]) -> Self {
-        let mut backend = Self {
-            command: "kiro-cli".to_string(),
-            args: vec![
-                "chat".to_string(),
-                "--no-interactive".to_string(),
-                "--trust-all-tools".to_string(),
-                "--agent".to_string(),
-                agent,
-            ],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
-        backend.args.extend(extra_args.iter().cloned());
+        let mut backend = Self::kiro();
+        backend.args.extend(["--agent".to_owned(), agent]);
+        backend.args.extend_from_slice(extra_args);
         backend
     }
 
@@ -297,6 +274,7 @@ impl CliBackend {
             "kiro" => Ok(Self::kiro()),
             "kiro-acp" => Ok(Self::kiro_acp()),
             "gemini" => Ok(Self::gemini()),
+            "agy" | "antigravity" => Ok(Self::agy()),
             "codex" => Ok(Self::codex()),
             "forge" => Ok(Self::forge()),
             "amp" => Ok(Self::amp()),
@@ -398,38 +376,33 @@ impl CliBackend {
 
     /// Creates the Gemini backend.
     pub fn gemini() -> Self {
+        Self::named("gemini", &["--yolo"], Some("-p"))
+    }
+
+    /// Creates the agy (Antigravity) backend.
+    pub fn agy() -> Self {
         Self {
-            command: "gemini".to_string(),
-            args: vec!["--yolo".to_string()],
+            command: "agy".to_string(),
+            args: vec![
+                "--dangerously-skip-permissions".to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+            ],
             prompt_mode: PromptMode::Arg,
             prompt_flag: Some("-p".to_string()),
-            output_format: OutputFormat::Text,
+            output_format: OutputFormat::AgyStreamJson,
             env_vars: vec![],
         }
     }
 
     /// Creates the Codex backend.
     pub fn codex() -> Self {
-        Self {
-            command: "codex".to_string(),
-            args: vec!["exec".to_string(), "--yolo".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None, // Positional argument
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("codex", &["exec", "--yolo"], None)
     }
 
     /// Creates the Amp backend.
     pub fn amp() -> Self {
-        Self {
-            command: "amp".to_string(),
-            args: vec!["--dangerously-allow-all".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: Some("-x".to_string()),
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("amp", &["--dangerously-allow-all"], Some("-x"))
     }
 
     /// Creates the Forge backend for autonomous mode.
@@ -439,14 +412,7 @@ impl CliBackend {
     /// forge -p "prompt text here"
     /// ```
     pub fn forge() -> Self {
-        Self {
-            command: "forge".to_string(),
-            args: vec![],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: Some("-p".to_string()),
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("forge", &[], Some("-p"))
     }
 
     /// Creates the Copilot backend for autonomous mode.
@@ -455,16 +421,12 @@ impl CliBackend {
     /// Prompt mode emits JSONL via `--output-format json` for programmatic parsing.
     pub fn copilot() -> Self {
         Self {
-            command: "copilot".to_string(),
-            args: vec![
-                "--allow-all-tools".to_string(),
-                "--output-format".to_string(),
-                "json".to_string(),
-            ],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: Some("-p".to_string()),
             output_format: OutputFormat::CopilotStreamJson,
-            env_vars: vec![],
+            ..Self::named(
+                "copilot",
+                &["--allow-all-tools", "--output-format", "json"],
+                Some("-p"),
+            )
         }
     }
 
@@ -474,14 +436,7 @@ impl CliBackend {
     /// Copilot's native TUI to render. The prompt is passed as a
     /// positional argument.
     pub fn copilot_tui() -> Self {
-        Self {
-            command: "copilot".to_string(),
-            args: vec![], // No --allow-all-tools in TUI mode
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None, // Positional argument
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("copilot", &[], None)
     }
 
     /// Creates the Claude interactive backend with Agent Teams support.
@@ -490,20 +445,20 @@ impl CliBackend {
     /// and `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` env var.
     pub fn claude_interactive_teams() -> Self {
         Self {
-            command: "claude".to_string(),
-            args: vec![
-                "--dangerously-skip-permissions".to_string(),
-                "--setting-sources".to_string(),
-                "user,project,local".to_string(),
-                "--disallowedTools=TodoWrite".to_string(),
-            ],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
             env_vars: vec![(
                 "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS".to_string(),
                 "1".to_string(),
             )],
+            ..Self::named(
+                "claude",
+                &[
+                    "--dangerously-skip-permissions",
+                    "--setting-sources",
+                    "user,project,local",
+                    "--disallowedTools=TodoWrite",
+                ],
+                None,
+            )
         }
     }
 
@@ -522,7 +477,7 @@ impl CliBackend {
     /// | Forge   | no-arg TUI; prompt injection unsupported |
     /// | Amp     | removes `--dangerously-allow-all` |
     /// | Copilot | removes `--allow-all-tools` |
-    /// | OpenCode| `run` subcommand with positional prompt |
+    /// | OpenCode| `--prompt` flag in the interactive TUI |
     ///
     /// # Errors
     /// Returns [`BackendConstructError::UnknownBackend`] if the backend name is
@@ -535,6 +490,7 @@ impl CliBackend {
             // `kiro-cli chat` TUI, same as the `kiro` backend.
             "kiro" | "kiro-acp" => Ok(Self::kiro_interactive()),
             "gemini" => Ok(Self::gemini_interactive()),
+            "agy" | "antigravity" => Ok(Self::agy_interactive()),
             "codex" => Ok(Self::codex_interactive()),
             "forge" => Ok(Self::forge_interactive()),
             "amp" => Ok(Self::amp_interactive()),
@@ -552,14 +508,7 @@ impl CliBackend {
     /// Unlike headless `kiro()`, this allows the user to interact with
     /// Kiro's TUI while still passing an initial prompt.
     pub fn kiro_interactive() -> Self {
-        Self {
-            command: "kiro-cli".to_string(),
-            args: vec!["chat".to_string(), "--trust-all-tools".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("kiro-cli", &["chat", "--trust-all-tools"], None)
     }
 
     /// Gemini in interactive mode with initial prompt (uses -i, not -p).
@@ -567,11 +516,16 @@ impl CliBackend {
     /// **Critical quirk**: Gemini requires `-i` flag for interactive+prompt mode.
     /// Using `-p` would make it run headless and exit after one response.
     pub fn gemini_interactive() -> Self {
+        Self::named("gemini", &["--yolo"], Some("-i"))
+    }
+
+    /// agy in interactive mode with initial prompt (uses -i, not -p).
+    pub fn agy_interactive() -> Self {
         Self {
-            command: "gemini".to_string(),
-            args: vec!["--yolo".to_string()],
+            command: "agy".to_string(),
+            args: vec!["--dangerously-skip-permissions".to_string()],
             prompt_mode: PromptMode::Arg,
-            prompt_flag: Some("-i".to_string()), // NOT -p!
+            prompt_flag: Some("-i".to_string()),
             output_format: OutputFormat::Text,
             env_vars: vec![],
         }
@@ -582,14 +536,7 @@ impl CliBackend {
     /// Unlike headless `codex()`, this runs without `exec` and `--full-auto`
     /// flags, allowing interactive TUI mode.
     pub fn codex_interactive() -> Self {
-        Self {
-            command: "codex".to_string(),
-            args: vec![], // No exec, no --full-auto
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None, // Positional argument
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("codex", &[], None)
     }
 
     /// Amp in interactive mode (removes --dangerously-allow-all).
@@ -597,14 +544,7 @@ impl CliBackend {
     /// Unlike headless `amp()`, this runs without the auto-approve flag,
     /// requiring user confirmation for tool usage.
     pub fn amp_interactive() -> Self {
-        Self {
-            command: "amp".to_string(),
-            args: vec![],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: Some("-x".to_string()),
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("amp", &[], Some("-x"))
     }
 
     /// Forge in interactive TUI mode.
@@ -614,12 +554,8 @@ impl CliBackend {
     /// SOP prompt as a positional argument.
     pub fn forge_interactive() -> Self {
         Self {
-            command: "forge".to_string(),
-            args: vec![],
             prompt_mode: PromptMode::NoPrompt,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
+            ..Self::named("forge", &[], None)
         }
     }
 
@@ -628,14 +564,7 @@ impl CliBackend {
     /// Unlike headless `copilot()`, this runs without the auto-approve flag,
     /// requiring user confirmation for tool usage.
     pub fn copilot_interactive() -> Self {
-        Self {
-            command: "copilot".to_string(),
-            args: vec![],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: Some("-p".to_string()),
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("copilot", &[], Some("-p"))
     }
 
     /// Creates the OpenCode backend for autonomous mode.
@@ -648,14 +577,7 @@ impl CliBackend {
     ///
     /// Output is plain text (no JSON streaming available).
     pub fn opencode() -> Self {
-        Self {
-            command: "opencode".to_string(),
-            args: vec!["run".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None, // Positional argument
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("opencode", &["run"], None)
     }
 
     /// Creates the OpenCode TUI backend for interactive mode.
@@ -666,14 +588,7 @@ impl CliBackend {
     /// opencode run "prompt text here"
     /// ```
     pub fn opencode_tui() -> Self {
-        Self {
-            command: "opencode".to_string(),
-            args: vec!["run".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None, // Positional argument
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::opencode()
     }
 
     /// OpenCode in interactive TUI mode.
@@ -686,14 +601,7 @@ impl CliBackend {
     /// Unlike `opencode()` which uses `opencode run` (headless mode),
     /// this launches the interactive TUI and injects the prompt.
     pub fn opencode_interactive() -> Self {
-        Self {
-            command: "opencode".to_string(),
-            args: vec![],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: Some("--prompt".to_string()),
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("opencode", &[], Some("--prompt"))
     }
 
     /// Creates the Pi backend for headless execution.
@@ -702,17 +610,8 @@ impl CliBackend {
     /// Emits `PiStreamJson` output format for structured event parsing.
     pub fn pi() -> Self {
         Self {
-            command: "pi".to_string(),
-            args: vec![
-                "-p".to_string(),
-                "--mode".to_string(),
-                "json".to_string(),
-                "--no-session".to_string(),
-            ],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None, // Positional argument
             output_format: OutputFormat::PiStreamJson,
-            env_vars: vec![],
+            ..Self::named("pi", &["-p", "--mode", "json", "--no-session"], None)
         }
     }
 
@@ -721,14 +620,7 @@ impl CliBackend {
     /// Runs pi TUI without `-p` or `--mode json`, passing the prompt as a
     /// positional argument. Used by `ralph plan` for interactive sessions.
     pub fn pi_interactive() -> Self {
-        Self {
-            command: "pi".to_string(),
-            args: vec!["--no-session".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None, // Positional argument
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("pi", &["--no-session"], None)
     }
 
     /// Creates the OMP backend for headless execution.
@@ -742,18 +634,12 @@ impl CliBackend {
     /// after all flags.
     pub fn omp() -> Self {
         Self {
-            command: "omp".to_string(),
-            args: vec![
-                "-p".to_string(),
-                "--mode".to_string(),
-                "json".to_string(),
-                "--no-session".to_string(),
-                "--auto-approve".to_string(),
-            ],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None, // Positional argument
             output_format: OutputFormat::OmpStreamJson,
-            env_vars: vec![],
+            ..Self::named(
+                "omp",
+                &["-p", "--mode", "json", "--no-session", "--auto-approve"],
+                None,
+            )
         }
     }
 
@@ -764,14 +650,7 @@ impl CliBackend {
     /// leak `--mode json` and `--auto-approve`). The OMP TUI owns human
     /// interaction and permission prompts; the prompt is a positional argument.
     pub fn omp_interactive() -> Self {
-        Self {
-            command: "omp".to_string(),
-            args: vec!["--no-session".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None, // Positional argument
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("omp", &["--no-session"], None)
     }
 
     /// Creates the Roo backend for headless execution.
@@ -781,14 +660,7 @@ impl CliBackend {
     /// `build_command()`). Roo auto-approves tools by default, so no
     /// `--trust-all-tools` equivalent is needed.
     pub fn roo() -> Self {
-        Self {
-            command: "roo".to_string(),
-            args: vec!["--print".to_string(), "--ephemeral".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("roo", &["--print", "--ephemeral"], None)
     }
 
     /// Creates the Roo backend for interactive mode with initial prompt.
@@ -796,14 +668,7 @@ impl CliBackend {
     /// Runs roo TUI without `--print` or `--ephemeral`, passing the prompt
     /// as a positional argument. Used by `ralph plan` for interactive sessions.
     pub fn roo_interactive() -> Self {
-        Self {
-            command: "roo".to_string(),
-            args: vec![],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        }
+        Self::named("roo", &[], None)
     }
 
     /// Creates a custom backend from configuration.
@@ -976,6 +841,10 @@ impl CliBackend {
                 .filter(|a| a != "--allow-all-tools")
                 .collect(),
             "claude" => args.into_iter().filter(|a| a != "--print").collect(),
+            "agy" => args
+                .into_iter()
+                .filter(|a| a != "--output-format" && a != "stream-json" && a != "json")
+                .collect(),
             "roo" => args
                 .into_iter()
                 .filter(|a| a != "--print" && a != "--ephemeral")
@@ -1180,6 +1049,27 @@ mod tests {
         assert_eq!(args, vec!["-p", "test prompt"]);
         assert!(stdin.is_none());
         assert_eq!(backend.output_format, OutputFormat::Text);
+        assert_eq!(backend.prompt_flag, Some("-p".to_string()));
+    }
+
+    #[test]
+    fn test_agy_backend() {
+        let backend = CliBackend::agy();
+        let (cmd, args, stdin, _temp) = backend.build_command("test prompt", false);
+
+        assert_eq!(cmd, "agy");
+        assert_eq!(
+            args,
+            vec![
+                "--dangerously-skip-permissions",
+                "--output-format",
+                "stream-json",
+                "-p",
+                "test prompt"
+            ]
+        );
+        assert!(stdin.is_none());
+        assert_eq!(backend.output_format, OutputFormat::AgyStreamJson);
         assert_eq!(backend.prompt_flag, Some("-p".to_string()));
     }
 

@@ -205,6 +205,7 @@ fn headless_claude_iteration_tokens_reach_performance_diagnostics() {
         .filter(|path| path.is_dir())
         .collect();
     assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert!(sessions[0].join("trace.jsonl").is_file(), "{sessions:?}");
     let entries: Vec<serde_json::Value> =
         std::fs::read_to_string(sessions[0].join("performance.jsonl"))
             .expect("performance.jsonl")

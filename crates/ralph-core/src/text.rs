@@ -109,6 +109,62 @@ pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Strips ANSI escape sequences from bytes.
+///
+/// Handles CSI sequences (\x1b[...m), OSC sequences (\x1b]...\x07),
+/// and simple escape sequences (\x1b followed by a single char).
+pub(crate) fn strip_ansi(bytes: &[u8]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            // ESC character - start of escape sequence
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+
+            match bytes[i] {
+                b'[' => {
+                    // CSI sequence: ESC [ ... (final byte in 0x40-0x7E range)
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1; // Skip final byte
+                    }
+                }
+                b']' => {
+                    // OSC sequence: ESC ] ... (terminated by BEL or ST)
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    // Simple escape sequence: ESC + single char
+                    i += 1;
+                }
+            }
+        } else {
+            result.push(bytes[i]);
+            i += 1;
+        }
+    }
+
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,57 +217,26 @@ mod tests {
     }
 
     #[test]
-    fn test_short_string_unchanged() {
-        assert_eq!(truncate_with_ellipsis("short", 10), "short");
-        assert_eq!(truncate_with_ellipsis("", 5), "");
-        assert_eq!(truncate_with_ellipsis("exact", 5), "exact");
-    }
-
-    #[test]
-    fn test_long_string_truncated() {
-        assert_eq!(
-            truncate_with_ellipsis("this is a long string", 10),
-            "this is..."
-        );
-        assert_eq!(truncate_with_ellipsis("abcdef", 3), "...");
-    }
-
-    #[test]
-    fn test_utf8_boundaries_arrows() {
-        // Arrow characters are 3 bytes each in UTF-8
-        let arrows = "→→→→→→→→";
-        assert_eq!(truncate_with_ellipsis(arrows, 5), "→→...");
-    }
-
-    #[test]
-    fn test_utf8_boundaries_mixed() {
-        let mixed = "a→b→c→d";
-        assert_eq!(truncate_with_ellipsis(mixed, 5), "a→...");
-    }
-
-    #[test]
-    fn test_utf8_boundaries_emoji() {
-        // Emojis are 4 bytes each in UTF-8
-        let emoji = "🎉🎊🎁🎄";
-        assert_eq!(truncate_with_ellipsis(emoji, 3), "...");
-    }
-
-    #[test]
-    fn test_utf8_complex_emoji() {
-        // Rust crab emoji
-        let s = "hi 🦀 there";
-        // "hi 🦀" = 4 characters (h, i, space, 🦀)
-        assert_eq!(truncate_with_ellipsis(s, 4), "h...");
-    }
-
-    #[test]
-    fn test_zero_max_chars() {
-        assert_eq!(truncate_with_ellipsis("hello", 0), "");
-    }
-
-    #[test]
-    fn test_single_char_truncation() {
-        assert_eq!(truncate_with_ellipsis("hello", 1), "h");
-        assert_eq!(truncate_with_ellipsis("🎉hello", 1), "🎉");
+    fn test_truncate_with_ellipsis_utf8_boundaries() {
+        for (input, limit, expected) in [
+            ("short", 10, "short"),
+            ("", 5, ""),
+            ("exact", 5, "exact"),
+            ("this is a long string", 10, "this is..."),
+            ("abcdef", 3, "..."),
+            ("→→→→→→→→", 5, "→→..."),
+            ("a→b→c→d", 5, "a→..."),
+            ("🎉🎊🎁🎄", 3, "..."),
+            ("hi 🦀 there", 4, "h..."),
+            ("hello", 0, ""),
+            ("hello", 1, "h"),
+            ("🎉hello", 1, "🎉"),
+        ] {
+            assert_eq!(
+                truncate_with_ellipsis(input, limit),
+                expected,
+                "{input:?} at {limit}"
+            );
+        }
     }
 }

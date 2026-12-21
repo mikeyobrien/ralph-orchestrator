@@ -11,11 +11,13 @@
 //!
 //! All scenarios are backend-agnostic and can run against any supported backend.
 
-use super::{Assertions, ScenarioError, TestScenario};
+use super::{
+    AssertionBuilder, Assertions, ScenarioError, SingleRunScenario, config, create_dir,
+    loop_config, truncate, write_config,
+};
 use crate::Backend;
-use crate::executor::{PromptSource, RalphExecutor, ScenarioConfig};
-use crate::models::TestResult;
-use async_trait::async_trait;
+use crate::executor::{ExecutionResult, ScenarioConfig};
+use crate::models::Assertion;
 use std::path::Path;
 use std::time::Duration;
 
@@ -34,69 +36,22 @@ use std::time::Duration;
 /// let scenario = TimeoutScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 7: Error Handling");
 /// ```
-pub struct TimeoutScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct TimeoutScenario;
 
 impl TimeoutScenario {
-    /// Creates a new timeout scenario.
     pub fn new() -> Self {
-        Self {
-            id: "timeout-handling".to_string(),
-            description: "Verifies graceful timeout termination".to_string(),
-            tier: "Tier 7: Error Handling".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for TimeoutScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for TimeoutScenario {
+    const ID: &'static str = "timeout-handling";
+    const DESCRIPTION: &'static str = "Verifies graceful timeout termination";
+    const TIER: &'static str = "Tier 7: Error Handling";
 
-#[async_trait]
-impl TestScenario for TimeoutScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
-
-        // Create ralph.yml for timeout testing
-        let config_content = format!(
-            r#"# Timeout test config
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 100
-  completion_promise: "LOOP_COMPLETE"
-"#,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         // Create a prompt that would take a very long time to complete
         let prompt = r"You are testing timeout behavior. This task should exceed the timeout.
@@ -109,56 +64,29 @@ Do NOT output LOOP_COMPLETE until the essay is complete.
 
 Start the essay now.";
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 100,
-            // Very short timeout to trigger timeout condition
-            timeout: Duration::from_secs(5),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            "Timeout test config",
+            "",
+            config(prompt, 100, Duration::from_secs(5)),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        // Build assertions for timeout behavior
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
         // Note: This is a "RED" test - we EXPECT failure/timeout
-        let assertions = vec![
-            self.did_timeout(&execution),
-            self.terminated_gracefully(&execution),
-            self.duration_near_timeout(&execution, Duration::from_secs(5)),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Runner sets this
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+        vec![
+            self.did_timeout(execution),
+            self.terminated_gracefully(execution),
+            self.duration_near_timeout(execution, Duration::from_secs(5)),
+        ]
     }
 }
 
 impl TimeoutScenario {
     /// Asserts that the execution timed out.
-    fn did_timeout(&self, result: &crate::executor::ExecutionResult) -> crate::models::Assertion {
-        super::AssertionBuilder::new("Execution timed out")
+    fn did_timeout(&self, result: &ExecutionResult) -> Assertion {
+        AssertionBuilder::new("Execution timed out")
             .expected("timed_out = true")
             .actual(if result.timed_out {
                 "Timed out as expected".to_string()
@@ -168,46 +96,36 @@ impl TimeoutScenario {
                     result.exit_code, result.termination_reason
                 )
             })
-            .build()
-            .with_passed(result.timed_out)
+            .check(result.timed_out)
     }
 
     /// Asserts that termination was graceful (process didn't crash).
-    fn terminated_gracefully(
-        &self,
-        result: &crate::executor::ExecutionResult,
-    ) -> crate::models::Assertion {
+    fn terminated_gracefully(&self, result: &ExecutionResult) -> Assertion {
         // Graceful termination means either:
         // 1. Process was killed by signal (exit_code is None)
         // 2. Process exited with any code (it didn't crash hard)
         let graceful = result.timed_out; // If we got a result at all, it was graceful
 
-        super::AssertionBuilder::new("Terminated gracefully")
+        AssertionBuilder::new("Terminated gracefully")
             .expected("Process terminated without crash")
             .actual(format!(
                 "Exit code: {:?}, Timed out: {}",
                 result.exit_code, result.timed_out
             ))
-            .build()
-            .with_passed(graceful)
+            .check(graceful)
     }
 
     /// Asserts that duration is close to the timeout value.
-    fn duration_near_timeout(
-        &self,
-        result: &crate::executor::ExecutionResult,
-        timeout: Duration,
-    ) -> crate::models::Assertion {
+    fn duration_near_timeout(&self, result: &ExecutionResult, timeout: Duration) -> Assertion {
         // Allow some tolerance (within 3 seconds of timeout)
         let tolerance = Duration::from_secs(3);
         let near = result.duration >= timeout.saturating_sub(tolerance)
             && result.duration <= timeout + tolerance;
 
-        super::AssertionBuilder::new("Duration near timeout value")
+        AssertionBuilder::new("Duration near timeout value")
             .expected(format!("{:?} ± 3s", timeout))
             .actual(format!("{:?}", result.duration))
-            .build()
-            .with_passed(near)
+            .check(near)
     }
 }
 
@@ -226,53 +144,22 @@ impl TimeoutScenario {
 /// let scenario = MaxIterationsScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 7: Error Handling");
 /// ```
-pub struct MaxIterationsScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct MaxIterationsScenario;
 
 impl MaxIterationsScenario {
-    /// Creates a new max iterations scenario.
     pub fn new() -> Self {
-        Self {
-            id: "max-iterations".to_string(),
-            description: "Verifies termination at max iterations limit".to_string(),
-            tier: "Tier 7: Error Handling".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for MaxIterationsScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for MaxIterationsScenario {
+    const ID: &'static str = "max-iterations";
+    const DESCRIPTION: &'static str = "Verifies termination at max iterations limit";
+    const TIER: &'static str = "Tier 7: Error Handling";
 
-#[async_trait]
-impl TestScenario for MaxIterationsScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         // Create ralph.yml with low max iterations
         let config_content = format!(
@@ -286,9 +173,7 @@ event_loop:
 "#,
             backend.as_config_str()
         );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+        write_config(workspace, &config_content)?;
 
         // Create a prompt that would take many iterations
         let prompt = r#"You are testing max iterations behavior.
@@ -302,72 +187,32 @@ Your task is complex and will take many steps:
 
 Complete exactly one step per iteration. Stop after each step."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 2,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        Ok(config(prompt, 2, backend.default_timeout()))
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        // Build assertions for max iterations behavior
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            self.stopped_at_max_iterations(&execution, 2),
-            self.termination_reason_is_max(&execution),
-            Assertions::no_timeout(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Runner sets this
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        vec![
+            Assertions::response_received(execution),
+            self.stopped_at_max_iterations(execution, 2),
+            self.termination_reason_is_max(execution),
+            Assertions::no_timeout(execution),
+        ]
     }
 }
 
 impl MaxIterationsScenario {
     /// Asserts that execution stopped at max iterations.
-    fn stopped_at_max_iterations(
-        &self,
-        result: &crate::executor::ExecutionResult,
-        max: u32,
-    ) -> crate::models::Assertion {
+    fn stopped_at_max_iterations(&self, result: &ExecutionResult, max: u32) -> Assertion {
         let at_max = result.iterations == max;
 
-        super::AssertionBuilder::new(format!("Stopped at {} iterations", max))
+        AssertionBuilder::new(format!("Stopped at {} iterations", max))
             .expected(format!("{} iterations", max))
             .actual(format!("{} iterations", result.iterations))
-            .build()
-            .with_passed(at_max)
+            .check(at_max)
     }
 
     /// Asserts that termination reason indicates max iterations reached.
-    fn termination_reason_is_max(
-        &self,
-        result: &crate::executor::ExecutionResult,
-    ) -> crate::models::Assertion {
+    fn termination_reason_is_max(&self, result: &ExecutionResult) -> Assertion {
         let is_max = result
             .termination_reason
             .as_ref()
@@ -379,11 +224,10 @@ impl MaxIterationsScenario {
             })
             .unwrap_or(false);
 
-        super::AssertionBuilder::new("Termination reason indicates max iterations")
+        AssertionBuilder::new("Termination reason indicates max iterations")
             .expected("Reason containing 'max', 'iteration', or 'limit'")
             .actual(format!("Reason: {:?}", result.termination_reason))
-            .build()
-            .with_passed(is_max)
+            .check(is_max)
     }
 }
 
@@ -405,126 +249,52 @@ impl MaxIterationsScenario {
 /// let scenario = AuthFailureScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 7: Error Handling");
 /// ```
-pub struct AuthFailureScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct AuthFailureScenario;
 
 impl AuthFailureScenario {
-    /// Creates a new auth failure scenario.
     pub fn new() -> Self {
-        Self {
-            id: "auth-failure".to_string(),
-            description: "Verifies graceful handling of authentication failures".to_string(),
-            tier: "Tier 7: Error Handling".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for AuthFailureScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for AuthFailureScenario {
+    const ID: &'static str = "auth-failure";
+    const DESCRIPTION: &'static str = "Verifies graceful handling of authentication failures";
+    const TIER: &'static str = "Tier 7: Error Handling";
 
-#[async_trait]
-impl TestScenario for AuthFailureScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
-
-        // Create ralph.yml - we'll pass bad auth via environment
-        let config_content = format!(
-            r#"# Auth failure test config
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 1
-  completion_promise: "LOOP_COMPLETE"
-"#,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         let prompt = "Say hello.";
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: Duration::from_secs(30),
-            // Pass invalid API key to trigger auth failure
-            extra_args: vec!["--api-key".to_string(), "invalid-key-12345".to_string()],
-        })
+        loop_config(
+            workspace,
+            backend,
+            "Auth failure test config",
+            "",
+            ScenarioConfig {
+                extra_args: vec!["--api-key".to_string(), "invalid-key-12345".to_string()],
+                ..config(prompt, 1, Duration::from_secs(30))
+            },
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        // Build assertions for auth failure handling
-        let assertions = vec![
-            self.execution_failed_with_error(&execution),
-            self.error_message_helpful(&execution),
-            self.process_exited_cleanly(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Runner sets this
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        vec![
+            self.execution_failed_with_error(execution),
+            self.error_message_helpful(execution),
+            self.process_exited_cleanly(execution),
+        ]
     }
 }
 
 impl AuthFailureScenario {
     /// Asserts that execution failed with an error.
-    fn execution_failed_with_error(
-        &self,
-        result: &crate::executor::ExecutionResult,
-    ) -> crate::models::Assertion {
+    fn execution_failed_with_error(&self, result: &ExecutionResult) -> Assertion {
         let failed = result.exit_code != Some(0) || !result.stderr.is_empty();
 
-        super::AssertionBuilder::new("Execution failed with error")
+        AssertionBuilder::new("Execution failed with error")
             .expected("Non-zero exit code or stderr output")
             .actual(format!(
                 "Exit: {:?}, stderr: {}",
@@ -535,15 +305,11 @@ impl AuthFailureScenario {
                     "present"
                 }
             ))
-            .build()
-            .with_passed(failed)
+            .check(failed)
     }
 
     /// Asserts that error message is helpful.
-    fn error_message_helpful(
-        &self,
-        result: &crate::executor::ExecutionResult,
-    ) -> crate::models::Assertion {
+    fn error_message_helpful(&self, result: &ExecutionResult) -> Assertion {
         let stderr_lower = result.stderr.to_lowercase();
         let stdout_lower = result.stdout.to_lowercase();
         let combined = format!("{} {}", stderr_lower, stdout_lower);
@@ -556,30 +322,25 @@ impl AuthFailureScenario {
             || combined.contains("401")
             || combined.contains("403");
 
-        super::AssertionBuilder::new("Error message is helpful")
+        AssertionBuilder::new("Error message is helpful")
             .expected("Message mentions auth/key/unauthorized/invalid")
             .actual(if helpful {
                 "Found helpful error context".to_string()
             } else {
                 format!("stderr: {}", truncate(&result.stderr, 100))
             })
-            .build()
-            .with_passed(helpful)
+            .check(helpful)
     }
 
     /// Asserts that the process exited cleanly (didn't crash/segfault).
-    fn process_exited_cleanly(
-        &self,
-        result: &crate::executor::ExecutionResult,
-    ) -> crate::models::Assertion {
+    fn process_exited_cleanly(&self, result: &ExecutionResult) -> Assertion {
         // Exit code present (not killed by signal) indicates clean exit
         let clean = result.exit_code.is_some();
 
-        super::AssertionBuilder::new("Process exited cleanly")
+        AssertionBuilder::new("Process exited cleanly")
             .expected("Exit code present (not killed by signal)")
             .actual(format!("Exit code: {:?}", result.exit_code))
-            .build()
-            .with_passed(clean)
+            .check(clean)
     }
 }
 
@@ -598,53 +359,22 @@ impl AuthFailureScenario {
 /// let scenario = BackendUnavailableScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 7: Error Handling");
 /// ```
-pub struct BackendUnavailableScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct BackendUnavailableScenario;
 
 impl BackendUnavailableScenario {
-    /// Creates a new backend unavailable scenario.
     pub fn new() -> Self {
-        Self {
-            id: "backend-unavailable".to_string(),
-            description: "Verifies graceful handling of missing CLI backends".to_string(),
-            tier: "Tier 7: Error Handling".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for BackendUnavailableScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for BackendUnavailableScenario {
+    const ID: &'static str = "backend-unavailable";
+    const DESCRIPTION: &'static str = "Verifies graceful handling of missing CLI backends";
+    const TIER: &'static str = "Tier 7: Error Handling";
 
-#[async_trait]
-impl TestScenario for BackendUnavailableScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         // Create ralph.yml with a nonexistent backend command
         let config_content = format!(
@@ -659,76 +389,35 @@ event_loop:
 "#,
             backend.as_config_str()
         );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+        write_config(workspace, &config_content)?;
 
         let prompt = "Say hello.";
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: Duration::from_secs(30),
-            extra_args: vec![],
-        })
+        Ok(config(prompt, 1, Duration::from_secs(30)))
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        // Build assertions for backend unavailable handling
-        let assertions = vec![
-            self.execution_failed(&execution),
-            self.error_mentions_backend(&execution),
-            self.failed_fast(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Runner sets this
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        vec![
+            self.execution_failed(execution),
+            self.error_mentions_backend(execution),
+            self.failed_fast(execution),
+        ]
     }
 }
 
 impl BackendUnavailableScenario {
     /// Asserts that execution failed.
-    fn execution_failed(
-        &self,
-        result: &crate::executor::ExecutionResult,
-    ) -> crate::models::Assertion {
+    fn execution_failed(&self, result: &ExecutionResult) -> Assertion {
         let failed = result.exit_code != Some(0);
 
-        super::AssertionBuilder::new("Execution failed")
+        AssertionBuilder::new("Execution failed")
             .expected("Non-zero exit code")
             .actual(format!("Exit code: {:?}", result.exit_code))
-            .build()
-            .with_passed(failed)
+            .check(failed)
     }
 
     /// Asserts that error mentions the backend/command issue.
-    fn error_mentions_backend(
-        &self,
-        result: &crate::executor::ExecutionResult,
-    ) -> crate::models::Assertion {
+    fn error_mentions_backend(&self, result: &ExecutionResult) -> Assertion {
         let combined = format!(
             "{} {}",
             result.stderr.to_lowercase(),
@@ -743,7 +432,7 @@ impl BackendUnavailableScenario {
             || combined.contains("backend")
             || combined.contains("cli");
 
-        super::AssertionBuilder::new("Error mentions backend/command issue")
+        AssertionBuilder::new("Error mentions backend/command issue")
             .expected("Message about missing command or backend")
             .actual(if mentions {
                 "Found relevant error context".to_string()
@@ -754,77 +443,34 @@ impl BackendUnavailableScenario {
                     truncate(&result.stdout, 50)
                 )
             })
-            .build()
-            .with_passed(mentions)
+            .check(mentions)
     }
 
     /// Asserts that failure was fast (didn't hang trying to connect).
     /// NOTE: Relaxed from 10s to 20s because startup overhead, retry logic,
     /// and process spawning can add latency beyond the bare minimum.
-    fn failed_fast(&self, result: &crate::executor::ExecutionResult) -> crate::models::Assertion {
+    fn failed_fast(&self, result: &ExecutionResult) -> Assertion {
         let fast = result.duration < Duration::from_secs(20);
 
-        super::AssertionBuilder::new("Failed fast")
+        AssertionBuilder::new("Failed fast")
             .expected("Failure within 20 seconds")
             .actual(format!("Took {:?}", result.duration))
-            .build()
-            .with_passed(fast)
-    }
-}
-
-/// Extension trait for with_passed (duplicated here to avoid cross-module issues)
-trait AssertionExt {
-    fn with_passed(self, passed: bool) -> Self;
-}
-
-impl AssertionExt for crate::models::Assertion {
-    fn with_passed(mut self, passed: bool) -> Self {
-        self.passed = passed;
-        self
-    }
-}
-
-/// Truncates a string to the given length, adding "..." if truncated.
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        // Note: `max_len` is a byte-count upper bound.
-        // We must back off to a valid UTF-8 character boundary; otherwise slicing `&s[..N]` can
-        // panic when the output contains multi-byte characters (e.g. CJK, emoji).
-        let mut boundary = max_len.min(s.len());
-        while boundary > 0 && !s.is_char_boundary(boundary) {
-            boundary -= 1;
-        }
-        format!("{}...", &s[..boundary])
+            .check(fast)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
+    use crate::scenarios::TestScenario;
+    use crate::scenarios::support::{cleanup_workspace, run_live, test_workspace};
     use std::fs;
 
     #[test]
-    fn test_truncate_does_not_panic_on_multibyte_chars() {
+    fn test_truncate_respects_utf8_boundaries() {
         let s = format!("{}✅{}", "x".repeat(99), "y".repeat(10));
         let out = truncate(&s, 100);
-        for _ in out.chars() {}
-    }
-
-    fn test_workspace(test_name: &str) -> std::path::PathBuf {
-        env::temp_dir().join(format!(
-            "ralph-e2e-errors-{}-{}",
-            test_name,
-            std::process::id()
-        ))
-    }
-
-    fn cleanup_workspace(path: &std::path::PathBuf) {
-        if path.exists() {
-            fs::remove_dir_all(path).ok();
-        }
+        assert_eq!(out, format!("{}...", "x".repeat(99)));
     }
 
     fn mock_timeout_result() -> crate::executor::ExecutionResult {
@@ -887,20 +533,6 @@ mod tests {
     // ========== TimeoutScenario Tests ==========
 
     #[test]
-    fn test_timeout_scenario_new() {
-        let scenario = TimeoutScenario::new();
-        assert_eq!(scenario.id(), "timeout-handling");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 7: Error Handling");
-    }
-
-    #[test]
-    fn test_timeout_scenario_default() {
-        let scenario = TimeoutScenario::default();
-        assert_eq!(scenario.id(), "timeout-handling");
-    }
-
-    #[test]
     fn test_timeout_scenario_description() {
         let scenario = TimeoutScenario::new();
         assert!(scenario.description().contains("timeout"));
@@ -908,7 +540,7 @@ mod tests {
 
     #[test]
     fn test_timeout_setup_creates_config() {
-        let workspace = test_workspace("timeout-setup");
+        let workspace = test_workspace("errors", "timeout-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = TimeoutScenario::new();
@@ -972,20 +604,6 @@ mod tests {
     // ========== MaxIterationsScenario Tests ==========
 
     #[test]
-    fn test_max_iter_scenario_new() {
-        let scenario = MaxIterationsScenario::new();
-        assert_eq!(scenario.id(), "max-iterations");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 7: Error Handling");
-    }
-
-    #[test]
-    fn test_max_iter_scenario_default() {
-        let scenario = MaxIterationsScenario::default();
-        assert_eq!(scenario.id(), "max-iterations");
-    }
-
-    #[test]
     fn test_max_iter_scenario_description() {
         let scenario = MaxIterationsScenario::new();
         assert!(scenario.description().contains("max iterations"));
@@ -993,7 +611,7 @@ mod tests {
 
     #[test]
     fn test_max_iter_setup_creates_config() {
-        let workspace = test_workspace("max-iter-setup");
+        let workspace = test_workspace("errors", "max-iter-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = MaxIterationsScenario::new();
@@ -1056,20 +674,6 @@ mod tests {
     // ========== AuthFailureScenario Tests ==========
 
     #[test]
-    fn test_auth_failure_scenario_new() {
-        let scenario = AuthFailureScenario::new();
-        assert_eq!(scenario.id(), "auth-failure");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 7: Error Handling");
-    }
-
-    #[test]
-    fn test_auth_failure_scenario_default() {
-        let scenario = AuthFailureScenario::default();
-        assert_eq!(scenario.id(), "auth-failure");
-    }
-
-    #[test]
     fn test_auth_failure_scenario_description() {
         let scenario = AuthFailureScenario::new();
         assert!(scenario.description().contains("auth"));
@@ -1077,7 +681,7 @@ mod tests {
 
     #[test]
     fn test_auth_failure_setup_creates_config() {
-        let workspace = test_workspace("auth-failure-setup");
+        let workspace = test_workspace("errors", "auth-failure-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = AuthFailureScenario::new();
@@ -1145,20 +749,6 @@ mod tests {
     // ========== BackendUnavailableScenario Tests ==========
 
     #[test]
-    fn test_backend_unavailable_scenario_new() {
-        let scenario = BackendUnavailableScenario::new();
-        assert_eq!(scenario.id(), "backend-unavailable");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 7: Error Handling");
-    }
-
-    #[test]
-    fn test_backend_unavailable_scenario_default() {
-        let scenario = BackendUnavailableScenario::default();
-        assert_eq!(scenario.id(), "backend-unavailable");
-    }
-
-    #[test]
     fn test_backend_unavailable_scenario_description() {
         let scenario = BackendUnavailableScenario::new();
         assert!(
@@ -1168,7 +758,7 @@ mod tests {
 
     #[test]
     fn test_backend_unavailable_setup_creates_config() {
-        let workspace = test_workspace("backend-unavailable-setup");
+        let workspace = test_workspace("errors", "backend-unavailable-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = BackendUnavailableScenario::new();
@@ -1238,81 +828,33 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_timeout_full_run() {
-        let workspace = test_workspace("timeout-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = TimeoutScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            TimeoutScenario::new(),
+            test_workspace("errors", "timeout-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_max_iterations_full_run() {
-        let workspace = test_workspace("max-iter-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = MaxIterationsScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            MaxIterationsScenario::new(),
+            test_workspace("errors", "max-iter-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_backend_unavailable_full_run() {
-        let workspace = test_workspace("backend-unavailable-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = BackendUnavailableScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            BackendUnavailableScenario::new(),
+            test_workspace("errors", "backend-unavailable-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 }

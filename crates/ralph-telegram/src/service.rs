@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use tracing::{debug, info, warn};
 
-use crate::bot::TelegramBot;
+use crate::bot::{BotApi, TelegramBot};
 use crate::error::{TelegramError, TelegramResult};
 use crate::handler::MessageHandler;
 use crate::state::StateManager;
@@ -478,39 +478,27 @@ impl TelegramService {
             format!("{}s", seconds)
         };
 
-        let msg = match context {
-            Some(ctx) => {
-                let mut lines = vec![format!(
-                    "Still working — iteration <b>{}</b>, <code>{}</code> elapsed.",
-                    iteration, elapsed_str
-                )];
-
-                if let Some(hat) = &ctx.current_hat {
-                    lines.push(format!(
-                        "Hat: <code>{}</code>",
-                        crate::bot::escape_html(hat)
-                    ));
-                }
-
-                if ctx.open_tasks > 0 || ctx.closed_tasks > 0 {
-                    lines.push(format!(
-                        "Tasks: <b>{}</b> open, {} closed",
-                        ctx.open_tasks, ctx.closed_tasks
-                    ));
-                }
-
-                if ctx.cumulative_cost > 0.0 {
-                    lines.push(format!("Cost: <code>${:.4}</code>", ctx.cumulative_cost));
-                }
-
-                lines.join("\n")
+        let mut lines = vec![format!(
+            "Still working — iteration <b>{iteration}</b>, <code>{elapsed_str}</code> elapsed."
+        )];
+        if let Some(ctx) = context {
+            if let Some(hat) = &ctx.current_hat {
+                lines.push(format!(
+                    "Hat: <code>{}</code>",
+                    crate::bot::escape_html(hat)
+                ));
             }
-            None => format!(
-                "Still working — iteration <b>{}</b>, <code>{}</code> elapsed.",
-                iteration, elapsed_str
-            ),
-        };
-        self.send_with_retry(chat_id, &msg)
+            if ctx.open_tasks > 0 || ctx.closed_tasks > 0 {
+                lines.push(format!(
+                    "Tasks: <b>{}</b> open, {} closed",
+                    ctx.open_tasks, ctx.closed_tasks
+                ));
+            }
+            if ctx.cumulative_cost > 0.0 {
+                lines.push(format!("Cost: <code>${:.4}</code>", ctx.cumulative_cost));
+            }
+        }
+        self.send_with_retry(chat_id, &lines.join("\n"))
     }
 
     /// Send a document (file) to the human via Telegram.
@@ -528,7 +516,7 @@ impl TelegramService {
             return Ok(0);
         };
 
-        self.send_document_with_retry(chat_id, file_path, caption)
+        Self::retry_send(|| self.bot.send_document(chat_id, file_path, caption))
     }
 
     /// Send a photo to the human via Telegram.
@@ -546,76 +534,24 @@ impl TelegramService {
             return Ok(0);
         };
 
-        self.send_photo_with_retry(chat_id, file_path, caption)
+        Self::retry_send(|| self.bot.send_photo(chat_id, file_path, caption))
     }
 
-    /// Attempt to send a message with exponential backoff retries.
-    ///
-    /// Uses the host tokio runtime via `block_in_place` + `Handle::block_on`
-    /// to bridge the sync event loop to the async BotApi.
     fn send_with_retry(&self, chat_id: i64, payload: &str) -> TelegramResult<i32> {
-        use crate::bot::BotApi;
-
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| TelegramError::Send {
-            attempts: 0,
-            reason: "no tokio runtime available for sending".to_string(),
-        })?;
-
-        retry_with_backoff(
-            |_attempt| {
-                tokio::task::block_in_place(|| {
-                    handle.block_on(self.bot.send_message(chat_id, payload))
-                })
-            },
-            |delay| std::thread::sleep(delay),
-        )
+        Self::retry_send(|| self.bot.send_message(chat_id, payload))
     }
 
-    /// Attempt to send a document with exponential backoff retries.
-    fn send_document_with_retry(
-        &self,
-        chat_id: i64,
-        file_path: &Path,
-        caption: Option<&str>,
+    /// Bridge the synchronous loop to BotApi, creating a fresh request per attempt.
+    fn retry_send<F: std::future::Future<Output = TelegramResult<i32>>>(
+        send: impl Fn() -> F,
     ) -> TelegramResult<i32> {
-        use crate::bot::BotApi;
-
         let handle = tokio::runtime::Handle::try_current().map_err(|_| TelegramError::Send {
             attempts: 0,
             reason: "no tokio runtime available for sending".to_string(),
         })?;
-
         retry_with_backoff(
-            |_attempt| {
-                tokio::task::block_in_place(|| {
-                    handle.block_on(self.bot.send_document(chat_id, file_path, caption))
-                })
-            },
-            |delay| std::thread::sleep(delay),
-        )
-    }
-
-    /// Attempt to send a photo with exponential backoff retries.
-    fn send_photo_with_retry(
-        &self,
-        chat_id: i64,
-        file_path: &Path,
-        caption: Option<&str>,
-    ) -> TelegramResult<i32> {
-        use crate::bot::BotApi;
-
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| TelegramError::Send {
-            attempts: 0,
-            reason: "no tokio runtime available for sending".to_string(),
-        })?;
-
-        retry_with_backoff(
-            |_attempt| {
-                tokio::task::block_in_place(|| {
-                    handle.block_on(self.bot.send_photo(chat_id, file_path, caption))
-                })
-            },
-            |delay| std::thread::sleep(delay),
+            |_| tokio::task::block_in_place(|| handle.block_on(send())),
+            std::thread::sleep,
         )
     }
 
@@ -649,7 +585,7 @@ impl TelegramService {
             "Waiting for human.response"
         );
 
-        loop {
+        let response = loop {
             if let Some(deadline) = deadline
                 && Instant::now() >= deadline
             {
@@ -659,25 +595,13 @@ impl TelegramService {
                     "Timed out waiting for human.response"
                 );
 
-                // Remove pending question on timeout
-                if let Ok(mut state) = self.state_manager.load_or_default() {
-                    let _ = self
-                        .state_manager
-                        .remove_pending_question(&mut state, &self.loop_id);
-                }
-
-                return Ok(None);
+                break None;
             }
 
             // Check if we've been interrupted (Ctrl+C / SIGTERM / SIGHUP)
             if self.shutdown.load(Ordering::Relaxed) {
                 info!(loop_id = %self.loop_id, "Interrupted while waiting for human.response");
-                if let Ok(mut state) = self.state_manager.load_or_default() {
-                    let _ = self
-                        .state_manager
-                        .remove_pending_question(&mut state, &self.loop_id);
-                }
-                return Ok(None);
+                break None;
             }
 
             // Read new lines from the events file
@@ -688,18 +612,20 @@ impl TelegramService {
                     response
                 );
 
-                // Remove pending question on response
-                if let Ok(mut state) = self.state_manager.load_or_default() {
-                    let _ = self
-                        .state_manager
-                        .remove_pending_question(&mut state, &self.loop_id);
-                }
-
-                return Ok(Some(response));
+                break Some(response);
             }
 
             std::thread::sleep(poll_interval);
+        };
+
+        // A response, interruption, or timeout ends the pending question.
+        // A read error above must leave it pending.
+        if let Ok(mut state) = self.state_manager.load_or_default() {
+            let _ = self
+                .state_manager
+                .remove_pending_question(&mut state, &self.loop_id);
         }
+        Ok(response)
     }
 
     /// Check the events file for a `human.response` event starting from

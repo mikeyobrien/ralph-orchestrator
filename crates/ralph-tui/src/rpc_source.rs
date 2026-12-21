@@ -19,9 +19,11 @@ use ralph_proto::json_rpc::RpcEvent;
 
 use crate::state::{TaskCounts, TuiState, WaveInfo};
 use crate::state_mutations::{apply_loop_completed, apply_task_active, apply_task_close};
-use crate::text_renderer::{sanitize_tui_inline_text, text_to_lines, truncate};
-
-use ralph_adapters::tool_preview::{format_tool_result, format_tool_summary};
+use crate::text_renderer::{text_to_lines, truncate};
+use ralph_adapters::text_renderer::{
+    TextAccumulator, format_error_line, tool_call_line, tool_result_line,
+};
+use ralph_adapters::tool_preview::format_tool_summary;
 
 /// Runs the RPC event reader, processing events from the given async reader.
 ///
@@ -48,7 +50,7 @@ pub async fn run_rpc_event_reader<R>(
     let mut received_any_event = false;
     // Accumulates raw text deltas so markdown is rendered from the full
     // buffer rather than per-chunk (mirrors TuiStreamHandler behaviour).
-    let mut text_accumulator = TextAccumulator::new();
+    let mut text_accumulator = TextAccumulator::default();
 
     loop {
         tokio::select! {
@@ -130,92 +132,9 @@ pub async fn run_rpc_event_reader<R>(
     }
 }
 
-/// Accumulates text deltas and non-text blocks in chronological order,
-/// mirroring the `TuiStreamHandler` content-block approach so that
-/// markdown is rendered from the full accumulated text rather than
-/// per-chunk.
-struct TextAccumulator {
-    /// Chronological content blocks for the current iteration.
-    blocks: Vec<ContentBlock>,
-    /// Current unfrozen text buffer.
-    current_text: String,
-}
-
-enum ContentBlock {
-    Text(String),
-    NonText(Line<'static>),
-}
-
-fn format_error_line(code: &str, message: &str) -> Line<'static> {
-    let clean = sanitize_tui_inline_text(message);
-    if code == "EXECUTION_ERROR" {
-        Line::from(vec![
-            Span::styled("  ↳ ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                format!("\u{2717} Error: {}", clean),
-                Style::default().fg(Color::Red),
-            ),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(
-                format!("\u{26A0} [{code}] "),
-                Style::default().fg(Color::Yellow),
-            ),
-            Span::raw(clean),
-        ])
-    }
-}
-
-impl TextAccumulator {
-    fn new() -> Self {
-        Self {
-            blocks: Vec::new(),
-            current_text: String::new(),
-        }
-    }
-
-    /// Append a text delta and re-render all lines into the buffer.
-    fn push_text(&mut self, delta: &str, lines_handle: &Arc<Mutex<Vec<Line<'static>>>>) {
-        self.current_text.push_str(delta);
-        self.rebuild_lines(lines_handle);
-    }
-
-    /// Freeze current text, add a non-text line, and re-render.
-    fn push_non_text(
-        &mut self,
-        line: Line<'static>,
-        lines_handle: &Arc<Mutex<Vec<Line<'static>>>>,
-    ) {
-        if !self.current_text.is_empty() {
-            self.blocks
-                .push(ContentBlock::Text(std::mem::take(&mut self.current_text)));
-        }
-        self.blocks.push(ContentBlock::NonText(line));
-        self.rebuild_lines(lines_handle);
-    }
-
-    /// Reset for a new iteration.
-    fn reset(&mut self) {
-        self.blocks.clear();
-        self.current_text.clear();
-    }
-
-    /// Re-render all accumulated content into the shared lines buffer.
-    fn rebuild_lines(&self, lines_handle: &Arc<Mutex<Vec<Line<'static>>>>) {
-        let mut all_lines = Vec::new();
-        for block in &self.blocks {
-            match block {
-                ContentBlock::Text(t) => all_lines.extend(text_to_lines(t)),
-                ContentBlock::NonText(l) => all_lines.push(l.clone()),
-            }
-        }
-        if !self.current_text.is_empty() {
-            all_lines.extend(text_to_lines(&self.current_text));
-        }
-        if let Ok(mut buf) = lines_handle.lock() {
-            *buf = all_lines;
-        }
+fn replace_lines(handle: &Mutex<Vec<Line<'static>>>, lines: Vec<Line<'static>>) {
+    if let Ok(mut buf) = handle.lock() {
+        *buf = lines;
     }
 }
 
@@ -251,7 +170,7 @@ fn apply_rpc_event(event: &RpcEvent, state: &Arc<Mutex<TuiState>>, acc: &mut Tex
             s.pending_backend = Some(backend.clone());
 
             // Reset accumulator for the new iteration
-            acc.reset();
+            *acc = TextAccumulator::default();
 
             // Start a new iteration buffer with metadata
             // (this also resets the rpc text accumulation buffer)
@@ -286,7 +205,7 @@ fn apply_rpc_event(event: &RpcEvent, state: &Arc<Mutex<TuiState>>, acc: &mut Tex
 
         RpcEvent::TextDelta { delta, .. } => {
             if let Some(handle) = s.latest_iteration_lines_handle() {
-                acc.push_text(delta, &handle);
+                replace_lines(&handle, acc.push_text(delta));
             }
 
             s.last_event = Some("text_delta".to_string());
@@ -296,28 +215,15 @@ fn apply_rpc_event(event: &RpcEvent, state: &Arc<Mutex<TuiState>>, acc: &mut Tex
         RpcEvent::ToolCallStart {
             tool_name, input, ..
         } => {
-            // ACP titles can be descriptive ("Reading /path/to/file") or bare ("read").
-            // If the title already contains context (has a space), use it as-is.
-            // Otherwise try to extract a summary from the input JSON.
-            let mut spans = vec![Span::styled(
-                format!("\u{2699} [{}]", tool_name),
-                Style::default().fg(Color::Blue),
-            )];
-
-            if !tool_name.contains(' ')
-                && let Some(summary) = format_tool_summary(tool_name, input)
-            {
-                let summary = sanitize_tui_inline_text(&summary);
-                spans.push(Span::styled(
-                    format!(" {}", summary),
-                    Style::default().fg(Color::DarkGray),
-                ));
-            }
-
-            let line = Line::from(spans);
-
+            // Descriptive ACP titles already contain the call context.
             if let Some(handle) = s.latest_iteration_lines_handle() {
-                acc.push_non_text(line, &handle);
+                let summary = if tool_name.contains(' ') {
+                    None
+                } else {
+                    format_tool_summary(tool_name, input)
+                };
+                let line = tool_call_line(tool_name, summary);
+                replace_lines(&handle, acc.push_line(line));
             }
 
             s.last_event = Some("tool_call_start".to_string());
@@ -327,31 +233,10 @@ fn apply_rpc_event(event: &RpcEvent, state: &Arc<Mutex<TuiState>>, acc: &mut Tex
         RpcEvent::ToolCallEnd {
             output, is_error, ..
         } => {
-            let display = format_tool_result(output);
-            if display.is_empty() {
-                s.last_event = Some("tool_call_end".to_string());
-                s.last_event_at = Some(Instant::now());
-                return;
-            }
-
-            let clean = sanitize_tui_inline_text(&display);
-            let truncated = truncate(&clean, 200);
-            let line = if *is_error {
-                Line::from(vec![
-                    Span::styled("  ↳ ", Style::default().fg(Color::DarkGray)),
-                    Span::styled("✗ ", Style::default().fg(Color::Red)),
-                    Span::styled(truncated, Style::default().fg(Color::Red)),
-                ])
-            } else {
-                Line::from(vec![
-                    Span::styled("  ↳ ", Style::default().fg(Color::DarkGray)),
-                    Span::styled("✓ ", Style::default().fg(Color::Green)),
-                    Span::styled(truncated, Style::default().fg(Color::DarkGray)),
-                ])
-            };
-
-            if let Some(handle) = s.latest_iteration_lines_handle() {
-                acc.push_non_text(line, &handle);
+            if let Some(line) = tool_result_line(output, *is_error)
+                && let Some(handle) = s.latest_iteration_lines_handle()
+            {
+                replace_lines(&handle, acc.push_line(line));
             }
 
             s.last_event = Some("tool_call_end".to_string());
@@ -361,7 +246,7 @@ fn apply_rpc_event(event: &RpcEvent, state: &Arc<Mutex<TuiState>>, acc: &mut Tex
         RpcEvent::Error { code, message, .. } => {
             let line = format_error_line(code, message);
             if let Some(handle) = s.latest_iteration_lines_handle() {
-                acc.push_non_text(line, &handle);
+                replace_lines(&handle, acc.push_line(line));
             }
 
             s.last_event = Some("error".to_string());
@@ -463,7 +348,7 @@ fn apply_rpc_event(event: &RpcEvent, state: &Arc<Mutex<TuiState>>, acc: &mut Tex
                 ),
             ]);
             if let Some(handle) = s.latest_iteration_lines_handle() {
-                acc.push_non_text(line, &handle);
+                replace_lines(&handle, acc.push_line(line));
             }
             s.last_event = Some("wave_started".to_string());
             s.last_event_at = Some(Instant::now());
@@ -499,7 +384,7 @@ fn apply_rpc_event(event: &RpcEvent, state: &Arc<Mutex<TuiState>>, acc: &mut Tex
                 )),
             ]);
             if let Some(handle) = s.latest_iteration_lines_handle() {
-                acc.push_non_text(line, &handle);
+                replace_lines(&handle, acc.push_line(line));
             }
             s.last_event = Some("wave_worker_done".to_string());
             s.last_event_at = Some(Instant::now());
@@ -568,7 +453,7 @@ fn apply_rpc_event(event: &RpcEvent, state: &Arc<Mutex<TuiState>>, acc: &mut Tex
                 Style::default().fg(color),
             ));
             if let Some(handle) = s.latest_iteration_lines_handle() {
-                acc.push_non_text(line, &handle);
+                replace_lines(&handle, acc.push_line(line));
             }
             s.last_event = Some("wave_completed".to_string());
             s.last_event_at = Some(Instant::now());
@@ -587,7 +472,61 @@ mod tests {
     }
 
     fn make_acc() -> TextAccumulator {
-        TextAccumulator::new()
+        TextAccumulator::default()
+    }
+
+    fn builder_iteration(backend: &str) -> (Arc<Mutex<TuiState>>, TextAccumulator) {
+        let state = make_state();
+        let mut acc = make_acc();
+
+        apply_rpc_event(
+            &RpcEvent::IterationStart {
+                iteration: 1,
+                max_iterations: None,
+                hat: "builder".to_string(),
+                hat_display: "🔨Builder".to_string(),
+                backend: backend.to_string(),
+                started_at: 0,
+            },
+            &state,
+            &mut acc,
+        );
+        (state, acc)
+    }
+
+    #[test]
+    fn tool_failures_and_warnings_keep_distinct_styles_and_skip_empty_results() {
+        let (state, mut acc) = builder_iteration("pi");
+        for output in ["", "file missing"] {
+            apply_rpc_event(
+                &RpcEvent::ToolCallEnd {
+                    iteration: 1,
+                    tool_call_id: "tool_1".into(),
+                    output: output.into(),
+                    is_error: true,
+                    duration_ms: 5,
+                },
+                &state,
+                &mut acc,
+            );
+        }
+        apply_rpc_event(
+            &RpcEvent::Error {
+                iteration: 1,
+                code: "LIMIT".into(),
+                message: "try again".into(),
+                recoverable: true,
+            },
+            &state,
+            &mut acc,
+        );
+        let s = state.lock().unwrap();
+        let lines = s.iterations[0].lines.lock().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].to_string(), "  ↳ ✗ file missing");
+        assert_eq!(lines[0].spans[2].style.fg, Some(Color::Red));
+        assert_eq!(lines[1].to_string(), "⚠ [LIMIT] try again");
+        assert_eq!(lines[1].spans[0].style.fg, Some(Color::Yellow));
     }
 
     #[test]
@@ -639,19 +578,7 @@ mod tests {
 
     #[test]
     fn test_text_delta_appends_content() {
-        let state = make_state();
-        let mut acc = make_acc();
-
-        // Start an iteration first
-        let start_event = RpcEvent::IterationStart {
-            iteration: 1,
-            max_iterations: None,
-            hat: "builder".to_string(),
-            hat_display: "🔨Builder".to_string(),
-            backend: "claude".to_string(),
-            started_at: 0,
-        };
-        apply_rpc_event(&start_event, &state, &mut acc);
+        let (state, mut acc) = builder_iteration("claude");
 
         // Now add text
         let text_event = RpcEvent::TextDelta {
@@ -667,19 +594,7 @@ mod tests {
 
     #[test]
     fn test_tool_call_start_adds_header() {
-        let state = make_state();
-        let mut acc = make_acc();
-
-        // Start an iteration first
-        let start_event = RpcEvent::IterationStart {
-            iteration: 1,
-            max_iterations: None,
-            hat: "builder".to_string(),
-            hat_display: "🔨Builder".to_string(),
-            backend: "claude".to_string(),
-            started_at: 0,
-        };
-        apply_rpc_event(&start_event, &state, &mut acc);
+        let (state, mut acc) = builder_iteration("claude");
 
         let tool_event = RpcEvent::ToolCallStart {
             iteration: 1,
@@ -696,21 +611,7 @@ mod tests {
 
     #[test]
     fn test_tool_call_start_sanitizes_multiline_summary() {
-        let state = make_state();
-        let mut acc = make_acc();
-
-        apply_rpc_event(
-            &RpcEvent::IterationStart {
-                iteration: 1,
-                max_iterations: None,
-                hat: "builder".to_string(),
-                hat_display: "🔨Builder".to_string(),
-                backend: "claude".to_string(),
-                started_at: 0,
-            },
-            &state,
-            &mut acc,
-        );
+        let (state, mut acc) = builder_iteration("claude");
 
         apply_rpc_event(
             &RpcEvent::ToolCallStart {
@@ -732,21 +633,7 @@ mod tests {
 
     #[test]
     fn test_tool_call_end_sanitizes_multiline_result_preview() {
-        let state = make_state();
-        let mut acc = make_acc();
-
-        apply_rpc_event(
-            &RpcEvent::IterationStart {
-                iteration: 1,
-                max_iterations: None,
-                hat: "builder".to_string(),
-                hat_display: "🔨Builder".to_string(),
-                backend: "pi".to_string(),
-                started_at: 0,
-            },
-            &state,
-            &mut acc,
-        );
+        let (state, mut acc) = builder_iteration("pi");
 
         apply_rpc_event(
             &RpcEvent::ToolCallEnd {
@@ -768,21 +655,7 @@ mod tests {
 
     #[test]
     fn test_execution_error_preserves_order_with_following_text() {
-        let state = make_state();
-        let mut acc = make_acc();
-
-        apply_rpc_event(
-            &RpcEvent::IterationStart {
-                iteration: 1,
-                max_iterations: None,
-                hat: "builder".to_string(),
-                hat_display: "🔨Builder".to_string(),
-                backend: "pi".to_string(),
-                started_at: 0,
-            },
-            &state,
-            &mut acc,
-        );
+        let (state, mut acc) = builder_iteration("pi");
 
         apply_rpc_event(
             &RpcEvent::TextDelta {

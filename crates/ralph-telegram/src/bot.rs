@@ -201,13 +201,7 @@ fn strip_header(line: &str) -> Option<&str> {
 
 /// Strip list item prefix (- or *) and return the item text.
 fn strip_list_item(line: &str) -> Option<&str> {
-    if let Some(rest) = line.strip_prefix("- ") {
-        Some(rest)
-    } else if let Some(rest) = line.strip_prefix("* ") {
-        Some(rest)
-    } else {
-        None
-    }
+    line.strip_prefix("- ").or_else(|| line.strip_prefix("* "))
 }
 
 /// Convert inline markdown (bold and inline code) within already-escaped HTML text.
@@ -215,64 +209,29 @@ fn strip_list_item(line: &str) -> Option<&str> {
 /// Processes `**bold**` → `<b>bold</b>` and `` `code` `` → `<code>code</code>`.
 /// Since input is already HTML-escaped, bold delimiters (`**`) and backticks
 /// appear literally and won't conflict with HTML entities.
-fn convert_inline(escaped: &str) -> String {
-    let mut out = String::with_capacity(escaped.len());
-    let chars: Vec<char> = escaped.chars().collect();
-    let len = chars.len();
-    let mut i = 0;
-
-    while i < len {
-        // Inline code: `...`
-        if chars[i] == '`'
-            && let Some(end) = find_closing_backtick(&chars, i + 1)
+fn convert_inline(mut text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    while let Some(ch) = text.chars().next() {
+        let (delimiter, open, close) = if ch == '`' {
+            ("`", "<code>", "</code>")
+        } else {
+            ("**", "<b>", "</b>")
+        };
+        if let Some(rest) = text.strip_prefix(delimiter)
+            && let Some((content, remaining)) = rest.split_once(delimiter)
         {
-            out.push_str("<code>");
-            for c in &chars[i + 1..end] {
-                out.push(*c);
-            }
-            out.push_str("</code>");
-            i = end + 1;
-            continue;
+            out.push_str(open);
+            out.push_str(content);
+            out.push_str(close);
+            text = remaining;
+        } else {
+            // Unmatched markup is literal. Advance one character so a later
+            // delimiter can still match, including after a run of asterisks.
+            out.push(ch);
+            text = &text[ch.len_utf8()..];
         }
-
-        // Bold: **...**
-        if i + 1 < len
-            && chars[i] == '*'
-            && chars[i + 1] == '*'
-            && let Some(end) = find_closing_double_star(&chars, i + 2)
-        {
-            out.push_str("<b>");
-            for c in &chars[i + 2..end] {
-                out.push(*c);
-            }
-            out.push_str("</b>");
-            i = end + 2;
-            continue;
-        }
-
-        out.push(chars[i]);
-        i += 1;
     }
-
     out
-}
-
-/// Find closing backtick starting from position `start`.
-fn find_closing_backtick(chars: &[char], start: usize) -> Option<usize> {
-    (start..chars.len()).find(|&j| chars[j] == '`')
-}
-
-/// Find closing `**` starting from position `start`.
-fn find_closing_double_star(chars: &[char], start: usize) -> Option<usize> {
-    let len = chars.len();
-    let mut j = start;
-    while j + 1 < len {
-        if chars[j] == '*' && chars[j + 1] == '*' {
-            return Some(j);
-        }
-        j += 1;
-    }
-    None
 }
 
 #[async_trait]

@@ -13,13 +13,18 @@ import { initializeDatabase, getDatabase } from "../db/connection";
 import { tasks } from "../db/schema";
 import { appRouter, createContext } from "./trpc";
 
+function resetTasks() {
+  initializeDatabase(getDatabase(":memory:"));
+  const db = getDatabase();
+  db.delete(tasks).run();
+  return db;
+}
+
 describe("task schema supports new fields for UX improvements", () => {
   let taskRepository: TaskRepository;
 
   beforeEach(() => {
-    initializeDatabase(getDatabase(":memory:"));
-    const db = getDatabase();
-    db.delete(tasks).run();
+    const db = resetTasks();
     taskRepository = new TaskRepository(db);
   });
 
@@ -125,9 +130,7 @@ describe("task list and get endpoints return new fields", () => {
   let taskRepository: TaskRepository;
 
   beforeEach(() => {
-    initializeDatabase(getDatabase(":memory:"));
-    const db = getDatabase();
-    db.delete(tasks).run();
+    const db = resetTasks();
     taskRepository = new TaskRepository(db);
   });
 
@@ -195,22 +198,19 @@ describe("task list and get endpoints return new fields", () => {
  */
 describe("task.delete endpoint state validation (security)", () => {
   beforeEach(() => {
-    initializeDatabase(getDatabase(":memory:"));
-    const db = getDatabase();
-    db.delete(tasks).run();
+    resetTasks();
   });
+
+  function seedTask(id: string, title: string, status: string) {
+    const ctx = createContext(getDatabase());
+    const caller = appRouter.createCaller(ctx);
+    ctx.taskRepository.create({ id, title, status, priority: 2 });
+    return { ctx, caller };
+  }
 
   it("rejects deletion of running tasks", async () => {
     // Given: A task in running state
-    const ctx = createContext(getDatabase());
-    const caller = appRouter.createCaller(ctx);
-
-    ctx.taskRepository.create({
-      id: "running-task",
-      title: "Running task",
-      status: "running",
-      priority: 2,
-    });
+    const { ctx, caller } = seedTask("running-task", "Running task", "running");
 
     // When/Then: Attempting to delete should fail
     await assert.rejects(
@@ -233,15 +233,7 @@ describe("task.delete endpoint state validation (security)", () => {
 
   it("rejects deletion of open tasks", async () => {
     // Given: A task in open state
-    const ctx = createContext(getDatabase());
-    const caller = appRouter.createCaller(ctx);
-
-    ctx.taskRepository.create({
-      id: "open-task",
-      title: "Open task",
-      status: "open",
-      priority: 2,
-    });
+    const { caller } = seedTask("open-task", "Open task", "open");
 
     // When/Then: Attempting to delete should fail
     await assert.rejects(
@@ -260,15 +252,7 @@ describe("task.delete endpoint state validation (security)", () => {
 
   it("rejects deletion of pending tasks", async () => {
     // Given: A task in pending state
-    const ctx = createContext(getDatabase());
-    const caller = appRouter.createCaller(ctx);
-
-    ctx.taskRepository.create({
-      id: "pending-task",
-      title: "Pending task",
-      status: "pending",
-      priority: 2,
-    });
+    const { caller } = seedTask("pending-task", "Pending task", "pending");
 
     // When/Then: Attempting to delete should fail
     await assert.rejects(
@@ -287,15 +271,7 @@ describe("task.delete endpoint state validation (security)", () => {
 
   it("allows deletion of failed tasks", async () => {
     // Given: A task in failed state
-    const ctx = createContext(getDatabase());
-    const caller = appRouter.createCaller(ctx);
-
-    ctx.taskRepository.create({
-      id: "failed-task",
-      title: "Failed task",
-      status: "failed",
-      priority: 2,
-    });
+    const { ctx, caller } = seedTask("failed-task", "Failed task", "failed");
 
     // When: Deleting the task
     const result = await caller.task.delete({ id: "failed-task" });
@@ -310,15 +286,7 @@ describe("task.delete endpoint state validation (security)", () => {
 
   it("allows deletion of closed tasks", async () => {
     // Given: A task in closed state
-    const ctx = createContext(getDatabase());
-    const caller = appRouter.createCaller(ctx);
-
-    ctx.taskRepository.create({
-      id: "closed-task",
-      title: "Closed task",
-      status: "closed",
-      priority: 2,
-    });
+    const { ctx, caller } = seedTask("closed-task", "Closed task", "closed");
 
     // When: Deleting the task
     const result = await caller.task.delete({ id: "closed-task" });

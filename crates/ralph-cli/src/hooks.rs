@@ -352,8 +352,6 @@ fn non_empty_trimmed(value: &str) -> Option<String> {
 }
 
 fn print_human_report(report: &HooksValidateReport, use_colors: bool) {
-    use crate::display::colors;
-
     println!("Hooks validation for {}", report.source);
     println!();
     println!("Hooks enabled: {}", report.hooks_enabled);
@@ -370,37 +368,17 @@ fn print_human_report(report: &HooksValidateReport, use_colors: bool) {
 
     println!();
 
-    let result = if report.pass { "PASS" } else { "FAIL" };
     let detail = if report.diagnostics.is_empty() {
         String::new()
     } else {
         format!(" ({} issue(s))", report.diagnostics.len())
     };
 
-    if use_colors {
-        let color = if report.pass {
-            colors::GREEN
-        } else {
-            colors::RED
-        };
-        println!(
-            "Result: {color}{result}{reset}{detail}",
-            reset = colors::RESET
-        );
-    } else {
-        println!("Result: {result}{detail}");
-    }
+    crate::display::print_verdict(report.pass, &detail, use_colors);
 }
 
 fn print_human_diagnostic(diagnostic: &HooksDiagnostic, use_colors: bool) {
-    use crate::display::colors;
-
-    let status = if use_colors {
-        format!("{}FAIL{}", colors::RED, colors::RESET)
-    } else {
-        "FAIL".to_string()
-    };
-
+    let status = crate::display::Styled(use_colors, crate::display::colors::RED, "FAIL");
     let mut lines = diagnostic.message.lines();
     let first_line = lines.next().unwrap_or_default();
     println!("  {status} {}: {first_line}", diagnostic.code);

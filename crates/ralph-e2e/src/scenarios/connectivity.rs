@@ -8,11 +8,13 @@
 //! These are the most fundamental tests and should pass before running
 //! more complex scenarios.
 
-use super::{Assertions, ScenarioError, TestScenario};
+use super::{
+    AssertionBuilder, Assertions, ScenarioError, SingleRunScenario, config, create_dir, truncate,
+    write_config,
+};
 use crate::Backend;
-use crate::executor::{PromptSource, RalphExecutor, ScenarioConfig};
-use crate::models::TestResult;
-use async_trait::async_trait;
+use crate::executor::{ExecutionResult, ScenarioConfig};
+use crate::models::Assertion;
 use std::path::Path;
 
 /// Test scenario that verifies basic connectivity to any backend.
@@ -35,51 +37,22 @@ use std::path::Path;
 /// assert_eq!(scenario.tier(), "Tier 1: Connectivity");
 /// assert!(scenario.supported_backends().contains(&Backend::Claude));
 /// ```
-pub struct ConnectivityScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct ConnectivityScenario;
 
 impl ConnectivityScenario {
-    /// Creates a new connectivity scenario.
     pub fn new() -> Self {
-        Self {
-            id: "connect".to_string(),
-            description: "Verifies basic backend connectivity and authentication".to_string(),
-            tier: "Tier 1: Connectivity".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for ConnectivityScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for ConnectivityScenario {
+    const ID: &'static str = "connect";
+    const DESCRIPTION: &'static str = "Verifies basic backend connectivity and authentication";
+    const TIER: &'static str = "Tier 1: Connectivity";
 
-#[async_trait]
-impl TestScenario for ConnectivityScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    // Uses default supported_backends() which returns all backends
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         // Create backend-specific ralph.yml
         let config_content = format!(
@@ -95,132 +68,48 @@ event_loop:
             backend.as_config_str()
         );
 
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+        write_config(workspace, &config_content)?;
 
         // Simple connectivity test prompt
         let prompt = r#"You are testing connectivity. Your ONLY task is to respond with the exact word "PONG" (nothing else)."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        Ok(config(prompt, 1, backend.default_timeout()))
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        // Build assertions
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.response_contains_pong(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        Assertions::functional(execution, [self.response_contains_pong(execution)])
     }
 }
 
 impl ConnectivityScenario {
     /// Asserts that the response contains "PONG".
-    fn response_contains_pong(
-        &self,
-        result: &crate::executor::ExecutionResult,
-    ) -> crate::models::Assertion {
+    fn response_contains_pong(&self, result: &ExecutionResult) -> Assertion {
         let contains_pong = result.stdout.to_uppercase().contains("PONG");
 
-        super::AssertionBuilder::new("Response contains PONG")
+        AssertionBuilder::new("Response contains PONG")
             .expected("Output contains 'PONG'")
             .actual(if contains_pong {
                 "Found PONG in response".to_string()
             } else {
                 format!("PONG not found. Output: {}", truncate(&result.stdout, 100))
             })
-            .build()
-            .with_passed(contains_pong)
-    }
-}
-
-/// Extension trait for with_passed.
-trait AssertionExt {
-    fn with_passed(self, passed: bool) -> Self;
-}
-
-impl AssertionExt for crate::models::Assertion {
-    fn with_passed(mut self, passed: bool) -> Self {
-        self.passed = passed;
-        self
-    }
-}
-
-/// Truncates a string to the given length, adding "..." if truncated.
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        // Note: `max_len` is a byte-count upper bound.
-        // We must back off to a valid UTF-8 character boundary; otherwise slicing `&s[..N]` can
-        // panic when the output contains multi-byte characters (e.g. CJK, emoji).
-        let mut boundary = max_len.min(s.len());
-        while boundary > 0 && !s.is_char_boundary(boundary) {
-            boundary -= 1;
-        }
-        format!("{}...", &s[..boundary])
+            .check(contains_pong)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
+    use crate::scenarios::TestScenario;
+    use crate::scenarios::support::{cleanup_workspace, run_live, test_workspace};
     use std::fs;
     use std::time::Duration;
 
     #[test]
-    fn test_truncate_does_not_panic_on_multibyte_chars() {
+    fn test_truncate_respects_utf8_boundaries() {
         let s = format!("{}✅{}", "x".repeat(99), "y".repeat(10));
         let out = truncate(&s, 100);
-        for _ in out.chars() {}
-    }
-
-    fn test_workspace(test_name: &str) -> std::path::PathBuf {
-        env::temp_dir().join(format!(
-            "ralph-e2e-connectivity-{}-{}",
-            test_name,
-            std::process::id()
-        ))
-    }
-
-    fn cleanup_workspace(path: &std::path::PathBuf) {
-        if path.exists() {
-            fs::remove_dir_all(path).ok();
-        }
+        assert_eq!(out, format!("{}...", "x".repeat(99)));
     }
 
     fn mock_execution_result(has_pong: bool) -> crate::executor::ExecutionResult {
@@ -242,19 +131,6 @@ mod tests {
     }
 
     #[test]
-    fn test_connectivity_scenario_new() {
-        let scenario = ConnectivityScenario::new();
-        assert_eq!(scenario.id(), "connect");
-        assert_eq!(scenario.tier(), "Tier 1: Connectivity");
-    }
-
-    #[test]
-    fn test_connectivity_scenario_default() {
-        let scenario = ConnectivityScenario::default();
-        assert_eq!(scenario.id(), "connect");
-    }
-
-    #[test]
     fn test_connectivity_supports_all_backends() {
         let scenario = ConnectivityScenario::new();
         let supported = scenario.supported_backends();
@@ -265,7 +141,7 @@ mod tests {
 
     #[test]
     fn test_connectivity_setup_claude() {
-        let workspace = test_workspace("setup-claude");
+        let workspace = test_workspace("connectivity", "setup-claude");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = ConnectivityScenario::new();
@@ -284,7 +160,7 @@ mod tests {
 
     #[test]
     fn test_connectivity_setup_kiro() {
-        let workspace = test_workspace("setup-kiro");
+        let workspace = test_workspace("connectivity", "setup-kiro");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = ConnectivityScenario::new();
@@ -301,7 +177,7 @@ mod tests {
 
     #[test]
     fn test_connectivity_setup_opencode() {
-        let workspace = test_workspace("setup-opencode");
+        let workspace = test_workspace("connectivity", "setup-opencode");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = ConnectivityScenario::new();
@@ -335,27 +211,11 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_connectivity_full_run_claude() {
-        let workspace = test_workspace("full-claude");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = ConnectivityScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            ConnectivityScenario::new(),
+            test_workspace("connectivity", "full-claude"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 }

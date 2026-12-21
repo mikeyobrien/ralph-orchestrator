@@ -309,19 +309,15 @@ fn test_memory_list_empty() -> Result<()> {
 }
 
 #[test]
-fn test_memory_list_json_format() -> Result<()> {
-    let temp_dir = TempDir::new()?;
-    let temp_path = temp_dir.path();
-
-    ralph_memory_ok(temp_path, &["add", "test memory"]);
-
-    let stdout = ralph_memory_ok(temp_path, &["list", "--format", "json"]);
-
-    // Should be valid JSON array
-    let parsed: Vec<serde_json::Value> = serde_json::from_str(&stdout)?;
-    assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0]["content"], "test memory");
-
+fn test_memory_list_and_prime_json_format() -> Result<()> {
+    for (command, content) in [("list", "test memory"), ("prime", "json prime test")] {
+        let dir = TempDir::new()?;
+        ralph_memory_ok(dir.path(), &["add", content]);
+        let stdout = ralph_memory_ok(dir.path(), &[command, "--format", "json"]);
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&stdout)?;
+        assert_eq!(parsed.len(), 1, "{command}");
+        assert_eq!(parsed[0]["content"], content, "{command}");
+    }
     Ok(())
 }
 
@@ -348,23 +344,21 @@ fn test_memory_show_by_id() -> Result<()> {
 }
 
 #[test]
-fn test_memory_show_not_found() -> Result<()> {
-    let temp_dir = TempDir::new()?;
-    let temp_path = temp_dir.path();
-
-    ralph_memory_ok(temp_path, &["init"]);
-
-    // Try to show non-existent ID
-    let output = ralph_memory(temp_path, &["show", "mem-0000000000-xxxx"]);
-
-    assert!(!output.status.success(), "Should fail for non-existent ID");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("not found") || stderr.contains("Not found"),
-        "Should indicate not found: {}",
-        stderr
-    );
-
+fn test_memory_show_and_delete_not_found() -> Result<()> {
+    for command in ["show", "delete"] {
+        let dir = TempDir::new()?;
+        ralph_memory_ok(dir.path(), &["init"]);
+        let output = ralph_memory(dir.path(), &[command, "mem-0000000000-xxxx"]);
+        assert!(
+            !output.status.success(),
+            "{command} accepted a nonexistent ID"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("not found") || stderr.contains("Not found"),
+            "{command}: {stderr}"
+        );
+    }
     Ok(())
 }
 
@@ -414,27 +408,6 @@ fn test_memory_delete_removes_entry() -> Result<()> {
     let content_after = fs::read_to_string(temp_path.join(".ralph/agent/memories.md"))?;
     assert!(!content_after.contains("to be deleted"));
     assert!(!content_after.contains(memory_id));
-
-    Ok(())
-}
-
-#[test]
-fn test_memory_delete_not_found() -> Result<()> {
-    let temp_dir = TempDir::new()?;
-    let temp_path = temp_dir.path();
-
-    ralph_memory_ok(temp_path, &["init"]);
-
-    // Try to delete non-existent ID
-    let output = ralph_memory(temp_path, &["delete", "mem-0000000000-xxxx"]);
-
-    assert!(!output.status.success(), "Should fail for non-existent ID");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("not found") || stderr.contains("Not found"),
-        "Should indicate not found: {}",
-        stderr
-    );
 
     Ok(())
 }
@@ -639,22 +612,6 @@ fn test_memory_prime_filter_by_tags() -> Result<()> {
 
     assert!(stdout.contains("docker memory"));
     assert!(!stdout.contains("nginx memory"));
-
-    Ok(())
-}
-
-#[test]
-fn test_memory_prime_json_format() -> Result<()> {
-    let temp_dir = TempDir::new()?;
-    let temp_path = temp_dir.path();
-
-    ralph_memory_ok(temp_path, &["add", "json prime test"]);
-
-    let stdout = ralph_memory_ok(temp_path, &["prime", "--format", "json"]);
-
-    let parsed: Vec<serde_json::Value> = serde_json::from_str(&stdout)?;
-    assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0]["content"], "json prime test");
 
     Ok(())
 }

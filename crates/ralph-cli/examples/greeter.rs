@@ -30,22 +30,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_greet_simple_name() {
-        assert_eq!(greet("Alice"), "Hello, Alice!");
-    }
-
-    #[test]
-    fn test_greet_full_name() {
-        assert_eq!(greet("Bob Smith"), "Hello, Bob Smith!");
-    }
-
-    #[test]
-    fn test_greet_empty_name() {
-        assert_eq!(greet(""), "Hello, !");
-    }
-
-    #[test]
-    fn test_greet_with_special_characters() {
-        assert_eq!(greet("José"), "Hello, José!");
+    fn test_greet_names() {
+        for (name, greeting) in [
+            ("Alice", "Hello, Alice!"),
+            ("Bob Smith", "Hello, Bob Smith!"),
+            ("", "Hello, !"),
+            ("José", "Hello, José!"),
+        ] {
+            assert_eq!(greet(name), greeting);
+        }
     }
 }

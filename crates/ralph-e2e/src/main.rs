@@ -86,6 +86,8 @@ pub enum Backend {
     Claude,
     /// Test Kiro backend only
     Kiro,
+    /// Test Antigravity (agy) backend only
+    Agy,
     /// Test OpenCode backend only
     Opencode,
 }
@@ -96,6 +98,7 @@ impl std::fmt::Display for Backend {
             Backend::All => write!(f, "all"),
             Backend::Claude => write!(f, "claude"),
             Backend::Kiro => write!(f, "kiro"),
+            Backend::Agy => write!(f, "agy"),
             Backend::Opencode => write!(f, "opencode"),
         }
     }
@@ -108,6 +111,7 @@ impl Backend {
             Backend::All => None,
             Backend::Claude => Some(LibBackend::Claude),
             Backend::Kiro => Some(LibBackend::Kiro),
+            Backend::Agy => Some(LibBackend::Agy),
             Backend::Opencode => Some(LibBackend::OpenCode),
         }
     }

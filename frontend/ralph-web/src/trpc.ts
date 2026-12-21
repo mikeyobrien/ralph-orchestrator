@@ -22,7 +22,7 @@ function prefixFor(scope: string, method: string): QueryKey {
   return [QUERY_NAMESPACE, scope, method] as const;
 }
 
-function createQueryProcedure<TInput, TRpcResult, TResult>(config: {
+function createQueryProcedure<TInput, TRpcResult, TResult = TRpcResult>(config: {
   scope: string;
   method: string;
   mapInput?: (input?: TInput) => unknown;
@@ -45,7 +45,7 @@ function createQueryProcedure<TInput, TRpcResult, TResult>(config: {
   };
 }
 
-function createMutationProcedure<TInput, TRpcResult, TResult>(config: {
+function createMutationProcedure<TInput, TRpcResult, TResult = TRpcResult>(config: {
   method: string;
   mapInput?: (input: TInput) => unknown;
   mapResult?: (result: TRpcResult, input: TInput) => TResult;
@@ -110,72 +110,41 @@ function useRpcUtils() {
   const invalidatePrefix = (scope: string, method: string) =>
     queryClient.invalidateQueries({ queryKey: prefixFor(scope, method) });
 
-  const invalidateExact = (scope: string, method: string, input?: unknown) =>
-    queryClient.invalidateQueries({
-      queryKey: keyFor(scope, method, input),
-      exact: true,
-    });
+  // Procedures with no inputs always invalidate all cached variants.
+  const all = (scope: string, method: string) => ({
+    invalidate: () => invalidatePrefix(scope, method),
+  });
+
+  const byInput = (scope: string, method: string) => ({
+    invalidate: (input?: unknown) =>
+      input === undefined
+        ? invalidatePrefix(scope, method)
+        : queryClient.invalidateQueries({ queryKey: keyFor(scope, method, input), exact: true }),
+  });
 
   return {
     task: {
-      list: {
-        invalidate: (input?: unknown) =>
-          input === undefined
-            ? invalidatePrefix("task", "task.list")
-            : invalidateExact("task", "task.list", input),
-      },
-      ready: {
-        invalidate: () => invalidatePrefix("task", "task.ready"),
-      },
-      get: {
-        invalidate: (input?: unknown) =>
-          input === undefined
-            ? invalidatePrefix("task", "task.get")
-            : invalidateExact("task", "task.get", input),
-      },
+      list: byInput("task", "task.list"),
+      ready: all("task", "task.ready"),
+      get: byInput("task", "task.get"),
     },
     loops: {
-      list: {
-        invalidate: (input?: unknown) =>
-          input === undefined
-            ? invalidatePrefix("loop", "loop.list")
-            : invalidateExact("loop", "loop.list", input),
-      },
-      managerStatus: {
-        invalidate: () => invalidatePrefix("loop", "loop.status"),
-      },
+      list: byInput("loop", "loop.list"),
+      managerStatus: all("loop", "loop.status"),
     },
     planning: {
-      list: {
-        invalidate: () => invalidatePrefix("planning", "planning.list"),
-      },
-      get: {
-        invalidate: (input?: unknown) =>
-          input === undefined
-            ? invalidatePrefix("planning", "planning.get")
-            : invalidateExact("planning", "planning.get", input),
-      },
+      list: all("planning", "planning.list"),
+      get: byInput("planning", "planning.get"),
     },
     config: {
-      get: {
-        invalidate: () => invalidatePrefix("config", "config.get"),
-      },
+      get: all("config", "config.get"),
     },
     presets: {
-      list: {
-        invalidate: () => invalidatePrefix("preset", "preset.list"),
-      },
+      list: all("preset", "preset.list"),
     },
     collection: {
-      list: {
-        invalidate: () => invalidatePrefix("collection", "collection.list"),
-      },
-      get: {
-        invalidate: (input?: unknown) =>
-          input === undefined
-            ? invalidatePrefix("collection", "collection.get")
-            : invalidateExact("collection", "collection.get", input),
-      },
+      list: all("collection", "collection.list"),
+      get: byInput("collection", "collection.get"),
     },
   };
 }
@@ -187,14 +156,12 @@ export const trpc = {
     list: createQueryProcedure<{ status?: string; includeArchived?: boolean }, { tasks: any[] }, any[]>({
       scope: "task",
       method: "task.list",
-      mapInput: (input) => input ?? {},
       mapResult: (result) => result.tasks ?? [],
     }),
 
     get: createQueryProcedure<{ id: string }, { task: any }, any>({
       scope: "task",
       method: "task.get",
-      mapInput: (input) => input ?? {},
       mapResult: (result) => result.task,
     }),
 
@@ -226,32 +193,20 @@ export const trpc = {
       mapResult: (result) => result.task,
     }),
 
-    run: createMutationProcedure<{ id: string }, { success: boolean; queuedTaskId?: string; task?: any }, {
-      success: boolean;
-      queuedTaskId?: string;
-      task?: any;
-    }>({
+    run: createMutationProcedure<{ id: string }, { success: boolean; queuedTaskId?: string; task?: any }>({
       method: "task.run",
     }),
 
-    runAll: createMutationProcedure<void, { enqueued: number; errors: string[] }, { enqueued: number; errors: string[] }>({
+    runAll: createMutationProcedure<void, { enqueued: number; errors: string[] }>({
       method: "task.run_all",
       mapInput: () => ({}),
     }),
 
-    retry: createMutationProcedure<{ id: string }, { success: boolean; queuedTaskId?: string; task?: any }, {
-      success: boolean;
-      queuedTaskId?: string;
-      task?: any;
-    }>({
+    retry: createMutationProcedure<{ id: string }, { success: boolean; queuedTaskId?: string; task?: any }>({
       method: "task.retry",
     }),
 
-    executionStatus: createQueryProcedure<{ id: string }, { isQueued: boolean; queuePosition?: number; runnerPid?: number }, {
-      isQueued: boolean;
-      queuePosition?: number;
-      runnerPid?: number;
-    }>({
+    executionStatus: createQueryProcedure<{ id: string }, { isQueued: boolean; queuePosition?: number; runnerPid?: number }>({
       scope: "task",
       method: "task.status",
     }),
@@ -285,7 +240,7 @@ export const trpc = {
       mapResult: (result) => result.task,
     }),
 
-    delete: createMutationProcedure<{ id: string }, { success: boolean }, { success: boolean }>({
+    delete: createMutationProcedure<{ id: string }, { success: boolean }>({
       method: "task.delete",
     }),
 
@@ -310,47 +265,39 @@ export const trpc = {
         })) as any,
     },
 
-    managerStatus: createQueryProcedure<void, { running: boolean; intervalMs: number; lastProcessedAt?: string }, {
-      running: boolean;
-      intervalMs: number;
-      lastProcessedAt?: string;
-    }>({
+    managerStatus: createQueryProcedure<void, { running: boolean; intervalMs: number; lastProcessedAt?: string }>({
       scope: "loop",
       method: "loop.status",
       mapInput: () => ({}),
     }),
 
-    process: createMutationProcedure<void, { success: boolean }, { success: boolean }>({
+    process: createMutationProcedure<void, { success: boolean }>({
       method: "loop.process",
       mapInput: () => ({}),
     }),
 
-    prune: createMutationProcedure<void, { success: boolean }, { success: boolean }>({
+    prune: createMutationProcedure<void, { success: boolean }>({
       method: "loop.prune",
       mapInput: () => ({}),
     }),
 
-    retry: createMutationProcedure<{ id: string; steeringInput?: string }, { success: boolean }, { success: boolean }>({
+    retry: createMutationProcedure<{ id: string; steeringInput?: string }, { success: boolean }>({
       method: "loop.retry",
     }),
 
-    discard: createMutationProcedure<{ id: string }, { success: boolean }, { success: boolean }>({
+    discard: createMutationProcedure<{ id: string }, { success: boolean }>({
       method: "loop.discard",
     }),
 
-    stop: createMutationProcedure<{ id: string; force?: boolean }, { success: boolean }, { success: boolean }>({
+    stop: createMutationProcedure<{ id: string; force?: boolean }, { success: boolean }>({
       method: "loop.stop",
     }),
 
-    merge: createMutationProcedure<{ id: string; force?: boolean }, { success: boolean }, { success: boolean }>({
+    merge: createMutationProcedure<{ id: string; force?: boolean }, { success: boolean }>({
       method: "loop.merge",
     }),
 
-    triggerMergeTask: createMutationProcedure<{ loopId: string }, { success: boolean; taskId: string; queuedTaskId?: string }, {
-      success: boolean;
-      taskId: string;
-      queuedTaskId?: string;
-    }>({
+    triggerMergeTask: createMutationProcedure<{ loopId: string }, { success: boolean; taskId: string; queuedTaskId?: string }>({
       method: "loop.trigger_merge_task",
     }),
 
@@ -388,40 +335,33 @@ export const trpc = {
 
     respond: createMutationProcedure<
       { sessionId: string; promptId: string; response: string },
-      { success: boolean },
       { success: boolean }
     >({
       method: "planning.respond",
     }),
 
-    resume: createMutationProcedure<{ id: string }, { success: boolean }, { success: boolean }>({
+    resume: createMutationProcedure<{ id: string }, { success: boolean }>({
       method: "planning.resume",
     }),
 
-    delete: createMutationProcedure<{ id: string }, { success: boolean }, { success: boolean }>({
+    delete: createMutationProcedure<{ id: string }, { success: boolean }>({
       method: "planning.delete",
     }),
 
-    getArtifact: createQueryProcedure<{ sessionId: string; filename: string }, { filename: string; content: string }, {
-      filename: string;
-      content: string;
-    }>({
+    getArtifact: createQueryProcedure<{ sessionId: string; filename: string }, { filename: string; content: string }>({
       scope: "planning",
       method: "planning.get_artifact",
     }),
   },
 
   config: {
-    get: createQueryProcedure<void, { raw: string; parsed: Record<string, unknown> }, { raw: string; parsed: Record<string, unknown> }>({
+    get: createQueryProcedure<void, { raw: string; parsed: Record<string, unknown> }>({
       scope: "config",
       method: "config.get",
       mapInput: () => ({}),
     }),
 
-    update: createMutationProcedure<{ content: string }, { success: boolean; parsed: Record<string, unknown> }, {
-      success: boolean;
-      parsed: Record<string, unknown>;
-    }>({
+    update: createMutationProcedure<{ content: string }, { success: boolean; parsed: Record<string, unknown> }>({
       method: "config.update",
     }),
   },
@@ -459,11 +399,11 @@ export const trpc = {
       mapResult: (result) => result.collection,
     }),
 
-    delete: createMutationProcedure<{ id: string }, { success: boolean }, { success: boolean }>({
+    delete: createMutationProcedure<{ id: string }, { success: boolean }>({
       method: "collection.delete",
     }),
 
-    exportYaml: createQueryProcedure<{ id: string }, { yaml: string }, { yaml: string }>({
+    exportYaml: createQueryProcedure<{ id: string }, { yaml: string }>({
       scope: "collection",
       method: "collection.export",
     }),
@@ -473,7 +413,7 @@ export const trpc = {
       mapResult: (result) => result.collection,
     }),
 
-    run: createMutationProcedure<{ id: string; prompt: string }, { success: boolean; configPath: string; pid: number; startingHat?: string }, { success: boolean; configPath: string; pid: number; startingHat?: string }>({
+    run: createMutationProcedure<{ id: string; prompt: string }, { success: boolean; configPath: string; pid: number; startingHat?: string }>({
       method: "collection.run",
     }),
   },

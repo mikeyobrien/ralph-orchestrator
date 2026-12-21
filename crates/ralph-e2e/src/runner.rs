@@ -532,7 +532,7 @@ impl TestRunner {
 mod tests {
     use super::*;
     use crate::executor::ScenarioConfig;
-    use crate::models::Assertion;
+    use crate::models::{Assertion, test_result};
     use async_trait::async_trait;
     use std::env;
     use std::path::{Path, PathBuf};
@@ -673,33 +673,9 @@ mod tests {
     fn test_run_results_counts() {
         let results = RunResults {
             results: vec![
-                TestResult {
-                    scenario_id: "test-1".to_string(),
-                    scenario_description: "Test 1".to_string(),
-                    backend: "Claude".to_string(),
-                    tier: "Tier 1".to_string(),
-                    passed: true,
-                    assertions: vec![],
-                    duration: Duration::from_secs(1),
-                },
-                TestResult {
-                    scenario_id: "test-2".to_string(),
-                    scenario_description: "Test 2".to_string(),
-                    backend: "Claude".to_string(),
-                    tier: "Tier 1".to_string(),
-                    passed: false,
-                    assertions: vec![],
-                    duration: Duration::from_secs(2),
-                },
-                TestResult {
-                    scenario_id: "test-3".to_string(),
-                    scenario_description: "Test 3".to_string(),
-                    backend: "Claude".to_string(),
-                    tier: "Tier 1".to_string(),
-                    passed: true,
-                    assertions: vec![],
-                    duration: Duration::from_secs(1),
-                },
+                test_result("test-1", "Test 1", "Tier 1", true, 1),
+                test_result("test-2", "Test 2", "Tier 1", false, 2),
+                test_result("test-3", "Test 3", "Tier 1", true, 1),
             ],
             duration: Duration::from_secs(4),
             skipped_count: 0,
@@ -714,15 +690,7 @@ mod tests {
     #[test]
     fn test_run_results_all_passed() {
         let results = RunResults {
-            results: vec![TestResult {
-                scenario_id: "test-1".to_string(),
-                scenario_description: "Test 1".to_string(),
-                backend: "Claude".to_string(),
-                tier: "Tier 1".to_string(),
-                passed: true,
-                assertions: vec![],
-                duration: Duration::from_secs(1),
-            }],
+            results: vec![test_result("test-1", "Test 1", "Tier 1", true, 1)],
             duration: Duration::from_secs(1),
             skipped_count: 0,
         };
@@ -734,33 +702,9 @@ mod tests {
     fn test_run_results_by_tier() {
         let results = RunResults {
             results: vec![
-                TestResult {
-                    scenario_id: "test-1".to_string(),
-                    scenario_description: "Test 1".to_string(),
-                    backend: "Claude".to_string(),
-                    tier: "Tier 1: Connectivity".to_string(),
-                    passed: true,
-                    assertions: vec![],
-                    duration: Duration::from_secs(1),
-                },
-                TestResult {
-                    scenario_id: "test-2".to_string(),
-                    scenario_description: "Test 2".to_string(),
-                    backend: "Claude".to_string(),
-                    tier: "Tier 2: Orchestration".to_string(),
-                    passed: true,
-                    assertions: vec![],
-                    duration: Duration::from_secs(1),
-                },
-                TestResult {
-                    scenario_id: "test-3".to_string(),
-                    scenario_description: "Test 3".to_string(),
-                    backend: "Claude".to_string(),
-                    tier: "Tier 1: Connectivity".to_string(),
-                    passed: true,
-                    assertions: vec![],
-                    duration: Duration::from_secs(1),
-                },
+                test_result("test-1", "Test 1", "Tier 1: Connectivity", true, 1),
+                test_result("test-2", "Test 2", "Tier 2: Orchestration", true, 1),
+                test_result("test-3", "Test 3", "Tier 1: Connectivity", true, 1),
             ],
             duration: Duration::from_secs(3),
             skipped_count: 0,
@@ -777,24 +721,8 @@ mod tests {
     fn test_run_results_failures() {
         let results = RunResults {
             results: vec![
-                TestResult {
-                    scenario_id: "pass".to_string(),
-                    scenario_description: "Pass".to_string(),
-                    backend: "Claude".to_string(),
-                    tier: "Tier 1".to_string(),
-                    passed: true,
-                    assertions: vec![],
-                    duration: Duration::from_secs(1),
-                },
-                TestResult {
-                    scenario_id: "fail".to_string(),
-                    scenario_description: "Fail".to_string(),
-                    backend: "Claude".to_string(),
-                    tier: "Tier 1".to_string(),
-                    passed: false,
-                    assertions: vec![],
-                    duration: Duration::from_secs(1),
-                },
+                test_result("pass", "Pass", "Tier 1", true, 1),
+                test_result("fail", "Fail", "Tier 1", false, 1),
             ],
             duration: Duration::from_secs(2),
             skipped_count: 0,

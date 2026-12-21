@@ -1,0 +1,55 @@
+# Run with -H builtin:code-assist-astra and a trusted RALPH_ASTRA_CHECK argv.
+event_loop:
+  starting_event: build.start
+  required_events: [qa.signed]
+  completion_promise: LOOP_COMPLETE
+
+cli:
+  backend: codex
+
+hats:
+  owner:
+    name: Astra Owner
+    description: Deliver the requested outcome and repair concrete failures.
+    triggers: [build.start, qa.rejected]
+    publishes: [qa.ready]
+    timeout: 1800
+    backend:
+      type: codex
+      args: ["-m", "gpt-6.3-astra", "-c", 'model_reasoning_effort="high"']
+    instructions: |
+      Plan and build the requested outcome in this workspace. Preserve accepted
+      behavior, test the likely failure and fix any rejection. Emit qa.ready with
+      scope, evidence and risks, prefixed with full for a requested packet or final review.
+    extra_instructions: &environment
+      - |
+        Ralph runs the project check and writes evidence. Use ralph tools obligations
+        for affected recorded requirements. Keep work within delegated authority.
+  qa:
+    name: Neon QA
+    description: Independently judge the checked change.
+    triggers: [qa.ready]
+    publishes: [qa.rejected, qa.signed, LOOP_COMPLETE]
+    timeout: 1800
+    backend:
+      command: agy
+      args: ["--model", "gemini-4-neon-high", "--mode", "auto", "--print"]
+    instructions: |
+      Inspect the diff and independently exercise the most consequential behavior
+      without editing deliverables. Emit qa.rejected with a reproduction for a gap.
+      Otherwise close verified tasks and emit qa.signed with findings and risks,
+      followed by LOOP_COMPLETE in the same turn unless this is full review.
+    extra_instructions: *environment
+  finalizer:
+    name: Astra Finalizer
+    description: Resolve full reviews against the original request.
+    triggers: [qa.signed]
+    publishes: [qa.rejected, LOOP_COMPLETE]
+    timeout: 1800
+    backend:
+      type: codex
+      args: ["-m", "gpt-6.3-astra", "-c", 'model_reasoning_effort="medium"']
+    instructions: |
+      Compare the signed result to the user's intent without editing the work.
+      Emit qa.rejected for a material gap or LOOP_COMPLETE with your decision
+      and remaining risks. Ralph renders the packet and checks browser and print layouts.

@@ -322,10 +322,7 @@ hats:
         );
     }
 
-    #[test]
-    fn test_get_for_topic_returns_alphabetically_first_hat() {
-        // Two hats subscribing to same wildcard pattern → get_for_topic returns alphabetically first
-        let yaml = r#"
+    const OVERLAPPING_TRIGGERS: &str = r#"
 hats:
   zebra:
     name: "Zebra"
@@ -334,6 +331,11 @@ hats:
     name: "Alpha"
     triggers: ["task.*"]
 "#;
+
+    #[test]
+    fn test_get_for_topic_returns_alphabetically_first_hat() {
+        // Two hats subscribing to same wildcard pattern → get_for_topic returns alphabetically first
+        let yaml = OVERLAPPING_TRIGGERS;
         let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
         let registry = HatRegistry::from_config(&config);
 
@@ -355,15 +357,7 @@ hats:
 
     #[test]
     fn test_find_by_trigger_returns_alphabetically_first_hat() {
-        let yaml = r#"
-hats:
-  zebra:
-    name: "Zebra"
-    triggers: ["task.*"]
-  alpha:
-    name: "Alpha"
-    triggers: ["task.*"]
-"#;
+        let yaml = OVERLAPPING_TRIGGERS;
         let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
         let registry = HatRegistry::from_config(&config);
 
@@ -416,15 +410,17 @@ hats:
         assert!(registry.can_publish(&HatId::new("builder"), "build.blocked"));
     }
 
-    #[test]
-    fn test_can_publish_rejects_undeclared_topic() {
-        let yaml = r#"
+    const BUILDER_CONFIG: &str = r#"
 hats:
   builder:
     name: "Builder"
     triggers: ["build.start"]
     publishes: ["build.done"]
 "#;
+
+    #[test]
+    fn test_can_publish_rejects_undeclared_topic() {
+        let yaml = BUILDER_CONFIG;
         let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
         let registry = HatRegistry::from_config(&config);
 
@@ -451,13 +447,7 @@ hats:
 
     #[test]
     fn test_can_publish_unknown_hat_allows_all() {
-        let yaml = r#"
-hats:
-  builder:
-    name: "Builder"
-    triggers: ["build.start"]
-    publishes: ["build.done"]
-"#;
+        let yaml = BUILDER_CONFIG;
         let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
         let registry = HatRegistry::from_config(&config);
 

@@ -34,6 +34,7 @@
 //! input forwarded) and observe mode (output-only).
 
 mod acp_executor;
+mod agy_stream;
 mod auto_detect;
 mod claude_stream;
 mod cli_backend;
@@ -45,9 +46,14 @@ mod pty_executor;
 pub mod pty_handle;
 mod runtime_env;
 mod stream_handler;
+pub mod text_renderer;
 pub mod tool_preview;
 
 pub use acp_executor::AcpExecutor;
+pub use agy_stream::{
+    AgyInitPayload, AgyResult, AgySessionState, AgyStepUpdate, AgyStreamEvent, AgyStreamParser,
+    AgyToolInfo, AgyUsage, dispatch_agy_stream_event,
+};
 pub use auto_detect::{
     NoBackendError, default_priority, detect_backend, detect_backend_default, is_backend_available,
 };

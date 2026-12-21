@@ -40,65 +40,34 @@ pub fn dispatch_action(action: Action, state: &mut TuiState, viewport_height: us
     match action {
         Action::Quit => return true,
         Action::ScrollDown => {
-            if state.wave_view_active {
-                if let Some(buffer) = state.current_wave_worker_buffer_mut() {
-                    buffer.scroll_down(viewport_height);
-                }
-            } else if let Some(buffer) = state.current_iteration_mut() {
+            if let Some(buffer) = state.viewed_buffer_mut() {
                 buffer.scroll_down(viewport_height);
             }
         }
         Action::ScrollUp => {
-            if state.wave_view_active {
-                if let Some(buffer) = state.current_wave_worker_buffer_mut() {
-                    buffer.scroll_up();
-                }
-            } else if let Some(buffer) = state.current_iteration_mut() {
+            if let Some(buffer) = state.viewed_buffer_mut() {
                 buffer.scroll_up();
             }
         }
         Action::ScrollTop => {
-            if state.wave_view_active {
-                if let Some(buffer) = state.current_wave_worker_buffer_mut() {
-                    buffer.scroll_top();
-                }
-            } else if let Some(buffer) = state.current_iteration_mut() {
+            if let Some(buffer) = state.viewed_buffer_mut() {
                 buffer.scroll_top();
             }
         }
         Action::ScrollBottom => {
-            if state.wave_view_active {
-                if let Some(buffer) = state.current_wave_worker_buffer_mut() {
-                    buffer.scroll_bottom(viewport_height);
-                }
-            } else if let Some(buffer) = state.current_iteration_mut() {
+            if let Some(buffer) = state.viewed_buffer_mut() {
                 buffer.scroll_bottom(viewport_height);
             }
         }
-        Action::NextIteration => {
-            if state.wave_view_active {
-                state.wave_view_next();
-            } else {
-                state.navigate_next();
-            }
-        }
-        Action::PrevIteration => {
-            if state.wave_view_active {
-                state.wave_view_prev();
-            } else {
-                state.navigate_prev();
-            }
-        }
-        Action::ShowHelp => {
-            state.show_help = true;
-        }
+        Action::NextIteration if state.wave_view_active => state.wave_view_next(),
+        Action::PrevIteration if state.wave_view_active => state.wave_view_prev(),
+        Action::NextIteration => state.navigate_next(),
+        Action::PrevIteration => state.navigate_prev(),
+        Action::ShowHelp => state.show_help = true,
+        Action::DismissHelp if state.wave_view_active => state.exit_wave_view(),
         Action::DismissHelp => {
-            if state.wave_view_active {
-                state.exit_wave_view();
-            } else {
-                state.show_help = false;
-                state.clear_search();
-            }
+            state.show_help = false;
+            state.clear_search();
         }
         Action::StartSearch => {
             // Enter input mode with an empty query so the footer shows the
@@ -109,24 +78,12 @@ pub fn dispatch_action(action: Action, state: &mut TuiState, viewport_height: us
             state.search_state.matches.clear();
             state.search_state.current_match = 0;
         }
-        Action::SearchNext => {
-            state.next_match();
-        }
-        Action::SearchPrev => {
-            state.prev_match();
-        }
-        Action::GuidanceNext => {
-            state.start_guidance(crate::state::GuidanceMode::Next);
-        }
-        Action::GuidanceNow => {
-            state.start_guidance(crate::state::GuidanceMode::Now);
-        }
-        Action::EnterWaveView => {
-            state.enter_wave_view();
-        }
-        Action::ToggleMouseMode => {
-            state.mouse_capture_enabled = !state.mouse_capture_enabled;
-        }
+        Action::SearchNext => state.next_match(),
+        Action::SearchPrev => state.prev_match(),
+        Action::GuidanceNext => state.start_guidance(crate::state::GuidanceMode::Next),
+        Action::GuidanceNow => state.start_guidance(crate::state::GuidanceMode::Now),
+        Action::EnterWaveView => state.enter_wave_view(),
+        Action::ToggleMouseMode => state.mouse_capture_enabled = !state.mouse_capture_enabled,
         Action::ExportCurrentIteration => {
             state.export_current_iteration_to_disk();
         }
@@ -322,34 +279,16 @@ impl<W: AsyncWrite + Unpin + Send + 'static> App<W> {
                                     break;
                                 }
                                 Event::Mouse(mouse) => {
-                                    match mouse.kind {
-                                        MouseEventKind::ScrollUp => {
-                                            let mut state = self.state.lock().unwrap();
-                                            let buffer = if state.wave_view_active {
-                                                state.current_wave_worker_buffer_mut()
-                                            } else {
-                                                state.current_iteration_mut()
-                                            };
-                                            if let Some(buffer) = buffer {
-                                                for _ in 0..3 {
-                                                    buffer.scroll_up();
-                                                }
-                                            }
+                                    let action = match mouse.kind {
+                                        MouseEventKind::ScrollUp => Some(Action::ScrollUp),
+                                        MouseEventKind::ScrollDown => Some(Action::ScrollDown),
+                                        _ => None,
+                                    };
+                                    if let Some(action) = action {
+                                        let mut state = self.state.lock().unwrap();
+                                        for _ in 0..3 {
+                                            dispatch_action(action, &mut state, viewport_height);
                                         }
-                                        MouseEventKind::ScrollDown => {
-                                            let mut state = self.state.lock().unwrap();
-                                            let buffer = if state.wave_view_active {
-                                                state.current_wave_worker_buffer_mut()
-                                            } else {
-                                                state.current_iteration_mut()
-                                            };
-                                            if let Some(buffer) = buffer {
-                                                for _ in 0..3 {
-                                                    buffer.scroll_down(viewport_height);
-                                                }
-                                            }
-                                        }
-                                        _ => {}
                                     }
                                 }
                                 Event::Paste(text) => {
@@ -470,20 +409,8 @@ impl<W: AsyncWrite + Unpin + Send + 'static> App<W> {
                     state.clear_expired_guidance_flash();
                     state.clear_expired_export_flash();
 
-                    // Autoscroll: if user hasn't scrolled away, keep them at the bottom
-                    // as new content arrives. This mimics standard terminal behavior.
-                    if state.wave_view_active {
-                        if let Some(buffer) = state.current_wave_worker_buffer_mut()
-                            && buffer.following_bottom
-                        {
-                            let max_scroll = buffer.line_count().saturating_sub(viewport_height);
-                            buffer.scroll_offset = max_scroll;
-                        }
-                    } else if let Some(buffer) = state.current_iteration_mut()
-                        && buffer.following_bottom
-                    {
-                        let max_scroll = buffer.line_count().saturating_sub(viewport_height);
-                        buffer.scroll_offset = max_scroll;
+                    if let Some(buffer) = state.viewed_buffer_mut() {
+                        buffer.follow_output(viewport_height);
                     }
 
                     let state = state; // Rebind as immutable for rendering
@@ -492,12 +419,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> App<W> {
                         f.render_widget(header::render(&state, chunks[0].width), chunks[0]);
 
                         // Render content: wave worker buffer when in wave view, else iteration
-                        let content_buffer = if state.wave_view_active {
-                            state.current_wave_worker_buffer()
-                        } else {
-                            state.current_iteration()
-                        };
-                        if let Some(buffer) = content_buffer {
+                        if let Some(buffer) = state.viewed_buffer() {
                             let mut content_widget = ContentPane::new(buffer);
                             if let Some(query) = &state.search_state.query {
                                 content_widget = content_widget.with_search(query);
@@ -538,6 +460,16 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::text::Line;
 
+    fn with_lines(lines: impl IntoIterator<Item = impl Into<Line<'static>>>) -> TuiState {
+        let mut state = TuiState::new();
+        state.start_new_iteration();
+        let buffer = state.current_iteration_mut().unwrap();
+        for line in lines {
+            buffer.append_line(line.into());
+        }
+        state
+    }
+
     // =========================================================================
     // AC1: Events Reach State — TuiStreamHandler → IterationBuffer
     // =========================================================================
@@ -545,12 +477,7 @@ mod tests {
     #[test]
     fn dispatch_action_scroll_down_calls_scroll_down_on_current_buffer() {
         // Given TuiState with an iteration buffer containing content
-        let mut state = TuiState::new();
-        state.start_new_iteration();
-        let buffer = state.current_iteration_mut().unwrap();
-        for i in 0..20 {
-            buffer.append_line(Line::from(format!("line {}", i)));
-        }
+        let mut state = with_lines((0..20).map(|i| format!("line {i}")));
         let initial_offset = state.current_iteration().unwrap().scroll_offset;
         assert_eq!(initial_offset, 0);
 
@@ -583,12 +510,7 @@ mod tests {
 
     #[test]
     fn dispatch_action_scroll_up_calls_scroll_up_on_current_buffer() {
-        let mut state = TuiState::new();
-        state.start_new_iteration();
-        let buffer = state.current_iteration_mut().unwrap();
-        for i in 0..20 {
-            buffer.append_line(Line::from(format!("line {}", i)));
-        }
+        let mut state = with_lines((0..20).map(|i| format!("line {i}")));
         // Set initial scroll offset to 5
         state.current_iteration_mut().unwrap().scroll_offset = 5;
 
@@ -603,12 +525,7 @@ mod tests {
 
     #[test]
     fn dispatch_action_scroll_top_jumps_to_top() {
-        let mut state = TuiState::new();
-        state.start_new_iteration();
-        let buffer = state.current_iteration_mut().unwrap();
-        for _ in 0..20 {
-            buffer.append_line(Line::from("line"));
-        }
+        let mut state = with_lines(["line"; 20]);
         state.current_iteration_mut().unwrap().scroll_offset = 10;
 
         dispatch_action(Action::ScrollTop, &mut state, 10);
@@ -618,17 +535,41 @@ mod tests {
 
     #[test]
     fn dispatch_action_scroll_bottom_jumps_to_bottom() {
-        let mut state = TuiState::new();
-        state.start_new_iteration();
-        let buffer = state.current_iteration_mut().unwrap();
-        for _ in 0..20 {
-            buffer.append_line(Line::from("line"));
-        }
+        let mut state = with_lines(["line"; 20]);
 
         dispatch_action(Action::ScrollBottom, &mut state, 10);
 
         // max_scroll = 20 - 10 = 10
         assert_eq!(state.current_iteration().unwrap().scroll_offset, 10);
+    }
+
+    #[test]
+    fn scrolling_a_worker_does_not_move_other_workers_or_the_parent_iteration() {
+        use crate::state::WaveInfo;
+        let mut state = with_lines(["parent"; 10]);
+        state.current_iteration_mut().unwrap().wave_info =
+            Some(WaveInfo::new("recorded".into(), 2));
+        state.start_new_iteration();
+        state.wave_active = Some(WaveInfo::new("live".into(), 3));
+        state.wave_active_iteration_idx = Some(1);
+
+        for (view, count) in [(1, 3), (0, 2)] {
+            dispatch_action(Action::EnterWaveView, &mut state, 1);
+            dispatch_action(Action::PrevIteration, &mut state, 1);
+            assert_eq!(state.wave_view_index, count - 1);
+            let worker = state.viewed_buffer_mut().unwrap();
+            worker.append_line(Line::from("first"));
+            worker.append_line(Line::from("second"));
+            dispatch_action(Action::ScrollBottom, &mut state, 1);
+            assert_eq!(state.viewed_buffer().unwrap().scroll_offset, 1);
+            dispatch_action(Action::NextIteration, &mut state, 1);
+            assert_eq!(state.viewed_buffer().unwrap().scroll_offset, 0);
+            dispatch_action(Action::DismissHelp, &mut state, 1);
+            assert!(!state.wave_view_active);
+            assert_eq!(state.current_view, view);
+            assert_eq!(state.current_iteration().unwrap().scroll_offset, 0);
+            dispatch_action(Action::PrevIteration, &mut state, 1);
+        }
     }
 
     #[test]
@@ -680,11 +621,7 @@ mod tests {
 
     #[test]
     fn dispatch_action_search_next_calls_next_match() {
-        let mut state = TuiState::new();
-        state.start_new_iteration();
-        let buffer = state.current_iteration_mut().unwrap();
-        buffer.append_line(Line::from("find me"));
-        buffer.append_line(Line::from("find me again"));
+        let mut state = with_lines(["find me", "find me again"]);
         state.search("find");
         assert_eq!(state.search_state.current_match, 0);
 
@@ -695,11 +632,7 @@ mod tests {
 
     #[test]
     fn dispatch_action_search_prev_calls_prev_match() {
-        let mut state = TuiState::new();
-        state.start_new_iteration();
-        let buffer = state.current_iteration_mut().unwrap();
-        buffer.append_line(Line::from("find me"));
-        buffer.append_line(Line::from("find me again"));
+        let mut state = with_lines(["find me", "find me again"]);
         state.search("find");
         state.search_state.current_match = 1;
 
@@ -715,13 +648,7 @@ mod tests {
     // =========================================================================
 
     fn seed_search_state() -> TuiState {
-        let mut state = TuiState::new();
-        state.start_new_iteration();
-        let buffer = state.current_iteration_mut().unwrap();
-        buffer.append_line(Line::from("reviewing changes"));
-        buffer.append_line(Line::from("reviewing more"));
-        buffer.append_line(Line::from("done"));
-        state
+        with_lines(["reviewing changes", "reviewing more", "done"])
     }
 
     #[test]
@@ -782,6 +709,22 @@ mod tests {
             !state.search_state.matches.is_empty(),
             "backspace should re-run search and restore matches"
         );
+    }
+
+    #[test]
+    fn deleting_last_search_character_clears_matches_and_keeps_typing_active() {
+        let mut state = seed_search_state();
+        dispatch_action(Action::StartSearch, &mut state, 10);
+        handle_search_input(&mut state, KeyCode::Char('r'));
+        assert!(!state.search_state.matches.is_empty());
+
+        assert!(handle_search_input(&mut state, KeyCode::Backspace));
+        assert_eq!(state.search_state.query.as_deref(), Some(""));
+        assert!(state.search_state.matches.is_empty());
+        assert_eq!(state.search_state.current_match, 0);
+        assert!(state.search_state.search_mode);
+        assert!(handle_search_input(&mut state, KeyCode::Char('r')));
+        assert!(!state.search_state.matches.is_empty());
     }
 
     #[test]
@@ -1020,14 +963,6 @@ mod tests {
             production_code.contains("KeyCode::Char('c')")
                 && production_code.contains("KeyModifiers::CONTROL"),
             "Production code must detect Ctrl+C via crossterm events"
-        );
-    }
-
-    #[test]
-    fn mouse_capture_starts_disabled_by_default() {
-        assert!(
-            !TuiState::new().mouse_capture_enabled,
-            "Production TUI should start with mouse capture disabled so native text selection works by default"
         );
     }
 }

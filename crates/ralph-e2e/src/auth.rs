@@ -191,6 +191,7 @@ impl AuthChecker {
         match backend {
             Backend::Claude => Self::check_claude_auth().await,
             Backend::Kiro => Self::check_kiro_auth().await,
+            Backend::Agy => Self::check_agy_auth().await,
             Backend::OpenCode => Self::check_opencode_auth().await,
         }
     }
@@ -214,6 +215,18 @@ impl AuthChecker {
     async fn check_kiro_auth() -> bool {
         // Similar to Claude
         let output = Command::new(Backend::Kiro.command())
+            .arg("--version")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await;
+
+        matches!(output, Ok(o) if o.status.success())
+    }
+
+    /// Antigravity (agy)-specific authentication check.
+    async fn check_agy_auth() -> bool {
+        let output = Command::new(Backend::Agy.command())
             .arg("--version")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -299,50 +312,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_is_available_for_nonexistent_command() {
-        // Create a fake backend for testing
-        // Since we can't easily create a fake Backend, we'll test with a real one
-        // that might not be installed
-        let is_available = AuthChecker::is_available(Backend::OpenCode).await;
-        // This test will pass regardless of whether opencode is installed
-        // The important thing is it doesn't panic
-        let _ = is_available;
-    }
-
-    #[tokio::test]
-    async fn test_check_all_returns_three_backends() {
+    async fn test_check_all_reports_availability_for_each_backend() {
         let checker = AuthChecker::new();
         let results = checker.check_all().await;
-        assert_eq!(results.len(), 3);
+        assert_eq!(results.len(), 4);
         assert!(results.iter().any(|r| r.backend == Backend::Claude));
         assert!(results.iter().any(|r| r.backend == Backend::Kiro));
+        assert!(results.iter().any(|r| r.backend == Backend::Agy));
         assert!(results.iter().any(|r| r.backend == Backend::OpenCode));
-    }
 
-    #[tokio::test]
-    async fn test_check_backend_detection() {
-        let checker = AuthChecker::new();
-        // Check Claude (most likely to be installed in development)
-        let info = checker.check(Backend::Claude).await;
-        // `which` availability does not guarantee `--version` succeeds in every environment,
-        // but authenticated backends must still surface a version because auth detection uses it.
-        if info.is_available {
-            assert!(
-                info.error.is_none(),
-                "Available backend should not report an availability error"
-            );
+        // A CLI on PATH can still fail to report a version.
+        for info in results {
+            assert_eq!(info.error.is_none(), info.is_available, "{info:?}");
             if info.is_authenticated {
-                assert!(
-                    info.version.is_some(),
-                    "Authenticated backend should have version"
-                );
+                assert!(info.version.is_some(), "{info:?}");
             }
-        } else {
-            // If not available, should have error message
-            assert!(
-                info.error.is_some(),
-                "Unavailable backend should have error"
-            );
         }
     }
 }

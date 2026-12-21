@@ -15,108 +15,47 @@ pub fn render(f: &mut Frame, area: Rect) {
         .borders(Borders::ALL)
         .style(Style::default().bg(Color::Black).fg(Color::White));
 
+    let heading =
+        |title: &'static str| Line::from(Span::styled(title, Style::default().fg(Color::Yellow)));
+    let shortcut = |key: &'static str, label: &'static str| {
+        Line::from(vec![
+            Span::styled(key, Style::default().fg(Color::Cyan)),
+            Span::raw(label),
+        ])
+    };
     let help_text = vec![
-        Line::from(Span::styled(
-            "Navigation:",
-            Style::default().fg(Color::Yellow),
-        )),
-        Line::from(vec![
-            Span::styled("  h/←", Style::default().fg(Color::Cyan)),
-            Span::raw("    Previous iteration"),
-        ]),
-        Line::from(vec![
-            Span::styled("  l/→", Style::default().fg(Color::Cyan)),
-            Span::raw("    Next iteration"),
-        ]),
+        heading("Navigation:"),
+        shortcut("  h/←", "    Previous iteration"),
+        shortcut("  l/→", "    Next iteration"),
         Line::from(""),
-        Line::from(Span::styled(
-            "Scrolling:",
-            Style::default().fg(Color::Yellow),
-        )),
-        Line::from(vec![
-            Span::styled("  j/↓", Style::default().fg(Color::Cyan)),
-            Span::raw("    Scroll down"),
-        ]),
-        Line::from(vec![
-            Span::styled("  k/↑", Style::default().fg(Color::Cyan)),
-            Span::raw("    Scroll up"),
-        ]),
-        Line::from(vec![
-            Span::styled("  g", Style::default().fg(Color::Cyan)),
-            Span::raw("      Scroll to top"),
-        ]),
-        Line::from(vec![
-            Span::styled("  G", Style::default().fg(Color::Cyan)),
-            Span::raw("      Scroll to bottom"),
-        ]),
-        Line::from(vec![
-            Span::styled("  m", Style::default().fg(Color::Cyan)),
-            Span::raw("      Toggle mouse mode (select/scroll)"),
-        ]),
+        heading("Scrolling:"),
+        shortcut("  j/↓", "    Scroll down"),
+        shortcut("  k/↑", "    Scroll up"),
+        shortcut("  g", "      Scroll to top"),
+        shortcut("  G", "      Scroll to bottom"),
+        shortcut("  m", "      Toggle mouse mode (select/scroll)"),
         Line::from(""),
-        Line::from(Span::styled("Search:", Style::default().fg(Color::Yellow))),
-        Line::from(vec![
-            Span::styled("  /", Style::default().fg(Color::Cyan)),
-            Span::raw("      Start search"),
-        ]),
-        Line::from(vec![
-            Span::styled("  n/N", Style::default().fg(Color::Cyan)),
-            Span::raw("    Next/prev match"),
-        ]),
+        heading("Search:"),
+        shortcut("  /", "      Start search"),
+        shortcut("  n/N", "    Next/prev match"),
         Line::from(""),
-        Line::from(Span::styled("Export:", Style::default().fg(Color::Yellow))),
-        Line::from(vec![
-            Span::styled("  e", Style::default().fg(Color::Cyan)),
-            Span::raw("      Export current iteration"),
-        ]),
-        Line::from(vec![
-            Span::styled("  E", Style::default().fg(Color::Cyan)),
-            Span::raw("      Export all iterations"),
-        ]),
+        heading("Export:"),
+        shortcut("  e", "      Export current iteration"),
+        shortcut("  E", "      Export all iterations"),
         Line::from(""),
-        Line::from(Span::styled(
-            "Guidance:",
-            Style::default().fg(Color::Yellow),
-        )),
-        Line::from(vec![
-            Span::styled("  :", Style::default().fg(Color::Cyan)),
-            Span::raw("      Send guidance (next prompt)"),
-        ]),
-        Line::from(vec![
-            Span::styled("  !", Style::default().fg(Color::Cyan)),
-            Span::raw("      Urgent steer (blocks handoff until seen)"),
-        ]),
+        heading("Guidance:"),
+        shortcut("  :", "      Send guidance (next prompt)"),
+        shortcut("  !", "      Urgent steer (blocks handoff until seen)"),
         Line::from(""),
-        Line::from(Span::styled(
-            "Wave Workers:",
-            Style::default().fg(Color::Yellow),
-        )),
-        Line::from(vec![
-            Span::styled("  w", Style::default().fg(Color::Cyan)),
-            Span::raw("      Enter wave worker view"),
-        ]),
-        Line::from(vec![
-            Span::styled("  h/l", Style::default().fg(Color::Cyan)),
-            Span::raw("    Cycle through workers"),
-        ]),
-        Line::from(vec![
-            Span::styled("  Esc", Style::default().fg(Color::Cyan)),
-            Span::raw("    Exit wave view"),
-        ]),
+        heading("Wave Workers:"),
+        shortcut("  w", "      Enter wave worker view"),
+        shortcut("  h/l", "    Cycle through workers"),
+        shortcut("  Esc", "    Exit wave view"),
         Line::from(""),
-        Line::from(Span::styled("Other:", Style::default().fg(Color::Yellow))),
-        Line::from(vec![
-            Span::styled("  q", Style::default().fg(Color::Cyan)),
-            Span::raw("      Quit"),
-        ]),
-        Line::from(vec![
-            Span::styled("  ?", Style::default().fg(Color::Cyan)),
-            Span::raw("      Show this help"),
-        ]),
-        Line::from(vec![
-            Span::styled("  Esc", Style::default().fg(Color::Cyan)),
-            Span::raw("    Dismiss/cancel"),
-        ]),
+        heading("Other:"),
+        shortcut("  q", "      Quit"),
+        shortcut("  ?", "      Show this help"),
+        shortcut("  Esc", "    Dismiss/cancel"),
         Line::from(""),
         Line::from(Span::styled(
             "Press Esc to dismiss",

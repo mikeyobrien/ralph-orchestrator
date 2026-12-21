@@ -7,53 +7,17 @@
 //! 4. User steering request for unclear merges
 
 mod common;
+#[path = "common/merge.rs"]
+mod merge;
 
 use anyhow::Result;
+use merge::{ralph_loops, setup_workspace};
 use std::fs;
 use std::process::Command;
-use tempfile::TempDir;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helper Functions
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Set up a temp directory with git repo and .ralph directory.
-fn setup_workspace() -> Result<TempDir> {
-    let temp_dir = TempDir::new()?;
-    let temp_path = temp_dir.path();
-
-    // Initialize git repo
-    Command::new("git")
-        .args(["init", "--initial-branch=main"])
-        .current_dir(temp_path)
-        .output()?;
-
-    Command::new("git")
-        .args(["config", "user.email", "test@example.com"])
-        .current_dir(temp_path)
-        .output()?;
-
-    Command::new("git")
-        .args(["config", "user.name", "Test User"])
-        .current_dir(temp_path)
-        .output()?;
-
-    // Create initial commit
-    fs::write(temp_path.join("README.md"), "# Test Repo")?;
-    Command::new("git")
-        .args(["add", "."])
-        .current_dir(temp_path)
-        .output()?;
-    Command::new("git")
-        .args(["commit", "-m", "Initial commit"])
-        .current_dir(temp_path)
-        .output()?;
-
-    // Create .ralph directory
-    fs::create_dir_all(temp_path.join(".ralph"))?;
-
-    Ok(temp_dir)
-}
 
 /// Create a worktree with some commits for testing.
 fn create_worktree_with_commits(
@@ -75,17 +39,22 @@ fn create_worktree_with_commits(
     for i in 0..num_commits {
         let filename = format!("file_{}.txt", i);
         fs::write(worktree_path.join(&filename), format!("Content {}", i))?;
-        Command::new("git")
-            .args(["add", &filename])
-            .current_dir(&worktree_path)
-            .output()?;
-        Command::new("git")
-            .args(["commit", "-m", &format!("Add file {}", i)])
-            .current_dir(&worktree_path)
-            .output()?;
+        merge::commit(&worktree_path, &filename, &format!("Add file {}", i))?;
     }
 
     Ok(worktree_path)
+}
+
+fn queue_worktree(
+    root: &std::path::Path,
+    id: &str,
+    commits: usize,
+    prompt: &str,
+) -> Result<ralph_core::MergeQueue> {
+    create_worktree_with_commits(root, id, commits)?;
+    let queue = ralph_core::MergeQueue::new(root);
+    queue.enqueue(id, prompt)?;
+    Ok(queue)
 }
 
 /// Write a loop lock file (simulates primary loop running).
@@ -101,30 +70,16 @@ fn write_loop_lock(temp_path: &std::path::Path, pid: u32, prompt: &str) -> Resul
     Ok(())
 }
 
-/// Run ralph loops command with given args in the temp directory.
-fn ralph_loops(temp_path: &std::path::Path, args: &[&str]) -> std::process::Output {
-    common::ralph_command()
-        .arg("loops")
-        .args(args)
-        .current_dir(temp_path)
-        .output()
-        .expect("Failed to execute ralph loops command")
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Merge Button State Tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
 fn test_merge_button_state_active_when_primary_idle() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
-    // Given: A worktree loop that has completed and queued for merge
-    let _worktree_path = create_worktree_with_commits(temp_path, "test-loop-001", 2)?;
-
-    let queue = ralph_core::MergeQueue::new(temp_path);
-    queue.enqueue("test-loop-001", "Add new feature")?;
+    queue_worktree(temp_path, "test-loop-001", 2, "Add new feature")?;
 
     // And: No primary loop is running (no lock file)
     // (implicitly no lock file exists)
@@ -144,14 +99,10 @@ fn test_merge_button_state_active_when_primary_idle() -> Result<()> {
 
 #[test]
 fn test_merge_button_state_blocked_when_primary_running() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
-    // Given: A worktree loop that has completed and queued for merge
-    let _worktree_path = create_worktree_with_commits(temp_path, "test-loop-002", 2)?;
-
-    let queue = ralph_core::MergeQueue::new(temp_path);
-    queue.enqueue("test-loop-002", "Add another feature")?;
+    queue_worktree(temp_path, "test-loop-002", 2, "Add another feature")?;
 
     // And: Primary loop IS running (lock file exists with active PID)
     write_loop_lock(temp_path, std::process::id(), "Working on something")?;
@@ -171,14 +122,10 @@ fn test_merge_button_state_blocked_when_primary_running() -> Result<()> {
 
 #[test]
 fn test_merge_button_state_blocked_reason_shows_primary_prompt() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
-    // Given: A worktree loop queued for merge
-    let _worktree_path = create_worktree_with_commits(temp_path, "test-loop-003", 1)?;
-
-    let queue = ralph_core::MergeQueue::new(temp_path);
-    queue.enqueue("test-loop-003", "Feature X")?;
+    queue_worktree(temp_path, "test-loop-003", 1, "Feature X")?;
 
     // And: Primary loop is working on something specific
     write_loop_lock(temp_path, std::process::id(), "Implementing authentication")?;
@@ -203,14 +150,10 @@ fn test_merge_button_state_blocked_reason_shows_primary_prompt() -> Result<()> {
 
 #[test]
 fn test_merge_button_state_blocked_when_merge_already_running() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
-    // Given: A worktree loop queued for merge
-    let _worktree_path = create_worktree_with_commits(temp_path, "test-loop-004", 1)?;
-
-    let queue = ralph_core::MergeQueue::new(temp_path);
-    queue.enqueue("test-loop-004", "Feature Y")?;
+    let queue = queue_worktree(temp_path, "test-loop-004", 1, "Feature Y")?;
 
     // And: This loop is already being merged (in merging state)
     queue.mark_merging("test-loop-004", 99999)?;
@@ -234,7 +177,7 @@ fn test_merge_button_state_blocked_when_merge_already_running() -> Result<()> {
 
 #[test]
 fn test_smart_merge_reads_commits_for_summary() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
     // Given: A worktree with specific commits
@@ -242,14 +185,11 @@ fn test_smart_merge_reads_commits_for_summary() -> Result<()> {
 
     // And: The worktree has meaningful commit messages
     fs::write(worktree_path.join("auth.rs"), "fn login() {}")?;
-    Command::new("git")
-        .args(["add", "auth.rs"])
-        .current_dir(&worktree_path)
-        .output()?;
-    Command::new("git")
-        .args(["commit", "-m", "feat(auth): implement login endpoint"])
-        .current_dir(&worktree_path)
-        .output()?;
+    merge::commit(
+        &worktree_path,
+        "auth.rs",
+        "feat(auth): implement login endpoint",
+    )?;
 
     // When: Generating merge summary
     let summary = ralph_core::smart_merge_summary(temp_path, "test-loop-005")?;
@@ -266,7 +206,7 @@ fn test_smart_merge_reads_commits_for_summary() -> Result<()> {
 
 #[test]
 fn test_smart_merge_summary_respects_72_char_limit() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
     // Given: A worktree with many commits (long summary)
@@ -275,18 +215,11 @@ fn test_smart_merge_summary_respects_72_char_limit() -> Result<()> {
     for i in 0..5 {
         let filename = format!("feature_{}.rs", i);
         fs::write(worktree_path.join(&filename), format!("// feature {}", i))?;
-        Command::new("git")
-            .args(["add", &filename])
-            .current_dir(&worktree_path)
-            .output()?;
-        Command::new("git")
-            .args([
-                "commit",
-                "-m",
-                &format!("feat: add very important feature number {}", i),
-            ])
-            .current_dir(&worktree_path)
-            .output()?;
+        merge::commit(
+            &worktree_path,
+            &filename,
+            &format!("feat: add very important feature number {}", i),
+        )?;
     }
 
     // When: Generating merge summary
@@ -308,7 +241,7 @@ fn test_smart_merge_summary_respects_72_char_limit() -> Result<()> {
 
 #[test]
 fn test_smart_merge_summary_single_line() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
     // Given: A worktree with commits
@@ -333,7 +266,7 @@ fn test_smart_merge_summary_single_line() -> Result<()> {
 
 #[test]
 fn test_merge_needs_steering_when_conflicting_files() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
     // Given: A worktree that modified files also modified on main
@@ -341,25 +274,11 @@ fn test_merge_needs_steering_when_conflicting_files() -> Result<()> {
 
     // Modify same file on main branch
     fs::write(temp_path.join("README.md"), "# Updated on main")?;
-    Command::new("git")
-        .args(["add", "README.md"])
-        .current_dir(temp_path)
-        .output()?;
-    Command::new("git")
-        .args(["commit", "-m", "Update README on main"])
-        .current_dir(temp_path)
-        .output()?;
+    merge::commit(temp_path, "README.md", "Update README on main")?;
 
     // Also modify README in worktree
     fs::write(worktree_path.join("README.md"), "# Updated in worktree")?;
-    Command::new("git")
-        .args(["add", "README.md"])
-        .current_dir(&worktree_path)
-        .output()?;
-    Command::new("git")
-        .args(["commit", "-m", "Update README in worktree"])
-        .current_dir(&worktree_path)
-        .output()?;
+    merge::commit(&worktree_path, "README.md", "Update README in worktree")?;
 
     // When: Checking if merge needs user steering
     let needs_steering = ralph_core::merge_needs_steering(temp_path, "test-loop-008")?;
@@ -382,29 +301,15 @@ fn test_merge_needs_steering_when_conflicting_files() -> Result<()> {
 
 #[test]
 fn test_merge_no_steering_for_clean_additions() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
     // Given: A worktree that only adds new files (no conflicts)
-    let worktree_path = temp_path.join(".worktrees").join("test-loop-009");
-    let branch_name = "ralph/test-loop-009";
-
-    Command::new("git")
-        .args(["worktree", "add", "-b", branch_name])
-        .arg(&worktree_path)
-        .current_dir(temp_path)
-        .output()?;
+    let worktree_path = create_worktree_with_commits(temp_path, "test-loop-009", 0)?;
 
     // Add completely new files in worktree
     fs::write(worktree_path.join("new_feature.rs"), "fn new() {}")?;
-    Command::new("git")
-        .args(["add", "new_feature.rs"])
-        .current_dir(&worktree_path)
-        .output()?;
-    Command::new("git")
-        .args(["commit", "-m", "Add new feature"])
-        .current_dir(&worktree_path)
-        .output()?;
+    merge::commit(&worktree_path, "new_feature.rs", "Add new feature")?;
 
     // When: Checking if merge needs user steering
     let needs_steering = ralph_core::merge_needs_steering(temp_path, "test-loop-009")?;
@@ -420,7 +325,7 @@ fn test_merge_no_steering_for_clean_additions() -> Result<()> {
 
 #[test]
 fn test_merge_steering_provides_helpful_options() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
     // Given: A worktree that might need steering
@@ -428,24 +333,10 @@ fn test_merge_steering_provides_helpful_options() -> Result<()> {
 
     // Create potential conflict
     fs::write(temp_path.join("config.yml"), "version: 1")?;
-    Command::new("git")
-        .args(["add", "config.yml"])
-        .current_dir(temp_path)
-        .output()?;
-    Command::new("git")
-        .args(["commit", "-m", "Add config"])
-        .current_dir(temp_path)
-        .output()?;
+    merge::commit(temp_path, "config.yml", "Add config")?;
 
     fs::write(worktree_path.join("config.yml"), "version: 2")?;
-    Command::new("git")
-        .args(["add", "config.yml"])
-        .current_dir(&worktree_path)
-        .output()?;
-    Command::new("git")
-        .args(["commit", "-m", "Update config"])
-        .current_dir(&worktree_path)
-        .output()?;
+    merge::commit(&worktree_path, "config.yml", "Update config")?;
 
     // When: Getting steering decision info
     let needs_steering = ralph_core::merge_needs_steering(temp_path, "test-loop-010")?;
@@ -481,14 +372,10 @@ fn test_merge_steering_provides_helpful_options() -> Result<()> {
 
 #[test]
 fn test_loops_list_shows_merge_button_state_column() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
-    // Given: A worktree loop queued for merge
-    let _worktree_path = create_worktree_with_commits(temp_path, "test-loop-011", 1)?;
-
-    let queue = ralph_core::MergeQueue::new(temp_path);
-    queue.enqueue("test-loop-011", "Feature Z")?;
+    queue_worktree(temp_path, "test-loop-011", 1, "Feature Z")?;
 
     // When: Running ralph loops list
     let output = ralph_loops(temp_path, &["list"]);
@@ -506,14 +393,10 @@ fn test_loops_list_shows_merge_button_state_column() -> Result<()> {
 
 #[test]
 fn test_loops_list_shows_active_merge_button_indicator() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
-    // Given: A worktree loop queued for merge
-    let _worktree_path = create_worktree_with_commits(temp_path, "test-loop-012", 1)?;
-
-    let queue = ralph_core::MergeQueue::new(temp_path);
-    queue.enqueue("test-loop-012", "Feature A")?;
+    queue_worktree(temp_path, "test-loop-012", 1, "Feature A")?;
 
     // And: No primary loop running (merge is possible)
     // (implicitly no lock)
@@ -537,14 +420,10 @@ fn test_loops_list_shows_active_merge_button_indicator() -> Result<()> {
 
 #[test]
 fn test_loops_list_shows_blocked_merge_indicator_with_reason() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
-    // Given: A worktree loop queued for merge
-    let _worktree_path = create_worktree_with_commits(temp_path, "test-loop-013", 1)?;
-
-    let queue = ralph_core::MergeQueue::new(temp_path);
-    queue.enqueue("test-loop-013", "Feature B")?;
+    queue_worktree(temp_path, "test-loop-013", 1, "Feature B")?;
 
     // And: Primary loop is running
     write_loop_lock(temp_path, std::process::id(), "Busy with other work")?;
@@ -572,7 +451,7 @@ fn test_loops_list_shows_blocked_merge_indicator_with_reason() -> Result<()> {
 
 #[test]
 fn test_merge_execution_summary_describes_merged_content() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
     // Given: A completed merge
@@ -580,14 +459,11 @@ fn test_merge_execution_summary_describes_merged_content() -> Result<()> {
 
     // Add specific feature
     fs::write(worktree_path.join("user_auth.rs"), "fn authenticate() {}")?;
-    Command::new("git")
-        .args(["add", "user_auth.rs"])
-        .current_dir(&worktree_path)
-        .output()?;
-    Command::new("git")
-        .args(["commit", "-m", "feat(auth): add user authentication"])
-        .current_dir(&worktree_path)
-        .output()?;
+    merge::commit(
+        &worktree_path,
+        "user_auth.rs",
+        "feat(auth): add user authentication",
+    )?;
 
     let queue = ralph_core::MergeQueue::new(temp_path);
     queue.enqueue("test-loop-014", "Implement user authentication")?;
@@ -615,7 +491,7 @@ fn test_merge_execution_summary_describes_merged_content() -> Result<()> {
 
 #[test]
 fn test_merge_execution_summary_includes_stats() -> Result<()> {
-    let temp_dir = setup_workspace()?;
+    let temp_dir = setup_workspace(Some("main"))?;
     let temp_path = temp_dir.path();
 
     // Given: A worktree with multiple changes
@@ -628,14 +504,7 @@ fn test_merge_execution_summary_includes_stats() -> Result<()> {
             worktree_path.join(&filename),
             format!("// Module {}\npub fn func{}() {{}}", i, i),
         )?;
-        Command::new("git")
-            .args(["add", &filename])
-            .current_dir(&worktree_path)
-            .output()?;
-        Command::new("git")
-            .args(["commit", "-m", &format!("Add module {}", i)])
-            .current_dir(&worktree_path)
-            .output()?;
+        merge::commit(&worktree_path, &filename, &format!("Add module {}", i))?;
     }
 
     let queue = ralph_core::MergeQueue::new(temp_path);

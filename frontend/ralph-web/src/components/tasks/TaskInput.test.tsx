@@ -70,42 +70,21 @@ describe("TaskInput preset dropdown", () => {
   });
 
   describe("rendering", () => {
-    it("renders a preset dropdown select element", () => {
-      // Given: TaskInput component is rendered
+    it("shows an enabled preset dropdown with the default selected and sources listed", () => {
       render(<TaskInput />, { wrapper: createTestWrapper() });
-
-      // Then: A dropdown for selecting presets should be visible
       const presetDropdown = screen.getByRole("combobox", { name: /preset/i });
       expect(presetDropdown).toBeInTheDocument();
-    });
-
-    it("displays all available presets in the dropdown options", () => {
-      // Given: TaskInput component is rendered with presets from API
-      render(<TaskInput />, { wrapper: createTestWrapper() });
-
-      // Then: All presets from the API should be available as options
-      // The component renders a hardcoded "Default (from config)" option plus the API presets
-      const presetDropdown = screen.getByRole("combobox", { name: /preset/i });
       const options = presetDropdown.querySelectorAll("option");
-
-      // Should have 1 hardcoded default + 3 presets from the mock data = 4 total
       expect(options).toHaveLength(4);
       expect(screen.getByRole("option", { name: /default \(from config\)/i })).toBeInTheDocument();
       expect(screen.getByRole("option", { name: /planning/i })).toBeInTheDocument();
       expect(screen.getByRole("option", { name: /my custom collection/i })).toBeInTheDocument();
-    });
-
-    it("shows preset source (builtin/collection) in dropdown options", () => {
-      // Given: TaskInput component is rendered with presets from different sources
-      render(<TaskInput />, { wrapper: createTestWrapper() });
-
-      // Then: API-sourced options should indicate their source in parentheses
-      // Format: "Name (source)" e.g. "Default (builtin)", "My Custom Collection (collection)"
       const builtinOption = screen.getByRole("option", { name: /^Default \(builtin\)$/i });
       const collectionOption = screen.getByRole("option", { name: /my custom collection/i });
-
       expect(builtinOption).toHaveTextContent(/builtin/i);
       expect(collectionOption).toHaveTextContent(/collection/i);
+      expect(presetDropdown).toHaveValue("default");
+      expect(presetDropdown).toBeEnabled();
     });
   });
 
@@ -120,15 +99,6 @@ describe("TaskInput preset dropdown", () => {
 
       // Then: The selected preset should be shown
       expect(presetDropdown).toHaveValue("planning");
-    });
-
-    it("has a default preset selected initially", () => {
-      // Given: TaskInput component is rendered
-      render(<TaskInput />, { wrapper: createTestWrapper() });
-
-      // Then: The dropdown should have a default value selected
-      const presetDropdown = screen.getByRole("combobox", { name: /preset/i });
-      expect(presetDropdown).toHaveValue("default");
     });
   });
 
@@ -153,33 +123,6 @@ describe("TaskInput preset dropdown", () => {
           priority: 2,
         })
       );
-    });
-
-    it("allows preset selection (UI-only, not yet sent to backend)", () => {
-      // Given: TaskInput component is rendered
-      render(<TaskInput />, { wrapper: createTestWrapper() });
-
-      // When: User selects a preset
-      const presetDropdown = screen.getByRole("combobox", { name: /preset/i });
-      fireEvent.change(presetDropdown, { target: { value: "planning" } });
-
-      // Then: The selected preset should be shown in the dropdown
-      expect(presetDropdown).toHaveValue("planning");
-
-      // Note: Preset is currently stored in UI state but not passed to backend
-      // TODO: Add preset field to task.create schema when backend supports it
-    });
-  });
-
-  describe("loading state", () => {
-    it("disables dropdown while presets are being fetched", () => {
-      // Note: This test would need dynamic mock override
-      // For now, we verify the component handles the loaded state correctly
-      render(<TaskInput />, { wrapper: createTestWrapper() });
-
-      // The dropdown should be enabled when data is loaded
-      const presetDropdown = screen.getByRole("combobox", { name: /preset/i });
-      expect(presetDropdown).toBeEnabled();
     });
   });
 });

@@ -1,100 +1,16 @@
+pub mod common;
+
+use anyhow::Result;
+use common::{TestServer, rpc_request};
+use ralph_api::ApiConfig;
+use serde_json::json;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs as unix_fs;
-use std::path::Path;
-
-use anyhow::Result;
-use reqwest::Client;
-use serde_json::{Value, json};
-use tempfile::TempDir;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-
-use ralph_api::{ApiConfig, RpcRuntime, serve_with_listener};
-
-struct TestServer {
-    base_url: String,
-    shutdown: Option<oneshot::Sender<()>>,
-    join: tokio::task::JoinHandle<anyhow::Result<()>>,
-    workspace: TempDir,
-}
-
-impl TestServer {
-    async fn start(mut config: ApiConfig) -> Self {
-        let workspace = tempfile::tempdir().expect("workspace tempdir should be created");
-        config.workspace_root = workspace.path().to_path_buf();
-
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener should bind");
-        let local_addr = listener
-            .local_addr()
-            .expect("listener local addr should exist");
-        let runtime = RpcRuntime::new(config).expect("runtime should initialize");
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-
-        let join = tokio::spawn(async move {
-            serve_with_listener(listener, runtime, async move {
-                let _ = shutdown_rx.await;
-            })
-            .await
-        });
-
-        Self {
-            base_url: format!("http://{local_addr}"),
-            shutdown: Some(shutdown_tx),
-            join,
-            workspace,
-        }
-    }
-
-    fn workspace_path(&self) -> &Path {
-        self.workspace.path()
-    }
-
-    async fn stop(mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-        let result = self.join.await.expect("server task should join");
-        result.expect("server should shutdown cleanly");
-    }
-}
-
-async fn post_rpc(client: &Client, server: &TestServer, body: &Value) -> Result<(u16, Value)> {
-    let response = client
-        .post(format!("{}/rpc/v1", server.base_url))
-        .header("content-type", "application/json")
-        .json(body)
-        .send()
-        .await?;
-
-    let status = response.status().as_u16();
-    let payload = response.json::<Value>().await?;
-    Ok((status, payload))
-}
-
-fn rpc_request(id: &str, method: &str, params: Value, idempotency_key: Option<&str>) -> Value {
-    let mut request = json!({
-        "apiVersion": "v1",
-        "id": id,
-        "method": method,
-        "params": params,
-    });
-
-    if let Some(idempotency_key) = idempotency_key {
-        request["meta"] = json!({
-            "idempotencyKey": idempotency_key,
-        });
-    }
-
-    request
-}
 
 #[tokio::test]
 async fn planning_methods_cover_lifecycle_and_artifacts() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     let start = rpc_request(
         "req-plan-start-1",
@@ -102,7 +18,7 @@ async fn planning_methods_cover_lifecycle_and_artifacts() -> Result<()> {
         json!({ "prompt": "Draft an RPC migration plan" }),
         Some("idem-plan-start-1"),
     );
-    let (status, start_payload) = post_rpc(&client, &server, &start).await?;
+    let (status, start_payload) = server.post_rpc(&start).await?;
     assert_eq!(status, 200);
 
     let session_id = start_payload["result"]["session"]["id"]
@@ -111,7 +27,7 @@ async fn planning_methods_cover_lifecycle_and_artifacts() -> Result<()> {
         .to_string();
 
     let list = rpc_request("req-plan-list-1", "planning.list", json!({}), None);
-    let (_, list_payload) = post_rpc(&client, &server, &list).await?;
+    let (_, list_payload) = server.post_rpc(&list).await?;
     assert!(
         list_payload["result"]["sessions"]
             .as_array()
@@ -126,7 +42,7 @@ async fn planning_methods_cover_lifecycle_and_artifacts() -> Result<()> {
         json!({ "id": session_id.clone() }),
         None,
     );
-    let (_, get_payload) = post_rpc(&client, &server, &get).await?;
+    let (_, get_payload) = server.post_rpc(&get).await?;
     assert_eq!(get_payload["result"]["session"]["id"], session_id);
 
     let respond = rpc_request(
@@ -139,7 +55,7 @@ async fn planning_methods_cover_lifecycle_and_artifacts() -> Result<()> {
         }),
         Some("idem-plan-respond-1"),
     );
-    let (status, respond_payload) = post_rpc(&client, &server, &respond).await?;
+    let (status, respond_payload) = server.post_rpc(&respond).await?;
     assert_eq!(status, 200);
     assert_eq!(respond_payload["result"]["success"], true);
 
@@ -149,7 +65,7 @@ async fn planning_methods_cover_lifecycle_and_artifacts() -> Result<()> {
         json!({ "id": session_id.clone() }),
         Some("idem-plan-resume-1"),
     );
-    let (status, resume_payload) = post_rpc(&client, &server, &resume).await?;
+    let (status, resume_payload) = server.post_rpc(&resume).await?;
     assert_eq!(status, 200);
     assert_eq!(resume_payload["result"]["success"], true);
 
@@ -172,7 +88,7 @@ async fn planning_methods_cover_lifecycle_and_artifacts() -> Result<()> {
         json!({ "sessionId": session_id.clone(), "filename": "plan.md" }),
         None,
     );
-    let (status, artifact_payload) = post_rpc(&client, &server, &get_artifact).await?;
+    let (status, artifact_payload) = server.post_rpc(&get_artifact).await?;
     assert_eq!(status, 200);
     assert_eq!(artifact_payload["result"]["filename"], "plan.md");
     assert!(
@@ -187,7 +103,7 @@ async fn planning_methods_cover_lifecycle_and_artifacts() -> Result<()> {
         json!({ "id": session_id.clone() }),
         Some("idem-plan-delete-1"),
     );
-    let (status, delete_payload) = post_rpc(&client, &server, &delete).await?;
+    let (status, delete_payload) = server.post_rpc(&delete).await?;
     assert_eq!(status, 200);
     assert_eq!(delete_payload["result"]["success"], true);
 
@@ -197,7 +113,7 @@ async fn planning_methods_cover_lifecycle_and_artifacts() -> Result<()> {
         json!({ "id": session_id.clone() }),
         None,
     );
-    let (status, missing_payload) = post_rpc(&client, &server, &get_deleted).await?;
+    let (status, missing_payload) = server.post_rpc(&get_deleted).await?;
     assert_eq!(status, 404);
     assert_eq!(
         missing_payload["error"]["code"],
@@ -211,7 +127,6 @@ async fn planning_methods_cover_lifecycle_and_artifacts() -> Result<()> {
 #[tokio::test]
 async fn planning_methods_reject_path_traversal_session_ids() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     let victim_dir = server.workspace_path().join("victim-dir");
     fs::create_dir_all(&victim_dir)?;
@@ -222,7 +137,7 @@ async fn planning_methods_reject_path_traversal_session_ids() -> Result<()> {
         json!({ "id": "../../victim-dir" }),
         None,
     );
-    let (status, payload) = post_rpc(&client, &server, &get).await?;
+    let (status, payload) = server.post_rpc(&get).await?;
     assert_eq!(status, 400);
     assert_eq!(payload["error"]["code"], "INVALID_PARAMS");
 
@@ -236,7 +151,7 @@ async fn planning_methods_reject_path_traversal_session_ids() -> Result<()> {
         }),
         Some("idem-plan-respond-invalid-1"),
     );
-    let (status, payload) = post_rpc(&client, &server, &respond).await?;
+    let (status, payload) = server.post_rpc(&respond).await?;
     assert_eq!(status, 400);
     assert_eq!(payload["error"]["code"], "INVALID_PARAMS");
 
@@ -246,7 +161,7 @@ async fn planning_methods_reject_path_traversal_session_ids() -> Result<()> {
         json!({ "id": "../../victim-dir" }),
         Some("idem-plan-resume-invalid-1"),
     );
-    let (status, payload) = post_rpc(&client, &server, &resume).await?;
+    let (status, payload) = server.post_rpc(&resume).await?;
     assert_eq!(status, 400);
     assert_eq!(payload["error"]["code"], "INVALID_PARAMS");
 
@@ -256,7 +171,7 @@ async fn planning_methods_reject_path_traversal_session_ids() -> Result<()> {
         json!({ "id": "../../victim-dir" }),
         Some("idem-plan-delete-invalid-1"),
     );
-    let (status, payload) = post_rpc(&client, &server, &delete).await?;
+    let (status, payload) = server.post_rpc(&delete).await?;
     assert_eq!(status, 400);
     assert_eq!(payload["error"]["code"], "INVALID_PARAMS");
 
@@ -269,7 +184,7 @@ async fn planning_methods_reject_path_traversal_session_ids() -> Result<()> {
         }),
         None,
     );
-    let (status, payload) = post_rpc(&client, &server, &get_artifact).await?;
+    let (status, payload) = server.post_rpc(&get_artifact).await?;
     assert_eq!(status, 400);
     assert_eq!(payload["error"]["code"], "INVALID_PARAMS");
 
@@ -290,7 +205,6 @@ async fn planning_methods_reject_path_traversal_session_ids() -> Result<()> {
 #[tokio::test]
 async fn planning_get_artifact_rejects_dot_file_names() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     // Create a planning session.
     let start = rpc_request(
@@ -299,7 +213,7 @@ async fn planning_get_artifact_rejects_dot_file_names() -> Result<()> {
         json!({ "prompt": "Test dot-file artifact guard" }),
         Some("idem-plan-dotfile-start-1"),
     );
-    let (status, start_payload) = post_rpc(&client, &server, &start).await?;
+    let (status, start_payload) = server.post_rpc(&start).await?;
     assert_eq!(status, 200);
 
     let session_id = start_payload["result"]["session"]["id"]
@@ -333,7 +247,7 @@ async fn planning_get_artifact_rejects_dot_file_names() -> Result<()> {
         json!({ "id": session_id.clone() }),
         None,
     );
-    let (status, get_payload) = post_rpc(&client, &server, &get).await?;
+    let (status, get_payload) = server.post_rpc(&get).await?;
     assert_eq!(status, 200);
     let artifacts = get_payload["result"]["session"]["artifacts"]
         .as_array()
@@ -354,7 +268,7 @@ async fn planning_get_artifact_rejects_dot_file_names() -> Result<()> {
         json!({ "sessionId": session_id.clone(), "filename": ".env" }),
         None,
     );
-    let (status, artifact_payload) = post_rpc(&client, &server, &get_artifact).await?;
+    let (status, artifact_payload) = server.post_rpc(&get_artifact).await?;
     assert_eq!(
         status, 404,
         "dot-file artifact must return 404, not contents"
@@ -376,7 +290,7 @@ async fn planning_get_artifact_rejects_dot_file_names() -> Result<()> {
         json!({ "sessionId": session_id.clone(), "filename": "plan.md" }),
         None,
     );
-    let (status, normal_payload) = post_rpc(&client, &server, &get_normal).await?;
+    let (status, normal_payload) = server.post_rpc(&get_normal).await?;
     assert_eq!(status, 200);
     assert_eq!(normal_payload["result"]["filename"], "plan.md");
 
@@ -387,10 +301,9 @@ async fn planning_get_artifact_rejects_dot_file_names() -> Result<()> {
 #[tokio::test]
 async fn config_methods_validate_yaml_and_persist_atomically() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     let missing_get = rpc_request("req-config-get-missing-1", "config.get", json!({}), None);
-    let (status, missing_payload) = post_rpc(&client, &server, &missing_get).await?;
+    let (status, missing_payload) = server.post_rpc(&missing_get).await?;
     assert_eq!(status, 404);
     assert_eq!(missing_payload["error"]["code"], "NOT_FOUND");
 
@@ -400,7 +313,7 @@ async fn config_methods_validate_yaml_and_persist_atomically() -> Result<()> {
         json!({ "content": "invalid: [" }),
         Some("idem-config-update-invalid-1"),
     );
-    let (status, invalid_payload) = post_rpc(&client, &server, &invalid_update).await?;
+    let (status, invalid_payload) = server.post_rpc(&invalid_update).await?;
     assert_eq!(status, 400);
     assert_eq!(invalid_payload["error"]["code"], "CONFIG_INVALID");
 
@@ -411,7 +324,7 @@ async fn config_methods_validate_yaml_and_persist_atomically() -> Result<()> {
         json!({ "content": valid_content }),
         Some("idem-config-update-valid-1"),
     );
-    let (status, update_payload) = post_rpc(&client, &server, &valid_update).await?;
+    let (status, update_payload) = server.post_rpc(&valid_update).await?;
     assert_eq!(status, 200);
     assert_eq!(update_payload["result"]["success"], true);
     assert_eq!(update_payload["result"]["parsed"]["backend"], "claude");
@@ -420,7 +333,7 @@ async fn config_methods_validate_yaml_and_persist_atomically() -> Result<()> {
     assert_eq!(persisted, valid_content);
 
     let get = rpc_request("req-config-get-1", "config.get", json!({}), None);
-    let (status, get_payload) = post_rpc(&client, &server, &get).await?;
+    let (status, get_payload) = server.post_rpc(&get).await?;
     assert_eq!(status, 200);
     assert_eq!(get_payload["result"]["raw"], valid_content);
     assert_eq!(get_payload["result"]["parsed"]["max_iterations"], 5);
@@ -432,7 +345,6 @@ async fn config_methods_validate_yaml_and_persist_atomically() -> Result<()> {
 #[tokio::test]
 async fn collection_and_preset_methods_cover_crud_import_export_and_ordering() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     let builtin_dir = server.workspace_path().join("presets");
     let hats_dir = server.workspace_path().join(".ralph/hats");
@@ -469,7 +381,7 @@ async fn collection_and_preset_methods_cover_crud_import_export_and_ordering() -
         }),
         Some("idem-collection-create-1"),
     );
-    let (status, create_payload) = post_rpc(&client, &server, &create).await?;
+    let (status, create_payload) = server.post_rpc(&create).await?;
     assert_eq!(status, 200);
 
     let collection_id = create_payload["result"]["collection"]["id"]
@@ -483,7 +395,7 @@ async fn collection_and_preset_methods_cover_crud_import_export_and_ordering() -
         json!({ "id": collection_id.clone(), "name": "Team Flow Updated" }),
         Some("idem-collection-update-1"),
     );
-    let (_, update_payload) = post_rpc(&client, &server, &update).await?;
+    let (_, update_payload) = server.post_rpc(&update).await?;
     assert_eq!(
         update_payload["result"]["collection"]["name"],
         "Team Flow Updated"
@@ -495,7 +407,7 @@ async fn collection_and_preset_methods_cover_crud_import_export_and_ordering() -
         json!({ "id": collection_id.clone() }),
         None,
     );
-    let (status, export_payload) = post_rpc(&client, &server, &export).await?;
+    let (status, export_payload) = server.post_rpc(&export).await?;
     assert_eq!(status, 200);
     assert!(
         export_payload["result"]["yaml"]
@@ -527,7 +439,7 @@ hats:
         }),
         Some("idem-collection-import-1"),
     );
-    let (status, import_payload) = post_rpc(&client, &server, &import).await?;
+    let (status, import_payload) = server.post_rpc(&import).await?;
     assert_eq!(status, 200);
     assert_eq!(
         import_payload["result"]["collection"]["name"],
@@ -535,7 +447,7 @@ hats:
     );
 
     let list = rpc_request("req-collection-list-1", "collection.list", json!({}), None);
-    let (_, list_payload) = post_rpc(&client, &server, &list).await?;
+    let (_, list_payload) = server.post_rpc(&list).await?;
     assert!(
         list_payload["result"]["collections"]
             .as_array()
@@ -545,7 +457,7 @@ hats:
     );
 
     let presets = rpc_request("req-preset-list-1", "preset.list", json!({}), None);
-    let (status, presets_payload) = post_rpc(&client, &server, &presets).await?;
+    let (status, presets_payload) = server.post_rpc(&presets).await?;
     assert_eq!(status, 200);
 
     let presets = presets_payload["result"]["presets"]
@@ -574,7 +486,7 @@ hats:
         json!({ "id": collection_id.clone() }),
         Some("idem-collection-delete-1"),
     );
-    let (status, delete_payload) = post_rpc(&client, &server, &delete).await?;
+    let (status, delete_payload) = server.post_rpc(&delete).await?;
     assert_eq!(status, 200);
     assert_eq!(delete_payload["result"]["success"], true);
 
@@ -584,7 +496,7 @@ hats:
         json!({ "id": collection_id.clone() }),
         None,
     );
-    let (status, missing_payload) = post_rpc(&client, &server, &get_deleted).await?;
+    let (status, missing_payload) = server.post_rpc(&get_deleted).await?;
     assert_eq!(status, 404);
     assert_eq!(missing_payload["error"]["code"], "COLLECTION_NOT_FOUND");
 
@@ -600,7 +512,6 @@ hats:
 #[tokio::test]
 async fn planning_symlink_in_artifacts_is_not_listed_or_fetchable() -> Result<()> {
     let server = TestServer::start(ApiConfig::default()).await;
-    let client = Client::new();
 
     // Start a session.
     let start = rpc_request(
@@ -609,7 +520,7 @@ async fn planning_symlink_in_artifacts_is_not_listed_or_fetchable() -> Result<()
         json!({ "prompt": "Test symlink artifact guard" }),
         Some("idem-plan-symlink-start-1"),
     );
-    let (status, start_payload) = post_rpc(&client, &server, &start).await?;
+    let (status, start_payload) = server.post_rpc(&start).await?;
     assert_eq!(status, 200);
 
     let session_id = start_payload["result"]["session"]["id"]
@@ -645,7 +556,7 @@ async fn planning_symlink_in_artifacts_is_not_listed_or_fetchable() -> Result<()
         json!({ "id": session_id.clone() }),
         None,
     );
-    let (status, get_payload) = post_rpc(&client, &server, &get).await?;
+    let (status, get_payload) = server.post_rpc(&get).await?;
     assert_eq!(status, 200);
 
     let artifacts = get_payload["result"]["session"]["artifacts"]
@@ -668,7 +579,7 @@ async fn planning_symlink_in_artifacts_is_not_listed_or_fetchable() -> Result<()
         json!({ "sessionId": session_id.clone(), "filename": "escape.md" }),
         None,
     );
-    let (status, artifact_payload) = post_rpc(&client, &server, &get_artifact).await?;
+    let (status, artifact_payload) = server.post_rpc(&get_artifact).await?;
     assert_eq!(
         status, 404,
         "symlink artifact must return 404, not file contents; payload: {artifact_payload}"

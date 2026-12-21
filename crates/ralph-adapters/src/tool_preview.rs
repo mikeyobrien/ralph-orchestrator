@@ -147,15 +147,9 @@ fn summarize_plain_text(output: &str) -> String {
     }
 }
 
-fn truncate_preview(s: &str, max_len: usize) -> String {
-    if s.chars().count() <= max_len {
-        s.to_string()
-    } else {
-        let byte_idx = s
-            .char_indices()
-            .nth(max_len)
-            .map(|(idx, _)| idx)
-            .unwrap_or(s.len());
-        format!("{}...", &s[..byte_idx])
+pub(crate) fn truncate_preview(s: &str, max_len: usize) -> String {
+    match s.char_indices().nth(max_len) {
+        Some((idx, _)) => format!("{}...", &s[..idx]),
+        None => s.to_owned(),
     }
 }

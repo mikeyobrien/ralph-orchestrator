@@ -96,28 +96,17 @@ export function ThreadList({ pollingInterval = 5000, className }: ThreadListProp
     }
   );
 
-  // Create loop ID mapping for direct task↔loop association
-  // Maps loop IDs to their loop data for O(1) lookup when rendering tasks
-  const loopIdToLoopMap = useMemo(() => {
-    if (!loopsQuery.data) return new Map<string, LoopDetailData>();
-    const map = new Map<string, LoopDetailData>();
-    for (const loop of loopsQuery.data as LoopDetailData[]) {
-      map.set(loop.id, loop);
-    }
-    return map;
-  }, [loopsQuery.data]);
-
-  // Create PID-based mapping from task PID to loop (fallback for legacy tasks)
-  // Maps loop PIDs to their loop data for O(1) lookup when rendering tasks
-  const pidToLoopMap = useMemo(() => {
-    if (!loopsQuery.data) return new Map<number, LoopDetailData>();
-    const map = new Map<number, LoopDetailData>();
-    for (const loop of loopsQuery.data as LoopDetailData[]) {
+  // Index each poll once, retaining PID lookup for legacy tasks without a loop ID.
+  const { loopIdToLoopMap, pidToLoopMap } = useMemo(() => {
+    const loopIdToLoopMap = new Map<string, LoopDetailData>();
+    const pidToLoopMap = new Map<number, LoopDetailData>();
+    for (const loop of (loopsQuery.data || []) as LoopDetailData[]) {
+      loopIdToLoopMap.set(loop.id, loop);
       if (loop.pid !== undefined && loop.pid !== null) {
-        map.set(loop.pid, loop);
+        pidToLoopMap.set(loop.pid, loop);
       }
     }
-    return map;
+    return { loopIdToLoopMap, pidToLoopMap };
   }, [loopsQuery.data]);
 
   // Helper to get loop for a task - checks loopId first, falls back to PID

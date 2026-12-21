@@ -28,9 +28,11 @@ MIRRORED_FILES=(
     # Presets (canonical -> mirror for cargo install)
     "presets/autoresearch.yml:crates/ralph-cli/presets/autoresearch.yml"
     "presets/code-assist.yml:crates/ralph-cli/presets/code-assist.yml"
+    "presets/code-assist-astra.yml:crates/ralph-cli/presets/code-assist-astra.yml"
     "presets/code-assist-multimodel.yml:crates/ralph-cli/presets/code-assist-multimodel.yml"
     "presets/debug.yml:crates/ralph-cli/presets/debug.yml"
     "presets/hatless-baseline.yml:crates/ralph-cli/presets/hatless-baseline.yml"
+    "presets/minimal/agy.yml:crates/ralph-cli/presets/minimal/agy.yml"
     "presets/minimal/amp.yml:crates/ralph-cli/presets/minimal/amp.yml"
     "presets/minimal/builder.yml:crates/ralph-cli/presets/minimal/builder.yml"
     "presets/minimal/claude.yml:crates/ralph-cli/presets/minimal/claude.yml"

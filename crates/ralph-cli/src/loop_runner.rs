@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use ralph_adapters::{
-    AcpExecutor, ClaudeStreamEvent, ClaudeStreamParser, CliBackend, CliExecutor,
+    AcpExecutor, AgyStreamParser, ClaudeStreamEvent, ClaudeStreamParser, CliBackend, CliExecutor,
     ConsoleStreamHandler, ContentBlock, CopilotStreamParser, JsonRpcStreamHandler,
     OutputFormat as BackendOutputFormat, PiFamilyAssistantEvent, PiFamilyContentBlock,
     PiFamilyEvent, PiFamilyStreamParser, PrettyStreamHandler, PtyConfig, PtyExecutor,
@@ -18,8 +18,8 @@ use ralph_core::{
     HookExecutorContract, HookMutationConfig, HookOnError, HookPayloadBuilderInput,
     HookPayloadContextInput, HookPhaseEvent, HookRunRequest, HookRunResult, HookSuspendMode,
     LoopCompletionHandler, LoopContext, LoopHistory, LoopRegistry, MergeQueue, RalphConfig, Record,
-    ScriptFailure, SessionRecorder, SummaryWriter, SuspendStateRecord, SuspendStateStore,
-    TerminationReason, UrgentSteerStore, resolve_context_window_for_backend,
+    ResolvedHookSpec, ScriptFailure, SessionRecorder, SummaryWriter, SuspendStateRecord,
+    SuspendStateStore, TerminationReason, UrgentSteerStore, resolve_context_window_for_backend,
 };
 use ralph_proto::{Event, GuidanceTarget, HatId, RpcEvent, RpcState, RpcTaskCounts};
 use ralph_tui::Tui;
@@ -117,30 +117,44 @@ fn resolve_loop_id(
     })
 }
 
-/// Core loop implementation supporting both fresh start and continue modes.
-///
-/// # Arguments
-///
-/// * `resume` - If true, publishes `task.resume` instead of `task.start`,
-///   signaling the planner to read existing scratchpad rather than doing fresh gap analysis.
-/// * `record_session` - If provided, records all events to the specified JSONL file for replay testing.
-/// * `auto_merge_override` - Explicit auto-merge setting. If `Some(false)`, disables auto-merge
-///   (equivalent to `--no-auto-merge`). If `None`, uses `config.features.auto_merge`.
-/// * `resume_loop_id` - Explicit loop ID to use when resuming (`--loop-id`).
-///   If `None` and `resume` is true, reuses the existing `current-loop-id` marker.
-pub async fn run_loop_impl(
+/// Options for one CLI, resume or daemon invocation. Defaults run headlessly.
+#[derive(Default)]
+pub(crate) struct LoopOptions<'a> {
+    pub color_mode: ColorMode,
+    /// Publish task.resume instead of task.start.
+    pub resume: bool,
+    pub enable_tui: bool,
+    pub enable_rpc: bool,
+    pub verbosity: Verbosity,
+    pub record_session: Option<PathBuf>,
+    pub loop_context: Option<LoopContext>,
+    pub custom_args: Vec<String>,
+    /// None leaves config.features.auto_merge in effect.
+    pub auto_merge_override: Option<bool>,
+    /// Without an explicit ID, resume reuses the current-loop-id marker.
+    pub resume_loop_id: Option<String>,
+    pub hats_source: Option<&'a crate::HatsSource>,
+    pub diagnostics: Option<ralph_core::DiagnosticsCollector>,
+}
+
+pub(crate) async fn run_loop_impl(
     config: RalphConfig,
-    color_mode: ColorMode,
-    resume: bool,
-    enable_tui: bool,
-    enable_rpc: bool,
-    verbosity: Verbosity,
-    record_session: Option<PathBuf>,
-    loop_context: Option<LoopContext>,
-    custom_args: Vec<String>,
-    auto_merge_override: Option<bool>,
-    resume_loop_id: Option<String>,
+    options: LoopOptions<'_>,
 ) -> Result<TerminationReason> {
+    let LoopOptions {
+        color_mode,
+        resume,
+        enable_tui,
+        enable_rpc,
+        verbosity,
+        record_session,
+        loop_context,
+        custom_args,
+        auto_merge_override,
+        resume_loop_id,
+        hats_source,
+        diagnostics,
+    } = options;
     // Set up process group leadership per spec
     // "The orchestrator must run as a process group leader"
     process_management::setup_process_group();
@@ -253,8 +267,17 @@ pub async fn run_loop_impl(
         }
     }
 
-    // Initialize event loop with context for proper path resolution
-    let mut event_loop = EventLoop::with_context(config.clone(), ctx.clone());
+    // A parallel worktree owns its own diagnostic session in that workspace.
+    let mut event_loop = match diagnostics {
+        Some(session) if ctx.is_primary() => {
+            EventLoop::with_context_and_diagnostics(config.clone(), ctx.clone(), session)
+        }
+        _ => EventLoop::with_context(config.clone(), ctx.clone()),
+    };
+    let astra = matches!(hats_source, Some(crate::HatsSource::Builtin(name)) if name == "code-assist-astra");
+    if astra {
+        event_loop.set_review_gate(crate::astra::Review::new()?);
+    }
     let loop_state_path = event_loop.loop_state_path();
     if resume {
         if let Err(e) = event_loop.restore_loop_state(&loop_state_path) {
@@ -275,38 +298,22 @@ pub async fn run_loop_impl(
     // Capture the robot service shutdown flag so signal handlers can interrupt wait_for_response()
     let robot_shutdown = event_loop.robot_shutdown_flag();
 
-    let hooks_dispatch_enabled = config.hooks.enabled && !config.hooks.events.is_empty();
-    let hook_engine = HookEngine::new(&config.hooks);
-    let hook_executor = HookExecutor::new();
-    let suspend_state_store = SuspendStateStore::new(ctx.workspace());
-    let mut accumulated_hook_metadata = serde_json::Map::new();
-
-    let pre_loop_start_outcomes = dispatch_phase_event_hooks(
-        &event_loop,
-        hooks_dispatch_enabled,
+    let mut hooks = LoopHooks::new(
         &loop_id,
-        &hook_engine,
-        &hook_executor,
-        HookPhaseEvent::PreLoopStart,
-        build_loop_start_payload_input(
-            &loop_id,
-            &ctx,
-            config.event_loop.max_iterations,
+        &ctx,
+        config.event_loop.max_iterations,
+        &config.hooks,
+    );
+    let mut startup_exit = hooks
+        .dispatch(
+            &event_loop,
+            HookPhaseEvent::PreLoopStart,
             event_loop.state().iteration,
-            None,
-            &accumulated_hook_metadata,
-        ),
-    );
-    merge_accumulated_hook_metadata_from_outcomes(
-        &mut accumulated_hook_metadata,
-        &pre_loop_start_outcomes,
-    );
-    fail_if_blocking_loop_start_outcomes(&pre_loop_start_outcomes)?;
-    let mut pending_suspend_termination_reason =
-        wait_for_resume_if_suspended(&pre_loop_start_outcomes, &loop_id, &suspend_state_store)
-            .await?;
+            HookPayloadContextInput::default(),
+        )
+        .await?;
 
-    if pending_suspend_termination_reason.is_none() {
+    if startup_exit.is_none() {
         // For resume mode, we initialize with a different event topic
         // This tells the planner to read existing scratchpad rather than creating a new one
         if resume {
@@ -315,30 +322,14 @@ pub async fn run_loop_impl(
             event_loop.initialize(&prompt_content);
         }
 
-        let post_loop_start_outcomes = dispatch_phase_event_hooks(
-            &event_loop,
-            hooks_dispatch_enabled,
-            &loop_id,
-            &hook_engine,
-            &hook_executor,
-            HookPhaseEvent::PostLoopStart,
-            build_loop_start_payload_input(
-                &loop_id,
-                &ctx,
-                config.event_loop.max_iterations,
+        startup_exit = hooks
+            .dispatch(
+                &event_loop,
+                HookPhaseEvent::PostLoopStart,
                 event_loop.state().iteration,
-                Some(event_loop.get_active_hat_id().as_str().to_string()),
-                &accumulated_hook_metadata,
-            ),
-        );
-        merge_accumulated_hook_metadata_from_outcomes(
-            &mut accumulated_hook_metadata,
-            &post_loop_start_outcomes,
-        );
-        fail_if_blocking_loop_start_outcomes(&post_loop_start_outcomes)?;
-        pending_suspend_termination_reason =
-            wait_for_resume_if_suspended(&post_loop_start_outcomes, &loop_id, &suspend_state_store)
-                .await?;
+                active_hat_context(event_loop.get_active_hat_id().as_str()),
+            )
+            .await?;
     }
 
     // Set up session recording if requested
@@ -554,7 +545,7 @@ pub async fn run_loop_impl(
         None
     };
 
-    let (mut tui_handle, tui_state, guidance_next_queue) = if enable_tui {
+    let (tui_handle, tui_state, guidance_next_queue) = if enable_tui {
         // Build hat map for dynamic topic-to-hat resolution
         // This allows TUI to display custom hats (e.g., "Security Reviewer")
         // instead of generic "ralph" for all events
@@ -687,9 +678,7 @@ pub async fn run_loop_impl(
     const MAX_FALLBACK_ATTEMPTS: u32 = 3;
 
     // Initialize loop history if we have a loop context
-    let loop_history = loop_context
-        .as_ref()
-        .map(|ctx| LoopHistory::from_context(ctx));
+    let loop_history = loop_context.as_ref().map(LoopHistory::from_context);
 
     // Record loop start in history
     if let Some(ref history) = loop_history
@@ -701,18 +690,12 @@ pub async fn run_loop_impl(
     // Auto-merge setting: CLI override > config > default (false for safety)
     let auto_merge = auto_merge_override.unwrap_or(config.features.auto_merge);
 
-    // Detect merge loop on startup via RALPH_MERGE_LOOP_ID env var
-    // Per spec: If set, mark entry as "merging" with current PID
-    let merge_loop_id: Option<String> = std::env::var("RALPH_MERGE_LOOP_ID").ok();
-    if let Some(ref loop_id) = merge_loop_id {
-        let repo_root = loop_context
-            .as_ref()
-            .map(|ctx| ctx.repo_root().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let queue = MergeQueue::new(&repo_root);
+    let merge_loop = std::env::var("RALPH_MERGE_LOOP_ID").ok().map(|loop_id| {
+        let repo_root = loop_context.as_ref().map_or(Path::new("."), LoopContext::repo_root);
+        let queue = MergeQueue::new(repo_root);
         let pid = std::process::id();
 
-        match queue.mark_merging(loop_id, pid) {
+        match queue.mark_merging(&loop_id, pid) {
             Ok(()) => {
                 info!(loop_id = %loop_id, pid = pid, "Merge loop started, marked as merging");
             }
@@ -727,307 +710,13 @@ pub async fn run_loop_impl(
                 warn!(loop_id = %loop_id, error = %e, "Failed to mark merge loop as merging");
             }
         }
-    }
-
-    // Helper closure to handle termination (writes summary, prints status, records history)
-    let handle_termination = |reason: &TerminationReason,
-                              state: &ralph_core::LoopState,
-                              scratchpad: &str,
-                              history: &Option<LoopHistory>,
-                              context: &Option<LoopContext>,
-                              auto_merge: bool,
-                              prompt: &str| {
-        // Per spec: Write summary file on termination
-        let summary_writer = SummaryWriter::default();
-        let scratchpad_path = std::path::Path::new(scratchpad);
-        let scratchpad_opt = if scratchpad_path.exists() {
-            Some(scratchpad_path)
-        } else {
-            None
-        };
-
-        // Get final commit SHA if available
-        let final_commit = get_last_commit_info();
-
-        if let Err(e) = summary_writer.write(reason, state, scratchpad_opt, final_commit.as_deref())
-        {
-            warn!("Failed to write summary file: {}", e);
-        }
-
-        // Record termination in history
-        if let Some(hist) = history {
-            let reason_str = match reason {
-                TerminationReason::CompletionPromise => "completion_promise",
-                TerminationReason::MaxIterations => "max_iterations",
-                TerminationReason::MaxScriptRuns => "max_script_runs",
-                TerminationReason::MaxRuntime => "max_runtime",
-                TerminationReason::MaxCost => "max_cost",
-                TerminationReason::ConsecutiveFailures => "consecutive_failures",
-                TerminationReason::LoopThrashing => "loop_thrashing",
-                TerminationReason::LoopStale => "loop_stale",
-                TerminationReason::ValidationFailure => "validation_failure",
-                TerminationReason::Stopped => "stopped",
-                TerminationReason::Interrupted => "interrupted",
-                TerminationReason::RestartRequested => "restart_requested",
-                TerminationReason::WorkspaceGone => "workspace_gone",
-                TerminationReason::Cancelled => "cancelled",
-            };
-
-            if matches!(reason, TerminationReason::Interrupted) {
-                if let Err(e) = hist.record_terminated("SIGTERM") {
-                    warn!("Failed to record termination in history: {}", e);
-                }
-            } else if let Err(e) = hist.record_completed(reason_str) {
-                warn!("Failed to record completion in history: {}", e);
-            }
-        }
-
-        // Handle merge queue state transitions for merge loops
-        // Per spec: CompletionPromise → merged, other → needs-review
-        if let Some(ref loop_id) = merge_loop_id {
-            let repo_root = context
-                .as_ref()
-                .map(|ctx| ctx.repo_root().to_path_buf())
-                .unwrap_or_else(|| PathBuf::from("."));
-            let queue = MergeQueue::new(&repo_root);
-
-            if matches!(reason, TerminationReason::CompletionPromise) {
-                // Get commit SHA from git rev-parse HEAD
-                let commit = Command::new("git")
-                    .args(["rev-parse", "HEAD"])
-                    .output()
-                    .ok()
-                    .and_then(|output| {
-                        if output.status.success() {
-                            String::from_utf8(output.stdout)
-                                .ok()
-                                .map(|s| s.trim().to_string())
-                        } else {
-                            None
-                        }
-                    });
-
-                match commit {
-                    Some(sha) => {
-                        if let Err(e) = queue.mark_merged(loop_id, &sha) {
-                            warn!(loop_id = %loop_id, error = %e, "Failed to mark merge as completed");
-                        } else {
-                            info!(loop_id = %loop_id, commit = %sha, "Merge completed successfully");
-                        }
-                    }
-                    None => {
-                        // Per spec: "If commit SHA cannot be resolved, mark as needs-review"
-                        if let Err(e) =
-                            queue.mark_needs_review(loop_id, "merge complete but commit not found")
-                        {
-                            warn!(loop_id = %loop_id, error = %e, "Failed to mark merge as needs-review");
-                        } else {
-                            warn!(loop_id = %loop_id, "Merge completed but could not resolve commit SHA");
-                        }
-                    }
-                }
-            } else {
-                // Any non-CompletionPromise termination → needs-review
-                let reason_str = match reason {
-                    TerminationReason::MaxIterations => "max iterations reached",
-                    TerminationReason::MaxScriptRuns => "max script runs reached",
-                    TerminationReason::MaxRuntime => "max runtime exceeded",
-                    TerminationReason::MaxCost => "max cost exceeded",
-                    TerminationReason::ConsecutiveFailures => "consecutive failures",
-                    TerminationReason::LoopThrashing => "loop thrashing detected",
-                    TerminationReason::LoopStale => "stale loop detected",
-                    TerminationReason::ValidationFailure => "validation failure",
-                    TerminationReason::Stopped => "manually stopped",
-                    TerminationReason::Interrupted => "interrupted by signal",
-                    TerminationReason::CompletionPromise => unreachable!(),
-                    TerminationReason::RestartRequested => "restart requested",
-                    TerminationReason::WorkspaceGone => "workspace directory removed",
-                    TerminationReason::Cancelled => "cancelled by human",
-                };
-                if let Err(e) = queue.mark_needs_review(loop_id, reason_str) {
-                    warn!(loop_id = %loop_id, error = %e, "Failed to mark merge as needs-review");
-                } else {
-                    info!(loop_id = %loop_id, reason = reason_str, "Merge marked as needs-review");
-                }
-            }
-        }
-
-        // Handle completion for all loops (landing + merge queue for worktrees)
-        // Per spec: merge loops do NOT enqueue themselves, even if run in worktree context
-        if let Some(ctx) = context {
-            if merge_loop_id.is_none() && matches!(reason, TerminationReason::CompletionPromise) {
-                let handler = LoopCompletionHandler::new(auto_merge);
-                match handler.handle_completion(ctx, prompt) {
-                    Ok(CompletionAction::None) => {
-                        debug!("Loop completed, no action needed");
-                    }
-                    Ok(CompletionAction::Landed { landing }) => {
-                        info!(
-                            committed = landing.committed,
-                            handoff = %landing.handoff_path,
-                            open_tasks = landing.open_task_count,
-                            "Primary loop landed successfully"
-                        );
-                    }
-                    Ok(CompletionAction::Enqueued { loop_id, landing }) => {
-                        info!(loop_id = %loop_id, "Loop queued for auto-merge");
-                        if let Some(ref l) = landing {
-                            debug!(
-                                committed = l.committed,
-                                handoff = %l.handoff_path,
-                                "Landing completed before enqueue"
-                            );
-                        }
-                        if let Some(hist) = history {
-                            let _ = hist.record_merge_queued();
-                        }
-                        // Worktree loop exits cleanly; merge will be processed
-                        // when the primary loop completes and checks the queue
-                    }
-                    Ok(CompletionAction::ManualMerge {
-                        loop_id,
-                        worktree_path,
-                        landing,
-                    }) => {
-                        info!(
-                            loop_id = %loop_id,
-                            "Loop completed. To merge manually: cd {} && git merge",
-                            worktree_path
-                        );
-                        if let Some(ref l) = landing {
-                            debug!(
-                                committed = l.committed,
-                                handoff = %l.handoff_path,
-                                "Landing completed (manual merge mode)"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        warn!("Completion handler failed: {}", e);
-                    }
-                }
-            }
-
-            // Handle merge queue processing for primary loop completion
-            if ctx.is_primary() && matches!(reason, TerminationReason::CompletionPromise) {
-                process_pending_merges(ctx.repo_root());
-            }
-
-            // Always deregister from registry — process is exiting regardless of reason.
-            // CompletionPromise loops are tracked by the merge queue from here on.
-            let registry = LoopRegistry::new(ctx.repo_root());
-            if let Err(e) = registry.deregister_current_process() {
-                warn!("Failed to deregister loop from registry: {}", e);
-            }
-        }
-
-        // Print termination info to console (skip in TUI mode - TUI handles display)
-        // Skip in RPC mode - JSON events replace console output
-        if !enable_tui && !enable_rpc {
-            print_termination(reason, state, use_colors, Some(&loop_id));
-        }
-
-        // Mark RPC state as completed so get_state reflects termination
-        if let Some(ref shared) = rpc_dispatcher_started {
-            shared
-                .completed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        // Emit RPC loop_terminated event
-        if let Some(ref tx) = rpc_event_tx {
-            let terminated_at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-
-            let rpc_reason = match reason {
-                TerminationReason::CompletionPromise => {
-                    ralph_proto::json_rpc::TerminationReason::Completed
-                }
-                TerminationReason::MaxIterations => {
-                    ralph_proto::json_rpc::TerminationReason::MaxIterations
-                }
-                TerminationReason::Interrupted | TerminationReason::Stopped => {
-                    ralph_proto::json_rpc::TerminationReason::Interrupted
-                }
-                _ => ralph_proto::json_rpc::TerminationReason::Error,
-            };
-
-            let accumulated_cost = rpc_dispatcher_started
-                .as_ref()
-                .and_then(|s| s.total_cost_usd.lock().ok().map(|g| *g))
-                .unwrap_or(0.0);
-
-            let terminate_event = RpcEvent::LoopTerminated {
-                reason: rpc_reason,
-                total_iterations: state.iteration,
-                duration_ms: state.elapsed().as_millis() as u64,
-                total_cost_usd: accumulated_cost,
-                terminated_at,
-            };
-            let _ = tx.try_send(terminate_event);
-        }
-    };
-
-    if let Some(reason) = pending_suspend_termination_reason.take() {
-        let reason = dispatch_pre_loop_termination_hooks(
-            &event_loop,
-            hooks_dispatch_enabled,
-            &loop_id,
-            &hook_engine,
-            &hook_executor,
-            &suspend_state_store,
-            &ctx,
-            config.event_loop.max_iterations,
-            &mut accumulated_hook_metadata,
-            reason,
-        )
-        .await?;
-
-        let terminate_event = event_loop.publish_terminate_event(&reason);
-        log_terminate_event(
-            &mut event_logger,
-            event_loop.state().iteration,
-            &terminate_event,
-        );
-
-        let reason = dispatch_post_loop_termination_hooks(
-            &event_loop,
-            hooks_dispatch_enabled,
-            &loop_id,
-            &hook_engine,
-            &hook_executor,
-            &suspend_state_store,
-            &ctx,
-            config.event_loop.max_iterations,
-            &mut accumulated_hook_metadata,
-            reason,
-        )
-        .await?;
-
-        handle_termination(
-            &reason,
-            event_loop.state(),
-            &config.core.scratchpad.path,
-            &loop_history,
-            &loop_context,
-            auto_merge,
-            &prompt_content,
-        );
-
-        // Wait for user to exit TUI (press 'q') on natural completion
-        if let Some(handle) = tui_handle.take() {
-            let _ = handle.await;
-        }
-
-        return Ok(reason);
-    }
+        (loop_id, queue)
+    });
 
     // Print startup banner for --no-tui runs. Gives agents/humans tailing
     // the stream the loop-id, key state files, and tail/resume commands up
     // front so they don't have to reverse-engineer them from scrollback.
-    if !enable_tui && !enable_rpc {
+    if startup_exit.is_none() && !enable_tui && !enable_rpc {
         let events_path = resolve_current_events_path(&ctx);
         let scratchpad_path = ctx.resolve_scratchpad_path(&config.core.scratchpad.path);
         print_loop_banner(
@@ -1042,8 +731,19 @@ pub async fn run_loop_impl(
         );
     }
 
-    // Main orchestration loop
-    loop {
+    // A signal must release the TUI even if a hook changes the final reason.
+    #[derive(PartialEq, Eq)]
+    enum ExitMode {
+        Normal,
+        Signal,
+        CancelEvent,
+    }
+
+    let (mut reason, mode) = 'run: loop {
+        if let Some(reason) = startup_exit {
+            break 'run (reason, ExitMode::Normal);
+        }
+
         // Check for interrupt signal at start of each iteration
         // This catches TUI Ctrl+C (via interrupt_tx) before printing iteration separator
         if *interrupt_rx.borrow() {
@@ -1060,53 +760,7 @@ pub async fn run_loop_impl(
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 let _ = killpg(pgid, Signal::SIGKILL);
             }
-            let reason = dispatch_pre_loop_termination_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                &suspend_state_store,
-                &ctx,
-                config.event_loop.max_iterations,
-                &mut accumulated_hook_metadata,
-                TerminationReason::Interrupted,
-            )
-            .await?;
-
-            let terminate_event = event_loop.publish_terminate_event(&reason);
-            log_terminate_event(
-                &mut event_logger,
-                event_loop.state().iteration,
-                &terminate_event,
-            );
-
-            let reason = dispatch_post_loop_termination_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                &suspend_state_store,
-                &ctx,
-                config.event_loop.max_iterations,
-                &mut accumulated_hook_metadata,
-                reason,
-            )
-            .await?;
-
-            handle_termination(
-                &reason,
-                event_loop.state(),
-                &config.core.scratchpad.path,
-                &loop_history,
-                &loop_context,
-                auto_merge,
-                &prompt_content,
-            );
-            // Signal TUI to exit immediately on interrupt
-            let _ = terminated_tx.send(true);
-            return Ok(reason);
+            break 'run (TerminationReason::Interrupted, ExitMode::Signal);
         }
 
         // Drain next-loop guidance queue and write as human.guidance events.
@@ -1182,142 +836,22 @@ pub async fn run_loop_impl(
 
         // Check termination before execution
         if let Some(reason) = event_loop.check_termination() {
-            let reason = dispatch_pre_loop_termination_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                &suspend_state_store,
-                &ctx,
-                config.event_loop.max_iterations,
-                &mut accumulated_hook_metadata,
-                reason,
-            )
-            .await?;
-
-            // Per spec: Publish loop.terminate event to observers
-            let terminate_event = event_loop.publish_terminate_event(&reason);
-            log_terminate_event(
-                &mut event_logger,
-                event_loop.state().iteration,
-                &terminate_event,
-            );
-
-            let reason = dispatch_post_loop_termination_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                &suspend_state_store,
-                &ctx,
-                config.event_loop.max_iterations,
-                &mut accumulated_hook_metadata,
-                reason,
-            )
-            .await?;
-
-            handle_termination(
-                &reason,
-                event_loop.state(),
-                &config.core.scratchpad.path,
-                &loop_history,
-                &loop_context,
-                auto_merge,
-                &prompt_content,
-            );
-            // Wait for user to exit TUI (press 'q') on natural completion
-            if let Some(handle) = tui_handle.take() {
-                let _ = handle.await;
-            }
-            return Ok(reason);
+            break 'run (reason, ExitMode::Normal);
         }
 
         let iteration = event_loop.state().iteration + 1;
 
-        if event_loop.has_pending_events() {
-            let pre_iteration_start_outcomes = dispatch_phase_event_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                HookPhaseEvent::PreIterationStart,
-                build_iteration_start_payload_input(
-                    &loop_id,
-                    &ctx,
-                    config.event_loop.max_iterations,
+        if event_loop.has_pending_events()
+            && let Some(reason) = hooks
+                .dispatch(
+                    &event_loop,
+                    HookPhaseEvent::PreIterationStart,
                     iteration,
-                    Some(event_loop.get_active_hat_id().as_str().to_string()),
-                    None,
-                    None,
-                    &accumulated_hook_metadata,
-                ),
-            );
-            merge_accumulated_hook_metadata_from_outcomes(
-                &mut accumulated_hook_metadata,
-                &pre_iteration_start_outcomes,
-            );
-            fail_if_blocking_iteration_start_outcomes(&pre_iteration_start_outcomes)?;
-
-            if let Some(reason) = wait_for_resume_if_suspended(
-                &pre_iteration_start_outcomes,
-                &loop_id,
-                &suspend_state_store,
-            )
-            .await?
-            {
-                let reason = dispatch_pre_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
+                    active_hat_context(event_loop.get_active_hat_id().as_str()),
                 )
-                .await?;
-
-                let terminate_event = event_loop.publish_terminate_event(&reason);
-                log_terminate_event(
-                    &mut event_logger,
-                    event_loop.state().iteration,
-                    &terminate_event,
-                );
-
-                let reason = dispatch_post_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
-                )
-                .await?;
-
-                handle_termination(
-                    &reason,
-                    event_loop.state(),
-                    &config.core.scratchpad.path,
-                    &loop_history,
-                    &loop_context,
-                    auto_merge,
-                    &prompt_content,
-                );
-                // Wait for user to exit TUI (press 'q') on natural completion
-                if let Some(handle) = tui_handle.take() {
-                    let _ = handle.await;
-                }
-                return Ok(reason);
-            }
+                .await?
+        {
+            break 'run (reason, ExitMode::Normal);
         }
 
         // Get next hat to execute, with fallback recovery if no pending events
@@ -1342,54 +876,7 @@ pub async fn run_loop_impl(
                         continue;
                     }
                     Some(LateEventRecovery::Terminate(reason)) => {
-                        let reason = dispatch_pre_loop_termination_hooks(
-                            &event_loop,
-                            hooks_dispatch_enabled,
-                            &loop_id,
-                            &hook_engine,
-                            &hook_executor,
-                            &suspend_state_store,
-                            &ctx,
-                            config.event_loop.max_iterations,
-                            &mut accumulated_hook_metadata,
-                            reason,
-                        )
-                        .await?;
-
-                        let terminate_event = event_loop.publish_terminate_event(&reason);
-                        log_terminate_event(
-                            &mut event_logger,
-                            event_loop.state().iteration,
-                            &terminate_event,
-                        );
-
-                        let reason = dispatch_post_loop_termination_hooks(
-                            &event_loop,
-                            hooks_dispatch_enabled,
-                            &loop_id,
-                            &hook_engine,
-                            &hook_executor,
-                            &suspend_state_store,
-                            &ctx,
-                            config.event_loop.max_iterations,
-                            &mut accumulated_hook_metadata,
-                            reason,
-                        )
-                        .await?;
-
-                        handle_termination(
-                            &reason,
-                            event_loop.state(),
-                            &config.core.scratchpad.path,
-                            &loop_history,
-                            &loop_context,
-                            auto_merge,
-                            &prompt_content,
-                        );
-                        if let Some(handle) = tui_handle.take() {
-                            let _ = handle.await;
-                        }
-                        return Ok(reason);
+                        break 'run (reason, ExitMode::Normal);
                     }
                     Some(LateEventRecovery::NoLateEvents) | None => {}
                 }
@@ -1404,55 +891,7 @@ pub async fn run_loop_impl(
                         "Fallback recovery exhausted after {} attempts, terminating",
                         MAX_FALLBACK_ATTEMPTS
                     );
-                    let reason = dispatch_pre_loop_termination_hooks(
-                        &event_loop,
-                        hooks_dispatch_enabled,
-                        &loop_id,
-                        &hook_engine,
-                        &hook_executor,
-                        &suspend_state_store,
-                        &ctx,
-                        config.event_loop.max_iterations,
-                        &mut accumulated_hook_metadata,
-                        TerminationReason::Stopped,
-                    )
-                    .await?;
-
-                    let terminate_event = event_loop.publish_terminate_event(&reason);
-                    log_terminate_event(
-                        &mut event_logger,
-                        event_loop.state().iteration,
-                        &terminate_event,
-                    );
-
-                    let reason = dispatch_post_loop_termination_hooks(
-                        &event_loop,
-                        hooks_dispatch_enabled,
-                        &loop_id,
-                        &hook_engine,
-                        &hook_executor,
-                        &suspend_state_store,
-                        &ctx,
-                        config.event_loop.max_iterations,
-                        &mut accumulated_hook_metadata,
-                        reason,
-                    )
-                    .await?;
-
-                    handle_termination(
-                        &reason,
-                        event_loop.state(),
-                        &config.core.scratchpad.path,
-                        &loop_history,
-                        &loop_context,
-                        auto_merge,
-                        &prompt_content,
-                    );
-                    // Wait for user to exit TUI (press 'q') on natural completion
-                    if let Some(handle) = tui_handle.take() {
-                        let _ = handle.await;
-                    }
-                    return Ok(reason);
+                    break 'run (TerminationReason::Stopped, ExitMode::Normal);
                 }
 
                 if event_loop.inject_fallback_event() {
@@ -1466,56 +905,7 @@ pub async fn run_loop_impl(
 
                 // Fallback not possible (no planner hat or doesn't subscribe to task.resume)
                 warn!("No hats with pending events and fallback not available, terminating");
-                let reason = dispatch_pre_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    TerminationReason::Stopped,
-                )
-                .await?;
-
-                // Per spec: Publish loop.terminate event to observers
-                let terminate_event = event_loop.publish_terminate_event(&reason);
-                log_terminate_event(
-                    &mut event_logger,
-                    event_loop.state().iteration,
-                    &terminate_event,
-                );
-
-                let reason = dispatch_post_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
-                )
-                .await?;
-
-                handle_termination(
-                    &reason,
-                    event_loop.state(),
-                    &config.core.scratchpad.path,
-                    &loop_history,
-                    &loop_context,
-                    auto_merge,
-                    &prompt_content,
-                );
-                // Wait for user to exit TUI (press 'q') on natural completion
-                if let Some(handle) = tui_handle.take() {
-                    let _ = handle.await;
-                }
-                return Ok(reason);
+                break 'run (TerminationReason::Stopped, ExitMode::Normal);
             }
         };
 
@@ -1534,86 +924,16 @@ pub async fn run_loop_impl(
             hat_id.clone()
         };
 
-        let post_iteration_start_outcomes = dispatch_phase_event_hooks(
-            &event_loop,
-            hooks_dispatch_enabled,
-            &loop_id,
-            &hook_engine,
-            &hook_executor,
-            HookPhaseEvent::PostIterationStart,
-            build_iteration_start_payload_input(
-                &loop_id,
-                &ctx,
-                config.event_loop.max_iterations,
+        if let Some(reason) = hooks
+            .dispatch(
+                &event_loop,
+                HookPhaseEvent::PostIterationStart,
                 iteration,
-                Some(preview_display_hat.as_str().to_string()),
-                Some(preview_display_hat.as_str().to_string()),
-                None,
-                &accumulated_hook_metadata,
-            ),
-        );
-        merge_accumulated_hook_metadata_from_outcomes(
-            &mut accumulated_hook_metadata,
-            &post_iteration_start_outcomes,
-        );
-        fail_if_blocking_iteration_start_outcomes(&post_iteration_start_outcomes)?;
-
-        if let Some(reason) = wait_for_resume_if_suspended(
-            &post_iteration_start_outcomes,
-            &loop_id,
-            &suspend_state_store,
-        )
-        .await?
+                selected_hat_context(preview_display_hat.as_str()),
+            )
+            .await?
         {
-            let reason = dispatch_pre_loop_termination_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                &suspend_state_store,
-                &ctx,
-                config.event_loop.max_iterations,
-                &mut accumulated_hook_metadata,
-                reason,
-            )
-            .await?;
-
-            let terminate_event = event_loop.publish_terminate_event(&reason);
-            log_terminate_event(
-                &mut event_logger,
-                event_loop.state().iteration,
-                &terminate_event,
-            );
-
-            let reason = dispatch_post_loop_termination_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                &suspend_state_store,
-                &ctx,
-                config.event_loop.max_iterations,
-                &mut accumulated_hook_metadata,
-                reason,
-            )
-            .await?;
-
-            handle_termination(
-                &reason,
-                event_loop.state(),
-                &config.core.scratchpad.path,
-                &loop_history,
-                &loop_context,
-                auto_merge,
-                &prompt_content,
-            );
-            // Wait for user to exit TUI (press 'q') on natural completion
-            if let Some(handle) = tui_handle.take() {
-                let _ = handle.await;
-            }
-            return Ok(reason);
+            break 'run (reason, ExitMode::Normal);
         }
 
         // Log hat changes with appropriate messaging
@@ -1770,6 +1090,9 @@ pub async fn run_loop_impl(
             &backend_name_for_timeout,
         );
         let timeout = Some(Duration::from_secs(timeout_secs));
+        if astra && let Some(exec) = pty_executor.as_mut() {
+            exec.set_wall_limit(Duration::from_secs(timeout_secs));
+        }
         let backend_label = if script_triggers.is_some() {
             SCRIPT_BACKEND.to_string()
         } else {
@@ -1871,7 +1194,10 @@ pub async fn run_loop_impl(
                 .await
                 .map(|outcome| (outcome, None))
             } else {
-                let executor = CliExecutor::new(effective_backend.clone());
+                let mut executor = CliExecutor::new(effective_backend.clone());
+                if astra {
+                    executor.set_wall_limit(Duration::from_secs(timeout_secs));
+                }
                 let result = executor
                     .execute(&prompt, stdout(), timeout, verbosity == Verbosity::Verbose)
                     .await?;
@@ -1933,94 +1259,12 @@ pub async fn run_loop_impl(
                     let _ = killpg(pgid, Signal::SIGKILL);
                 }
 
-                let reason = dispatch_pre_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    TerminationReason::Interrupted,
-                )
-                .await?;
-
-                let terminate_event = event_loop.publish_terminate_event(&reason);
-                log_terminate_event(&mut event_logger, event_loop.state().iteration, &terminate_event);
-
-                let reason = dispatch_post_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
-                )
-                .await?;
-
-                handle_termination(&reason, event_loop.state(), &config.core.scratchpad.path, &loop_history, &loop_context, auto_merge, &prompt_content);
-                // Signal TUI to exit immediately on interrupt
-                let _ = terminated_tx.send(true);
-                return Ok(reason);
+                break 'run (TerminationReason::Interrupted, ExitMode::Signal);
             }
         };
 
         if let Some(reason) = outcome.termination {
-            let reason = dispatch_pre_loop_termination_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                &suspend_state_store,
-                &ctx,
-                config.event_loop.max_iterations,
-                &mut accumulated_hook_metadata,
-                reason,
-            )
-            .await?;
-
-            let terminate_event = event_loop.publish_terminate_event(&reason);
-            log_terminate_event(
-                &mut event_logger,
-                event_loop.state().iteration,
-                &terminate_event,
-            );
-
-            let reason = dispatch_post_loop_termination_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                &suspend_state_store,
-                &ctx,
-                config.event_loop.max_iterations,
-                &mut accumulated_hook_metadata,
-                reason,
-            )
-            .await?;
-
-            handle_termination(
-                &reason,
-                event_loop.state(),
-                &config.core.scratchpad.path,
-                &loop_history,
-                &loop_context,
-                auto_merge,
-                &prompt_content,
-            );
-            // Wait for user to exit TUI (press 'q') on natural completion
-            if let Some(handle) = tui_handle.take() {
-                let _ = handle.await;
-            }
-            return Ok(reason);
+            break 'run (reason, ExitMode::Normal);
         }
 
         let iteration_duration_ms = iteration_started_at.elapsed().as_millis() as u64;
@@ -2168,56 +1412,7 @@ pub async fn run_loop_impl(
                 );
             }
 
-            let reason = dispatch_pre_loop_termination_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                &suspend_state_store,
-                &ctx,
-                config.event_loop.max_iterations,
-                &mut accumulated_hook_metadata,
-                reason,
-            )
-            .await?;
-
-            // Per spec: Publish loop.terminate event to observers
-            let terminate_event = event_loop.publish_terminate_event(&reason);
-            log_terminate_event(
-                &mut event_logger,
-                event_loop.state().iteration,
-                &terminate_event,
-            );
-
-            let reason = dispatch_post_loop_termination_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                &suspend_state_store,
-                &ctx,
-                config.event_loop.max_iterations,
-                &mut accumulated_hook_metadata,
-                reason,
-            )
-            .await?;
-
-            handle_termination(
-                &reason,
-                event_loop.state(),
-                &config.core.scratchpad.path,
-                &loop_history,
-                &loop_context,
-                auto_merge,
-                &prompt_content,
-            );
-            // Wait for user to exit TUI (press 'q') on natural completion
-            if let Some(handle) = tui_handle.take() {
-                let _ = handle.await;
-            }
-            return Ok(reason);
+            break 'run (reason, ExitMode::Normal);
         }
 
         // Check for planning session user responses (if in planning mode)
@@ -2235,87 +1430,17 @@ pub async fn run_loop_impl(
             })
             .unwrap_or(false);
 
-        if should_dispatch_plan_created_hooks {
-            let pre_plan_created_outcomes = dispatch_phase_event_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                HookPhaseEvent::PrePlanCreated,
-                build_plan_created_payload_input(
-                    &loop_id,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    event_loop.state().iteration,
-                    Some(display_hat.as_str().to_string()),
-                    Some(display_hat.as_str().to_string()),
-                    None,
-                    &accumulated_hook_metadata,
-                ),
-            );
-            merge_accumulated_hook_metadata_from_outcomes(
-                &mut accumulated_hook_metadata,
-                &pre_plan_created_outcomes,
-            );
-            fail_if_blocking_plan_created_outcomes(&pre_plan_created_outcomes)?;
-
-            if let Some(reason) = wait_for_resume_if_suspended(
-                &pre_plan_created_outcomes,
-                &loop_id,
-                &suspend_state_store,
-            )
-            .await?
-            {
-                let reason = dispatch_pre_loop_termination_hooks(
+        if should_dispatch_plan_created_hooks
+            && let Some(reason) = hooks
+                .dispatch(
                     &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
-                )
-                .await?;
-
-                let terminate_event = event_loop.publish_terminate_event(&reason);
-                log_terminate_event(
-                    &mut event_logger,
+                    HookPhaseEvent::PrePlanCreated,
                     event_loop.state().iteration,
-                    &terminate_event,
-                );
-
-                let reason = dispatch_post_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
+                    selected_hat_context(display_hat.as_str()),
                 )
-                .await?;
-
-                handle_termination(
-                    &reason,
-                    event_loop.state(),
-                    &config.core.scratchpad.path,
-                    &loop_history,
-                    &loop_context,
-                    auto_merge,
-                    &prompt_content,
-                );
-                if let Some(handle) = tui_handle.take() {
-                    let _ = handle.await;
-                }
-                return Ok(reason);
-            }
+                .await?
+        {
+            break 'run (reason, ExitMode::Normal);
         }
 
         let pending_human_interact_context = event_loop
@@ -2329,88 +1454,20 @@ pub async fn run_loop_impl(
             .ok()
             .flatten();
 
-        if let Some(human_interact_context) = pending_human_interact_context {
-            let pre_human_interact_outcomes = dispatch_phase_event_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                HookPhaseEvent::PreHumanInteract,
-                build_human_interact_payload_input(
-                    &loop_id,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    event_loop.state().iteration,
-                    Some(display_hat.as_str().to_string()),
-                    Some(display_hat.as_str().to_string()),
-                    None,
-                    Some(human_interact_context),
-                    &accumulated_hook_metadata,
-                ),
-            );
-            merge_accumulated_hook_metadata_from_outcomes(
-                &mut accumulated_hook_metadata,
-                &pre_human_interact_outcomes,
-            );
-            fail_if_blocking_human_interact_outcomes(&pre_human_interact_outcomes)?;
-
-            if let Some(reason) = wait_for_resume_if_suspended(
-                &pre_human_interact_outcomes,
-                &loop_id,
-                &suspend_state_store,
-            )
-            .await?
-            {
-                let reason = dispatch_pre_loop_termination_hooks(
+        if let Some(human_interact_context) = pending_human_interact_context
+            && let Some(reason) = hooks
+                .dispatch(
                     &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
-                )
-                .await?;
-
-                let terminate_event = event_loop.publish_terminate_event(&reason);
-                log_terminate_event(
-                    &mut event_logger,
+                    HookPhaseEvent::PreHumanInteract,
                     event_loop.state().iteration,
-                    &terminate_event,
-                );
-
-                let reason = dispatch_post_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
+                    HookPayloadContextInput {
+                        human_interact: Some(human_interact_context),
+                        ..selected_hat_context(display_hat.as_str())
+                    },
                 )
-                .await?;
-
-                handle_termination(
-                    &reason,
-                    event_loop.state(),
-                    &config.core.scratchpad.path,
-                    &loop_history,
-                    &loop_context,
-                    auto_merge,
-                    &prompt_content,
-                );
-                if let Some(handle) = tui_handle.take() {
-                    let _ = handle.await;
-                }
-                return Ok(reason);
-            }
+                .await?
+        {
+            break 'run (reason, ExitMode::Normal);
         }
 
         // Read events from JSONL, partitioning wave events from regular events
@@ -2440,175 +1497,34 @@ pub async fn run_loop_impl(
         if let Some(human_interact_context) = processed_events
             .as_ref()
             .and_then(|events| events.human_interact_context.clone())
+            && let Some(reason) = hooks
+                .dispatch(
+                    &event_loop,
+                    HookPhaseEvent::PostHumanInteract,
+                    event_loop.state().iteration,
+                    HookPayloadContextInput {
+                        human_interact: Some(human_interact_context),
+                        ..selected_hat_context(display_hat.as_str())
+                    },
+                )
+                .await?
         {
-            let post_human_interact_outcomes = dispatch_phase_event_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                HookPhaseEvent::PostHumanInteract,
-                build_human_interact_payload_input(
-                    &loop_id,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    event_loop.state().iteration,
-                    Some(display_hat.as_str().to_string()),
-                    Some(display_hat.as_str().to_string()),
-                    None,
-                    Some(human_interact_context),
-                    &accumulated_hook_metadata,
-                ),
-            );
-            merge_accumulated_hook_metadata_from_outcomes(
-                &mut accumulated_hook_metadata,
-                &post_human_interact_outcomes,
-            );
-            fail_if_blocking_human_interact_outcomes(&post_human_interact_outcomes)?;
-
-            if let Some(reason) = wait_for_resume_if_suspended(
-                &post_human_interact_outcomes,
-                &loop_id,
-                &suspend_state_store,
-            )
-            .await?
-            {
-                let reason = dispatch_pre_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
-                )
-                .await?;
-
-                let terminate_event = event_loop.publish_terminate_event(&reason);
-                log_terminate_event(
-                    &mut event_logger,
-                    event_loop.state().iteration,
-                    &terminate_event,
-                );
-
-                let reason = dispatch_post_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
-                )
-                .await?;
-
-                handle_termination(
-                    &reason,
-                    event_loop.state(),
-                    &config.core.scratchpad.path,
-                    &loop_history,
-                    &loop_context,
-                    auto_merge,
-                    &prompt_content,
-                );
-                if let Some(handle) = tui_handle.take() {
-                    let _ = handle.await;
-                }
-                return Ok(reason);
-            }
+            break 'run (reason, ExitMode::Normal);
         }
 
         if processed_events
             .as_ref()
-            .map(|events| events.had_plan_events)
-            .unwrap_or(false)
+            .is_some_and(|events| events.had_plan_events)
+            && let Some(reason) = hooks
+                .dispatch(
+                    &event_loop,
+                    HookPhaseEvent::PostPlanCreated,
+                    event_loop.state().iteration,
+                    selected_hat_context(display_hat.as_str()),
+                )
+                .await?
         {
-            let post_plan_created_outcomes = dispatch_phase_event_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                HookPhaseEvent::PostPlanCreated,
-                build_plan_created_payload_input(
-                    &loop_id,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    event_loop.state().iteration,
-                    Some(display_hat.as_str().to_string()),
-                    Some(display_hat.as_str().to_string()),
-                    None,
-                    &accumulated_hook_metadata,
-                ),
-            );
-            merge_accumulated_hook_metadata_from_outcomes(
-                &mut accumulated_hook_metadata,
-                &post_plan_created_outcomes,
-            );
-            fail_if_blocking_plan_created_outcomes(&post_plan_created_outcomes)?;
-
-            if let Some(reason) = wait_for_resume_if_suspended(
-                &post_plan_created_outcomes,
-                &loop_id,
-                &suspend_state_store,
-            )
-            .await?
-            {
-                let reason = dispatch_pre_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
-                )
-                .await?;
-
-                let terminate_event = event_loop.publish_terminate_event(&reason);
-                log_terminate_event(
-                    &mut event_logger,
-                    event_loop.state().iteration,
-                    &terminate_event,
-                );
-
-                let reason = dispatch_post_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
-                )
-                .await?;
-
-                handle_termination(
-                    &reason,
-                    event_loop.state(),
-                    &config.core.scratchpad.path,
-                    &loop_history,
-                    &loop_context,
-                    auto_merge,
-                    &prompt_content,
-                );
-                if let Some(handle) = tui_handle.take() {
-                    let _ = handle.await;
-                }
-                return Ok(reason);
-            }
+            break 'run (reason, ExitMode::Normal);
         }
 
         let mut agent_wrote_events = processed_events
@@ -2694,25 +1610,7 @@ pub async fn run_loop_impl(
         if let Some(reason) = event_loop.check_cancellation_event() {
             info!("Loop cancelled gracefully via loop.cancel event.");
 
-            let terminate_event = event_loop.publish_terminate_event(&reason);
-            log_terminate_event(
-                &mut event_logger,
-                event_loop.state().iteration,
-                &terminate_event,
-            );
-            handle_termination(
-                &reason,
-                event_loop.state(),
-                &config.core.scratchpad.path,
-                &loop_history,
-                &loop_context,
-                auto_merge,
-                &prompt_content,
-            );
-            if let Some(handle) = tui_handle.take() {
-                let _ = handle.await;
-            }
-            return Ok(reason);
+            break 'run (reason, ExitMode::CancelEvent);
         }
 
         if let Some(reason) =
@@ -2723,54 +1621,7 @@ pub async fn run_loop_impl(
                 config.event_loop.completion_promise
             );
 
-            let reason = dispatch_pre_loop_termination_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                &suspend_state_store,
-                &ctx,
-                config.event_loop.max_iterations,
-                &mut accumulated_hook_metadata,
-                reason,
-            )
-            .await?;
-
-            let terminate_event = event_loop.publish_terminate_event(&reason);
-            log_terminate_event(
-                &mut event_logger,
-                event_loop.state().iteration,
-                &terminate_event,
-            );
-
-            let reason = dispatch_post_loop_termination_hooks(
-                &event_loop,
-                hooks_dispatch_enabled,
-                &loop_id,
-                &hook_engine,
-                &hook_executor,
-                &suspend_state_store,
-                &ctx,
-                config.event_loop.max_iterations,
-                &mut accumulated_hook_metadata,
-                reason,
-            )
-            .await?;
-
-            handle_termination(
-                &reason,
-                event_loop.state(),
-                &config.core.scratchpad.path,
-                &loop_history,
-                &loop_context,
-                auto_merge,
-                &prompt_content,
-            );
-            if let Some(handle) = tui_handle.take() {
-                let _ = handle.await;
-            }
-            return Ok(reason);
+            break 'run (reason, ExitMode::Normal);
         }
 
         // Fallback: detect completion promise in output text.
@@ -2790,54 +1641,7 @@ pub async fn run_loop_impl(
                     config.event_loop.completion_promise
                 );
 
-                let reason = dispatch_pre_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
-                )
-                .await?;
-
-                let terminate_event = event_loop.publish_terminate_event(&reason);
-                log_terminate_event(
-                    &mut event_logger,
-                    event_loop.state().iteration,
-                    &terminate_event,
-                );
-
-                let reason = dispatch_post_loop_termination_hooks(
-                    &event_loop,
-                    hooks_dispatch_enabled,
-                    &loop_id,
-                    &hook_engine,
-                    &hook_executor,
-                    &suspend_state_store,
-                    &ctx,
-                    config.event_loop.max_iterations,
-                    &mut accumulated_hook_metadata,
-                    reason,
-                )
-                .await?;
-
-                handle_termination(
-                    &reason,
-                    event_loop.state(),
-                    &config.core.scratchpad.path,
-                    &loop_history,
-                    &loop_context,
-                    auto_merge,
-                    &prompt_content,
-                );
-                if let Some(handle) = tui_handle.take() {
-                    let _ = handle.await;
-                }
-                return Ok(reason);
+                break 'run (reason, ExitMode::Normal);
             }
             // Safety check rejected completion (persistent mode, missing required
             // events, open tasks, etc.) — continue the loop normally.
@@ -2866,6 +1670,254 @@ pub async fn run_loop_impl(
             );
             tokio::time::sleep(Duration::from_secs(cooldown)).await;
         }
+    };
+
+    // An explicit loop.cancel bypasses lifecycle hooks but still publishes loop.terminate.
+    if mode != ExitMode::CancelEvent {
+        let (phase, _) = loop_termination_phase_events(&reason);
+        reason = hooks
+            .dispatch_termination(&event_loop, phase, reason)
+            .await?;
+    }
+
+    let terminate_event = event_loop.publish_terminate_event(&reason);
+    log_terminate_event(
+        &mut event_logger,
+        event_loop.state().iteration,
+        &terminate_event,
+    );
+
+    if mode != ExitMode::CancelEvent {
+        // A stop or restart during a pre-hook suspension can change this phase.
+        let (_, phase) = loop_termination_phase_events(&reason);
+        reason = hooks
+            .dispatch_termination(&event_loop, phase, reason)
+            .await?;
+    }
+
+    let state = event_loop.state();
+    record_termination(
+        &reason,
+        state,
+        Path::new(&config.core.scratchpad.path),
+        loop_history.as_ref(),
+    );
+
+    if let Some((id, queue)) = &merge_loop {
+        finish_merge_loop(queue, id, &reason);
+    }
+    if let Some(context) = &loop_context {
+        if matches!(reason, TerminationReason::CompletionPromise) {
+            // Merge loops must never enqueue themselves.
+            if merge_loop.is_none() {
+                land_loop(context, &prompt_content, auto_merge, loop_history.as_ref());
+            }
+            if context.is_primary() {
+                process_pending_merges(context.repo_root());
+            }
+        }
+        if let Err(e) = LoopRegistry::new(context.repo_root()).deregister_current_process() {
+            warn!("Failed to deregister loop from registry: {}", e);
+        }
+    }
+
+    if !enable_tui && !enable_rpc {
+        print_termination(&reason, state, use_colors, Some(&loop_id));
+    }
+    report_rpc_termination(
+        &reason,
+        state,
+        rpc_dispatcher_started.as_ref(),
+        rpc_event_tx.as_ref(),
+    );
+
+    if mode == ExitMode::Signal {
+        let _ = terminated_tx.send(true);
+    } else if let Some(handle) = tui_handle {
+        // On natural completion, keep the TUI open until the user quits.
+        let _ = handle.await;
+    }
+    Ok(reason)
+}
+
+fn record_termination(
+    reason: &TerminationReason,
+    state: &ralph_core::LoopState,
+    scratchpad: &Path,
+    history: Option<&LoopHistory>,
+) {
+    let scratchpad = scratchpad.exists().then_some(scratchpad);
+    if let Err(e) =
+        SummaryWriter::default().write(reason, state, scratchpad, get_last_commit_info().as_deref())
+    {
+        warn!("Failed to write summary file: {}", e);
+    }
+
+    if let Some(hist) = history {
+        // History uses "completion_promise" where loop.terminate uses "completed".
+        let reason_str = match reason {
+            TerminationReason::CompletionPromise => "completion_promise",
+            _ => reason.as_str(),
+        };
+
+        if matches!(reason, TerminationReason::Interrupted) {
+            if let Err(e) = hist.record_terminated("SIGTERM") {
+                warn!("Failed to record termination in history: {}", e);
+            }
+        } else if let Err(e) = hist.record_completed(reason_str) {
+            warn!("Failed to record completion in history: {}", e);
+        }
+    }
+}
+
+fn finish_merge_loop(queue: &MergeQueue, loop_id: &str, reason: &TerminationReason) {
+    if matches!(reason, TerminationReason::CompletionPromise) {
+        // Get commit SHA from git rev-parse HEAD
+        let commit = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|sha| sha.trim().to_owned());
+
+        match commit {
+            Some(sha) => {
+                if let Err(e) = queue.mark_merged(loop_id, &sha) {
+                    warn!(loop_id = %loop_id, error = %e, "Failed to mark merge as completed");
+                } else {
+                    info!(loop_id = %loop_id, commit = %sha, "Merge completed successfully");
+                }
+            }
+            None => {
+                // Per spec: "If commit SHA cannot be resolved, mark as needs-review"
+                if let Err(e) =
+                    queue.mark_needs_review(loop_id, "merge complete but commit not found")
+                {
+                    warn!(loop_id = %loop_id, error = %e, "Failed to mark merge as needs-review");
+                } else {
+                    warn!(loop_id = %loop_id, "Merge completed but could not resolve commit SHA");
+                }
+            }
+        }
+    } else {
+        // Any non-CompletionPromise termination → needs-review
+        let reason_str = match reason {
+            TerminationReason::MaxIterations => "max iterations reached",
+            TerminationReason::MaxScriptRuns => "max script runs reached",
+            TerminationReason::MaxRuntime => "max runtime exceeded",
+            TerminationReason::MaxCost => "max cost exceeded",
+            TerminationReason::ConsecutiveFailures => "consecutive failures",
+            TerminationReason::LoopThrashing => "loop thrashing detected",
+            TerminationReason::LoopStale => "stale loop detected",
+            TerminationReason::ValidationFailure => "validation failure",
+            TerminationReason::Stopped => "manually stopped",
+            TerminationReason::Interrupted => "interrupted by signal",
+            TerminationReason::CompletionPromise => unreachable!(),
+            TerminationReason::RestartRequested => "restart requested",
+            TerminationReason::WorkspaceGone => "workspace directory removed",
+            TerminationReason::Cancelled => "cancelled by human",
+        };
+        if let Err(e) = queue.mark_needs_review(loop_id, reason_str) {
+            warn!(loop_id = %loop_id, error = %e, "Failed to mark merge as needs-review");
+        } else {
+            info!(loop_id = %loop_id, reason = reason_str, "Merge marked as needs-review");
+        }
+    }
+}
+
+fn land_loop(ctx: &LoopContext, prompt: &str, auto_merge: bool, history: Option<&LoopHistory>) {
+    match LoopCompletionHandler::new(auto_merge).handle_completion(ctx, prompt) {
+        Ok(CompletionAction::None) => {
+            debug!("Loop completed, no action needed");
+        }
+        Ok(CompletionAction::Landed { landing }) => {
+            info!(
+                committed = landing.committed,
+                handoff = %landing.handoff_path,
+                open_tasks = landing.open_task_count,
+                "Primary loop landed successfully"
+            );
+        }
+        Ok(CompletionAction::Enqueued { loop_id, landing }) => {
+            info!(loop_id = %loop_id, "Loop queued for auto-merge");
+            if let Some(ref l) = landing {
+                debug!(
+                    committed = l.committed,
+                    handoff = %l.handoff_path,
+                    "Landing completed before enqueue"
+                );
+            }
+            if let Some(hist) = history {
+                let _ = hist.record_merge_queued();
+            }
+            // Worktree loop exits cleanly; merge will be processed
+            // when the primary loop completes and checks the queue
+        }
+        Ok(CompletionAction::ManualMerge {
+            loop_id,
+            worktree_path,
+            landing,
+        }) => {
+            info!(
+                loop_id = %loop_id,
+                "Loop completed. To merge manually: cd {} && git merge",
+                worktree_path
+            );
+            if let Some(ref l) = landing {
+                debug!(
+                    committed = l.committed,
+                    handoff = %l.handoff_path,
+                    "Landing completed (manual merge mode)"
+                );
+            }
+        }
+        Err(e) => {
+            warn!("Completion handler failed: {}", e);
+        }
+    }
+}
+
+fn report_rpc_termination(
+    reason: &TerminationReason,
+    state: &ralph_core::LoopState,
+    shared: Option<&RpcSharedState>,
+    tx: Option<&tokio::sync::mpsc::Sender<RpcEvent>>,
+) {
+    // Mark RPC state as completed so get_state reflects termination
+    if let Some(shared) = shared {
+        shared
+            .completed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    // Emit RPC loop_terminated event
+    if let Some(tx) = tx {
+        let terminated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        use ralph_proto::json_rpc::TerminationReason as RpcReason;
+        let rpc_reason = match reason {
+            TerminationReason::CompletionPromise => RpcReason::Completed,
+            TerminationReason::MaxIterations => RpcReason::MaxIterations,
+            TerminationReason::Interrupted | TerminationReason::Stopped => RpcReason::Interrupted,
+            _ => RpcReason::Error,
+        };
+
+        let accumulated_cost = shared
+            .and_then(|s| s.total_cost_usd.lock().ok().map(|g| *g))
+            .unwrap_or(0.0);
+
+        let terminate_event = RpcEvent::LoopTerminated {
+            reason: rpc_reason,
+            total_iterations: state.iteration,
+            duration_ms: state.elapsed().as_millis() as u64,
+            total_cost_usd: accumulated_cost,
+            terminated_at,
+        };
+        let _ = tx.try_send(terminate_event);
     }
 }
 
@@ -3037,143 +2089,27 @@ fn resolve_display_hat_for_execution(
         .unwrap_or_else(|| preview_display_hat.clone())
 }
 
-fn build_loop_start_payload_input(
-    loop_id: &str,
-    ctx: &LoopContext,
-    max_iterations: u32,
-    iteration_current: u32,
-    active_hat: Option<String>,
-    accumulated_metadata: &serde_json::Map<String, serde_json::Value>,
-) -> HookPayloadBuilderInput {
-    HookPayloadBuilderInput {
-        loop_id: loop_id.to_string(),
-        is_primary: ctx.is_primary(),
-        workspace: ctx.workspace().to_path_buf(),
-        repo_root: ctx.repo_root().to_path_buf(),
-        pid: std::process::id(),
-        iteration_current,
-        iteration_max: max_iterations,
-        context: HookPayloadContextInput {
-            active_hat,
-            metadata: accumulated_metadata.clone(),
-            ..HookPayloadContextInput::default()
-        },
+fn active_hat_context(hat: &str) -> HookPayloadContextInput {
+    HookPayloadContextInput {
+        active_hat: Some(hat.to_owned()),
+        ..Default::default()
     }
 }
 
-fn build_iteration_start_payload_input(
-    loop_id: &str,
-    ctx: &LoopContext,
-    max_iterations: u32,
-    iteration_current: u32,
-    active_hat: Option<String>,
-    selected_hat: Option<String>,
-    selected_task: Option<String>,
-    accumulated_metadata: &serde_json::Map<String, serde_json::Value>,
-) -> HookPayloadBuilderInput {
-    HookPayloadBuilderInput {
-        loop_id: loop_id.to_string(),
-        is_primary: ctx.is_primary(),
-        workspace: ctx.workspace().to_path_buf(),
-        repo_root: ctx.repo_root().to_path_buf(),
-        pid: std::process::id(),
-        iteration_current,
-        iteration_max: max_iterations,
-        context: HookPayloadContextInput {
-            active_hat,
-            selected_hat,
-            selected_task,
-            metadata: accumulated_metadata.clone(),
-            ..HookPayloadContextInput::default()
-        },
+fn selected_hat_context(hat: &str) -> HookPayloadContextInput {
+    HookPayloadContextInput {
+        selected_hat: Some(hat.to_owned()),
+        ..active_hat_context(hat)
     }
 }
 
-fn build_plan_created_payload_input(
-    loop_id: &str,
-    ctx: &LoopContext,
-    max_iterations: u32,
-    iteration_current: u32,
-    active_hat: Option<String>,
-    selected_hat: Option<String>,
-    selected_task: Option<String>,
-    accumulated_metadata: &serde_json::Map<String, serde_json::Value>,
-) -> HookPayloadBuilderInput {
-    HookPayloadBuilderInput {
-        loop_id: loop_id.to_string(),
-        is_primary: ctx.is_primary(),
-        workspace: ctx.workspace().to_path_buf(),
-        repo_root: ctx.repo_root().to_path_buf(),
-        pid: std::process::id(),
-        iteration_current,
-        iteration_max: max_iterations,
-        context: HookPayloadContextInput {
-            active_hat,
-            selected_hat,
-            selected_task,
-            metadata: accumulated_metadata.clone(),
-            ..HookPayloadContextInput::default()
-        },
-    }
-}
-
-fn build_human_interact_payload_input(
-    loop_id: &str,
-    ctx: &LoopContext,
-    max_iterations: u32,
-    iteration_current: u32,
-    active_hat: Option<String>,
-    selected_hat: Option<String>,
-    selected_task: Option<String>,
-    human_interact: Option<serde_json::Value>,
-    accumulated_metadata: &serde_json::Map<String, serde_json::Value>,
-) -> HookPayloadBuilderInput {
-    HookPayloadBuilderInput {
-        loop_id: loop_id.to_string(),
-        is_primary: ctx.is_primary(),
-        workspace: ctx.workspace().to_path_buf(),
-        repo_root: ctx.repo_root().to_path_buf(),
-        pid: std::process::id(),
-        iteration_current,
-        iteration_max: max_iterations,
-        context: HookPayloadContextInput {
-            active_hat,
-            selected_hat,
-            selected_task,
-            human_interact,
-            metadata: accumulated_metadata.clone(),
-            ..HookPayloadContextInput::default()
-        },
-    }
-}
-
-fn build_loop_termination_payload_input(
-    loop_id: &str,
-    ctx: &LoopContext,
-    max_iterations: u32,
-    iteration_current: u32,
-    active_hat: Option<String>,
-    selected_hat: Option<String>,
-    selected_task: Option<String>,
-    termination_reason: &TerminationReason,
-    accumulated_metadata: &serde_json::Map<String, serde_json::Value>,
-) -> HookPayloadBuilderInput {
-    HookPayloadBuilderInput {
-        loop_id: loop_id.to_string(),
-        is_primary: ctx.is_primary(),
-        workspace: ctx.workspace().to_path_buf(),
-        repo_root: ctx.repo_root().to_path_buf(),
-        pid: std::process::id(),
-        iteration_current,
-        iteration_max: max_iterations,
-        context: HookPayloadContextInput {
-            active_hat,
-            selected_hat,
-            selected_task,
-            termination_reason: Some(termination_reason.as_str().to_string()),
-            metadata: accumulated_metadata.clone(),
-            ..HookPayloadContextInput::default()
-        },
+fn termination_context(
+    reason: &TerminationReason,
+    context: HookPayloadContextInput,
+) -> HookPayloadContextInput {
+    HookPayloadContextInput {
+        termination_reason: Some(reason.as_str().to_owned()),
+        ..context
     }
 }
 
@@ -3188,144 +2124,306 @@ fn loop_termination_phase_events(reason: &TerminationReason) -> (HookPhaseEvent,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dispatch_pre_loop_termination_hooks(
-    event_loop: &EventLoop,
-    hooks_dispatch_enabled: bool,
-    loop_id: &str,
-    hook_engine: &HookEngine,
-    hook_executor: &HookExecutor,
-    suspend_state_store: &SuspendStateStore,
-    ctx: &LoopContext,
+/// Lifecycle hooks share one metadata stream across all phases of a loop.
+struct LoopHooks<'a> {
+    loop_id: &'a str,
+    ctx: &'a LoopContext,
     max_iterations: u32,
-    accumulated_hook_metadata: &mut serde_json::Map<String, serde_json::Value>,
-    reason: TerminationReason,
-) -> impl std::future::Future<Output = Result<TerminationReason>> + Send {
-    let outcomes = collect_loop_termination_hook_outcomes(
-        event_loop,
-        hooks_dispatch_enabled,
-        loop_id,
-        hook_engine,
-        hook_executor,
-        ctx,
-        max_iterations,
-        accumulated_hook_metadata,
-        &reason,
-        true,
-    );
-    let loop_id = loop_id.to_string();
-    let suspend_state_store = suspend_state_store.clone();
-
-    async move {
-        resolve_loop_termination_hook_outcomes(&outcomes, &loop_id, &suspend_state_store, reason)
-            .await
-    }
+    engine: Option<HookEngine>,
+    executor: HookExecutor,
+    suspend: SuspendStateStore,
+    metadata: serde_json::Map<String, serde_json::Value>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dispatch_post_loop_termination_hooks(
-    event_loop: &EventLoop,
-    hooks_dispatch_enabled: bool,
-    loop_id: &str,
-    hook_engine: &HookEngine,
-    hook_executor: &HookExecutor,
-    suspend_state_store: &SuspendStateStore,
-    ctx: &LoopContext,
-    max_iterations: u32,
-    accumulated_hook_metadata: &mut serde_json::Map<String, serde_json::Value>,
-    reason: TerminationReason,
-) -> impl std::future::Future<Output = Result<TerminationReason>> + Send {
-    let outcomes = collect_loop_termination_hook_outcomes(
-        event_loop,
-        hooks_dispatch_enabled,
-        loop_id,
-        hook_engine,
-        hook_executor,
-        ctx,
-        max_iterations,
-        accumulated_hook_metadata,
-        &reason,
-        false,
-    );
-    let loop_id = loop_id.to_string();
-    let suspend_state_store = suspend_state_store.clone();
-
-    async move {
-        resolve_loop_termination_hook_outcomes(&outcomes, &loop_id, &suspend_state_store, reason)
-            .await
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_loop_termination_hook_outcomes(
-    event_loop: &EventLoop,
-    hooks_dispatch_enabled: bool,
-    loop_id: &str,
-    hook_engine: &HookEngine,
-    hook_executor: &HookExecutor,
-    ctx: &LoopContext,
-    max_iterations: u32,
-    accumulated_hook_metadata: &mut serde_json::Map<String, serde_json::Value>,
-    reason: &TerminationReason,
-    is_pre_phase: bool,
-) -> Vec<HookDispatchOutcome> {
-    let (pre_phase_event, post_phase_event) = loop_termination_phase_events(reason);
-    let phase_event = if is_pre_phase {
-        pre_phase_event
-    } else {
-        post_phase_event
-    };
-
-    // Completion provenance for hook authorization: report the hat that
-    // actually executed. get_active_hat_id() derives from *pending* events,
-    // but the terminal event has no subscribers, so at termination it falls
-    // back to the coordinator id and a hook cannot tell which stage
-    // requested completion.
-    let pending_derived = event_loop.get_active_hat_id();
-    let active_hat = termination_active_hat(
-        event_loop.state().last_active_hat_ids.as_slice(),
-        &pending_derived,
-    )
-    .as_str()
-    .to_string();
-    let outcomes = dispatch_phase_event_hooks(
-        event_loop,
-        hooks_dispatch_enabled,
-        loop_id,
-        hook_engine,
-        hook_executor,
-        phase_event,
-        build_loop_termination_payload_input(
+impl<'a> LoopHooks<'a> {
+    fn new(
+        loop_id: &'a str,
+        ctx: &'a LoopContext,
+        max_iterations: u32,
+        config: &ralph_core::HooksConfig,
+    ) -> Self {
+        Self {
             loop_id,
             ctx,
             max_iterations,
-            event_loop.state().iteration,
-            Some(active_hat.clone()),
-            Some(active_hat),
-            None,
-            reason,
-            accumulated_hook_metadata,
-        ),
-    );
-    merge_accumulated_hook_metadata_from_outcomes(accumulated_hook_metadata, &outcomes);
-    outcomes
-}
-
-async fn resolve_loop_termination_hook_outcomes(
-    outcomes: &[HookDispatchOutcome],
-    loop_id: &str,
-    suspend_state_store: &SuspendStateStore,
-    reason: TerminationReason,
-) -> Result<TerminationReason> {
-    fail_if_blocking_loop_termination_outcomes(outcomes)?;
-
-    if let Some(termination_reason) =
-        wait_for_resume_if_suspended(outcomes, loop_id, suspend_state_store).await?
-    {
-        return Ok(termination_reason);
+            engine: config.enabled.then(|| HookEngine::new(config)),
+            executor: HookExecutor::new(),
+            suspend: SuspendStateStore::new(ctx.workspace()),
+            metadata: serde_json::Map::new(),
+        }
     }
 
-    Ok(reason)
+    fn payload(
+        &self,
+        iteration_current: u32,
+        context: HookPayloadContextInput,
+    ) -> HookPayloadBuilderInput {
+        HookPayloadBuilderInput {
+            loop_id: self.loop_id.to_owned(),
+            is_primary: self.ctx.is_primary(),
+            workspace: self.ctx.workspace().to_path_buf(),
+            repo_root: self.ctx.repo_root().to_path_buf(),
+            pid: std::process::id(),
+            iteration_current,
+            iteration_max: self.max_iterations,
+            context: HookPayloadContextInput {
+                metadata: self.metadata.clone(),
+                ..context
+            },
+        }
+    }
+
+    fn run(
+        &mut self,
+        event_loop: &EventLoop,
+        phase_event: HookPhaseEvent,
+        iteration: u32,
+        context: HookPayloadContextInput,
+    ) -> Vec<HookDispatchOutcome> {
+        let Some(engine) = &self.engine else {
+            return Vec::new();
+        };
+        let resolved_hooks = engine.resolve_phase_event(phase_event);
+        if resolved_hooks.is_empty() {
+            return Vec::new();
+        }
+
+        let payload_input = self.payload(iteration, context);
+        let payload = engine.build_payload(phase_event, payload_input);
+        let stdin_payload = match serde_json::to_value(&payload) {
+            Ok(value) => value,
+            Err(error) => {
+                warn!(
+                    phase_event = %phase_event,
+                    error = %error,
+                    "Failed to serialize lifecycle hook payload; skipping phase-event dispatch"
+                );
+                return Vec::new();
+            }
+        };
+
+        let outcomes: Vec<_> = resolved_hooks
+            .iter()
+            .map(|hook| self.run_hook(event_loop, hook, &stdin_payload))
+            .collect();
+        merge_accumulated_hook_metadata_from_outcomes(&mut self.metadata, &outcomes);
+        outcomes
+    }
+
+    fn run_hook(
+        &self,
+        event_loop: &EventLoop,
+        hook: &ResolvedHookSpec,
+        stdin_payload: &serde_json::Value,
+    ) -> HookDispatchOutcome {
+        let attempt = |number| self.execute_hook_attempt(event_loop, hook, stdin_payload, number);
+        let outcome = attempt(1);
+        if outcome.disposition != HookDisposition::Suspend {
+            return outcome;
+        }
+
+        let phase_event_key = hook.phase_event.as_str();
+        let hook_name = hook.name.as_str();
+        match hook.suspend_mode {
+            HookSuspendMode::WaitForResume => outcome,
+            HookSuspendMode::RetryBackoff => run_retry_backoff_policy(
+                phase_event_key,
+                hook_name,
+                &RETRY_BACKOFF_DELAYS_MS,
+                |delay, _| {
+                    wait_for_retry_backoff_delay_with_signal_poll(self.ctx.workspace(), delay)
+                },
+                attempt,
+                outcome,
+            ),
+            HookSuspendMode::WaitThenRetry => {
+                let state = SuspendStateRecord::new(
+                    self.loop_id,
+                    hook.phase_event,
+                    hook_name,
+                    format_suspending_hook_reason(&outcome),
+                    hook.suspend_mode,
+                    chrono::Utc::now(),
+                );
+                if let Err(error) = self.suspend.write_suspend_state(&state) {
+                    warn!(
+                        phase_event = %phase_event_key,
+                        hook_name = %hook_name,
+                        error = %error,
+                        "Failed to persist suspend-state for wait_then_retry; deferring to standard suspend handling"
+                    );
+                    return outcome;
+                }
+                warn!(
+                    phase_event = %phase_event_key,
+                    hook_name = %hook_name,
+                    "Lifecycle hook requested suspend(wait_then_retry); entering wait-for-resume gate before single retry"
+                );
+                run_wait_then_retry_policy(
+                    phase_event_key,
+                    hook_name,
+                    || wait_for_suspend_signal_with_poll(&self.suspend),
+                    || {
+                        self.suspend
+                            .clear_suspend_state()
+                            .context("Failed to clear wait_then_retry suspend-state after resume")
+                            .map(|_| ())
+                    },
+                    || attempt(2),
+                    outcome,
+                )
+            }
+        }
+    }
+
+    fn execute_hook_attempt(
+        &self,
+        event_loop: &EventLoop,
+        hook: &ResolvedHookSpec,
+        stdin_payload: &serde_json::Value,
+        retry_attempt: u32,
+    ) -> HookDispatchOutcome {
+        let phase_event = hook.phase_event;
+        let phase_event_key = phase_event.as_str();
+        let hook_name = hook.name.as_str();
+        let on_error = hook.on_error;
+        let suspend_mode = hook.suspend_mode;
+        let retry_max_attempts = max_retry_attempts_for_suspend_mode(suspend_mode);
+        let request = HookRunRequest {
+            phase_event: phase_event_key.to_string(),
+            hook_name: hook.name.clone(),
+            command: hook.command.clone(),
+            workspace_root: self.ctx.workspace().to_path_buf(),
+            cwd: hook.cwd.clone(),
+            env: hook.env.clone(),
+            timeout_seconds: hook.timeout_seconds,
+            max_output_bytes: hook.max_output_bytes,
+            stdin_payload: stdin_payload.clone(),
+            own_process_group: false,
+        };
+
+        match self.executor.run(request) {
+            Ok(run_result) => {
+                let run_disposition = classify_hook_disposition(on_error, &run_result);
+                let mutation_parse_outcome =
+                    parse_hook_mutation_stdout(&hook.mutate, hook_name, &run_result.stdout.content);
+                let mutation_failure = if run_disposition == HookDisposition::Pass {
+                    mutation_parse_failure(&mutation_parse_outcome)
+                } else {
+                    None
+                };
+
+                let disposition = if mutation_failure.is_some() {
+                    disposition_from_on_error(on_error)
+                } else {
+                    run_disposition
+                };
+
+                let failure = if let Some(mutation_failure) = mutation_failure {
+                    Some(mutation_failure)
+                } else if run_disposition == HookDisposition::Pass {
+                    None
+                } else {
+                    Some(HookDispatchFailure::HookRunFailed {
+                        exit_code: run_result.exit_code,
+                        timed_out: run_result.timed_out,
+                    })
+                };
+
+                event_loop.log_hook_run_telemetry(HookRunTelemetryEntry::from_run_result(
+                    self.loop_id,
+                    phase_event_key,
+                    hook_name,
+                    disposition,
+                    suspend_mode,
+                    retry_attempt,
+                    retry_max_attempts,
+                    &run_result,
+                ));
+
+                if disposition == HookDisposition::Pass {
+                    debug!(
+                        phase_event = %phase_event_key,
+                        hook_name = %hook_name,
+                        duration_ms = run_result.duration_ms,
+                        "Lifecycle hook executed successfully"
+                    );
+                } else {
+                    let failure_detail = format_hook_failure_detail(failure.as_ref());
+                    warn!(
+                        phase_event = %phase_event_key,
+                        hook_name = %hook_name,
+                        disposition = ?disposition,
+                        exit_code = ?run_result.exit_code,
+                        timed_out = run_result.timed_out,
+                        failure = %failure_detail,
+                        "Lifecycle hook returned non-pass disposition; continuing"
+                    );
+                }
+
+                HookDispatchOutcome {
+                    phase_event,
+                    hook_name: hook_name.to_string(),
+                    disposition,
+                    suspend_mode,
+                    failure,
+                    mutation_parse_outcome,
+                }
+            }
+            Err(error) => {
+                let disposition = disposition_from_on_error(on_error);
+
+                warn!(
+                    phase_event = %phase_event_key,
+                    hook_name = %hook_name,
+                    disposition = ?disposition,
+                    error = %error,
+                    "Lifecycle hook execution failed; continuing"
+                );
+
+                HookDispatchOutcome {
+                    phase_event,
+                    hook_name: hook_name.to_string(),
+                    disposition,
+                    suspend_mode,
+                    failure: Some(HookDispatchFailure::HookExecutionError {
+                        message: error.to_string(),
+                    }),
+                    mutation_parse_outcome: HookMutationParseOutcome::Disabled,
+                }
+            }
+        }
+    }
+
+    // Do not borrow the event loop across the asynchronous suspension wait.
+    fn dispatch(
+        &mut self,
+        event_loop: &EventLoop,
+        phase: HookPhaseEvent,
+        iteration: u32,
+        context: HookPayloadContextInput,
+    ) -> impl std::future::Future<Output = Result<Option<TerminationReason>>> + Send {
+        let outcomes = self.run(event_loop, phase, iteration, context);
+        async move {
+            fail_if_blocking(&outcomes)?;
+            wait_for_resume_if_suspended(&outcomes, self.loop_id, &self.suspend).await
+        }
+    }
+
+    fn dispatch_termination(
+        &mut self,
+        event_loop: &EventLoop,
+        phase: HookPhaseEvent,
+        reason: TerminationReason,
+    ) -> impl std::future::Future<Output = Result<TerminationReason>> + Send {
+        // Terminal events have no subscribers. Report the executing hat when
+        // unambiguous so authorization hooks see who requested completion.
+        let pending = event_loop.get_active_hat_id();
+        let hat = termination_active_hat(&event_loop.state().last_active_hat_ids, &pending);
+        let context = termination_context(&reason, selected_hat_context(hat.as_str()));
+        let outcome = self.dispatch(event_loop, phase, event_loop.state().iteration, context);
+        async move { Ok(outcome.await?.unwrap_or(reason)) }
+    }
 }
 
 const RETRY_BACKOFF_DELAYS_MS: [u64; 3] = [100, 200, 400];
@@ -3551,258 +2649,6 @@ enum RetryBackoffDelayOutcome {
     RestartRequested,
 }
 
-fn dispatch_phase_event_hooks(
-    event_loop: &EventLoop,
-    hooks_enabled: bool,
-    loop_id: &str,
-    hook_engine: &HookEngine,
-    hook_executor: &HookExecutor,
-    phase_event: HookPhaseEvent,
-    payload_input: HookPayloadBuilderInput,
-) -> Vec<HookDispatchOutcome> {
-    if !hooks_enabled {
-        return Vec::new();
-    }
-
-    let resolved_hooks = hook_engine.resolve_phase_event(phase_event);
-    if resolved_hooks.is_empty() {
-        return Vec::new();
-    }
-
-    let workspace_root = payload_input.workspace.clone();
-    let payload = hook_engine.build_payload(phase_event, payload_input);
-    let stdin_payload = match serde_json::to_value(&payload) {
-        Ok(value) => value,
-        Err(error) => {
-            warn!(
-                phase_event = %phase_event,
-                error = %error,
-                "Failed to serialize lifecycle hook payload; skipping phase-event dispatch"
-            );
-            return Vec::new();
-        }
-    };
-
-    let mut outcomes = Vec::with_capacity(resolved_hooks.len());
-
-    for hook in resolved_hooks {
-        let hook_name = hook.name.clone();
-        let phase_event_key = hook.phase_event.as_str().to_string();
-
-        let request = HookRunRequest {
-            phase_event: phase_event_key.clone(),
-            hook_name: hook_name.clone(),
-            command: hook.command.clone(),
-            workspace_root: workspace_root.clone(),
-            cwd: hook.cwd.clone(),
-            env: hook.env.clone(),
-            timeout_seconds: hook.timeout_seconds,
-            max_output_bytes: hook.max_output_bytes,
-            stdin_payload: stdin_payload.clone(),
-            own_process_group: false,
-        };
-
-        let outcome = dispatch_hook_with_suspend_policy(
-            event_loop,
-            hook_executor,
-            loop_id,
-            &phase_event_key,
-            hook.phase_event,
-            &hook_name,
-            hook.on_error,
-            hook.suspend_mode,
-            &hook.mutate,
-            &request,
-        );
-        outcomes.push(outcome);
-    }
-
-    outcomes
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_hook_with_suspend_policy(
-    event_loop: &EventLoop,
-    hook_executor: &HookExecutor,
-    loop_id: &str,
-    phase_event_key: &str,
-    phase_event: HookPhaseEvent,
-    hook_name: &str,
-    on_error: HookOnError,
-    suspend_mode: HookSuspendMode,
-    mutate: &HookMutationConfig,
-    request: &HookRunRequest,
-) -> HookDispatchOutcome {
-    let retry_max_attempts = max_retry_attempts_for_suspend_mode(suspend_mode);
-    let outcome = execute_hook_attempt(
-        event_loop,
-        hook_executor,
-        loop_id,
-        phase_event_key,
-        phase_event,
-        hook_name,
-        on_error,
-        suspend_mode,
-        mutate,
-        1,
-        retry_max_attempts,
-        request,
-    );
-
-    if outcome.disposition != HookDisposition::Suspend {
-        return outcome;
-    }
-
-    match suspend_mode {
-        HookSuspendMode::WaitForResume => outcome,
-        HookSuspendMode::RetryBackoff => dispatch_retry_backoff_suspend_policy(
-            event_loop,
-            hook_executor,
-            loop_id,
-            phase_event_key,
-            phase_event,
-            hook_name,
-            on_error,
-            suspend_mode,
-            mutate,
-            retry_max_attempts,
-            request,
-            outcome,
-        ),
-        HookSuspendMode::WaitThenRetry => dispatch_wait_then_retry_suspend_policy(
-            event_loop,
-            hook_executor,
-            loop_id,
-            phase_event_key,
-            phase_event,
-            hook_name,
-            on_error,
-            suspend_mode,
-            mutate,
-            retry_max_attempts,
-            request,
-            outcome,
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_retry_backoff_suspend_policy(
-    event_loop: &EventLoop,
-    hook_executor: &HookExecutor,
-    loop_id: &str,
-    phase_event_key: &str,
-    phase_event: HookPhaseEvent,
-    hook_name: &str,
-    on_error: HookOnError,
-    suspend_mode: HookSuspendMode,
-    mutate: &HookMutationConfig,
-    retry_max_attempts: u32,
-    request: &HookRunRequest,
-    outcome: HookDispatchOutcome,
-) -> HookDispatchOutcome {
-    run_retry_backoff_policy(
-        phase_event_key,
-        hook_name,
-        &RETRY_BACKOFF_DELAYS_MS,
-        |backoff_delay, _retry_attempt| {
-            wait_for_retry_backoff_delay_with_signal_poll(
-                request.workspace_root.as_path(),
-                backoff_delay,
-            )
-        },
-        |retry_attempt| {
-            execute_hook_attempt(
-                event_loop,
-                hook_executor,
-                loop_id,
-                phase_event_key,
-                phase_event,
-                hook_name,
-                on_error,
-                suspend_mode,
-                mutate,
-                retry_attempt,
-                retry_max_attempts,
-                request,
-            )
-        },
-        outcome,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_wait_then_retry_suspend_policy(
-    event_loop: &EventLoop,
-    hook_executor: &HookExecutor,
-    loop_id: &str,
-    phase_event_key: &str,
-    phase_event: HookPhaseEvent,
-    hook_name: &str,
-    on_error: HookOnError,
-    suspend_mode: HookSuspendMode,
-    mutate: &HookMutationConfig,
-    retry_max_attempts: u32,
-    request: &HookRunRequest,
-    outcome: HookDispatchOutcome,
-) -> HookDispatchOutcome {
-    let suspend_state_store = SuspendStateStore::new(&request.workspace_root);
-    let reason = format_suspending_hook_reason(&outcome);
-    let suspend_state = SuspendStateRecord::new(
-        loop_id,
-        phase_event,
-        hook_name,
-        reason,
-        suspend_mode,
-        chrono::Utc::now(),
-    );
-
-    if let Err(error) = suspend_state_store.write_suspend_state(&suspend_state) {
-        warn!(
-            phase_event = %phase_event_key,
-            hook_name = %hook_name,
-            error = %error,
-            "Failed to persist suspend-state for wait_then_retry; deferring to standard suspend handling"
-        );
-        return outcome;
-    }
-
-    warn!(
-        phase_event = %phase_event_key,
-        hook_name = %hook_name,
-        "Lifecycle hook requested suspend(wait_then_retry); entering wait-for-resume gate before single retry"
-    );
-
-    run_wait_then_retry_policy(
-        phase_event_key,
-        hook_name,
-        || wait_for_suspend_signal_with_poll(&suspend_state_store),
-        || {
-            suspend_state_store
-                .clear_suspend_state()
-                .context("Failed to clear wait_then_retry suspend-state after resume")?;
-            Ok(())
-        },
-        || {
-            execute_hook_attempt(
-                event_loop,
-                hook_executor,
-                loop_id,
-                phase_event_key,
-                phase_event,
-                hook_name,
-                on_error,
-                suspend_mode,
-                mutate,
-                2,
-                retry_max_attempts,
-                request,
-            )
-        },
-        outcome,
-    )
-}
-
 fn run_retry_backoff_policy<FWaitForDelay, FRunRetryAttempt>(
     phase_event_key: &str,
     hook_name: &str,
@@ -3934,114 +2780,6 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_hook_attempt(
-    event_loop: &EventLoop,
-    hook_executor: &HookExecutor,
-    loop_id: &str,
-    phase_event_key: &str,
-    phase_event: HookPhaseEvent,
-    hook_name: &str,
-    on_error: HookOnError,
-    suspend_mode: HookSuspendMode,
-    mutate: &HookMutationConfig,
-    retry_attempt: u32,
-    retry_max_attempts: u32,
-    request: &HookRunRequest,
-) -> HookDispatchOutcome {
-    match hook_executor.run(request.clone()) {
-        Ok(run_result) => {
-            let run_disposition = classify_hook_disposition(on_error, &run_result);
-            let mutation_parse_outcome =
-                parse_hook_mutation_stdout(mutate, hook_name, &run_result.stdout.content);
-            let mutation_failure = if run_disposition == HookDisposition::Pass {
-                mutation_parse_failure(&mutation_parse_outcome)
-            } else {
-                None
-            };
-
-            let disposition = if mutation_failure.is_some() {
-                disposition_from_on_error(on_error)
-            } else {
-                run_disposition
-            };
-
-            let failure = if let Some(mutation_failure) = mutation_failure {
-                Some(mutation_failure)
-            } else if run_disposition == HookDisposition::Pass {
-                None
-            } else {
-                Some(HookDispatchFailure::HookRunFailed {
-                    exit_code: run_result.exit_code,
-                    timed_out: run_result.timed_out,
-                })
-            };
-
-            event_loop.log_hook_run_telemetry(HookRunTelemetryEntry::from_run_result(
-                loop_id,
-                phase_event_key,
-                hook_name,
-                disposition,
-                suspend_mode,
-                retry_attempt,
-                retry_max_attempts,
-                &run_result,
-            ));
-
-            if disposition == HookDisposition::Pass {
-                debug!(
-                    phase_event = %phase_event_key,
-                    hook_name = %hook_name,
-                    duration_ms = run_result.duration_ms,
-                    "Lifecycle hook executed successfully"
-                );
-            } else {
-                let failure_detail = format_hook_failure_detail(failure.as_ref());
-                warn!(
-                    phase_event = %phase_event_key,
-                    hook_name = %hook_name,
-                    disposition = ?disposition,
-                    exit_code = ?run_result.exit_code,
-                    timed_out = run_result.timed_out,
-                    failure = %failure_detail,
-                    "Lifecycle hook returned non-pass disposition; continuing"
-                );
-            }
-
-            HookDispatchOutcome {
-                phase_event,
-                hook_name: hook_name.to_string(),
-                disposition,
-                suspend_mode,
-                failure,
-                mutation_parse_outcome,
-            }
-        }
-        Err(error) => {
-            let disposition = disposition_from_on_error(on_error);
-
-            warn!(
-                phase_event = %phase_event_key,
-                hook_name = %hook_name,
-                disposition = ?disposition,
-                error = %error,
-                "Lifecycle hook execution failed; continuing"
-            );
-
-            HookDispatchOutcome {
-                phase_event,
-                hook_name: hook_name.to_string(),
-                disposition,
-                suspend_mode,
-                failure: Some(HookDispatchFailure::HookExecutionError {
-                    message: error.to_string(),
-                }),
-                mutation_parse_outcome: HookMutationParseOutcome::Disabled,
-            }
-        }
-    }
-}
-
 fn wait_for_retry_backoff_delay_with_signal_poll(
     workspace_root: &Path,
     backoff_delay: Duration,
@@ -4097,7 +2835,7 @@ fn wait_for_suspend_signal_with_poll(
     }
 }
 
-fn fail_if_blocking_loop_start_outcomes(outcomes: &[HookDispatchOutcome]) -> Result<()> {
+fn fail_if_blocking(outcomes: &[HookDispatchOutcome]) -> Result<()> {
     let Some(blocking_outcome) = outcomes
         .iter()
         .find(|outcome| outcome.disposition == HookDisposition::Block)
@@ -4105,88 +2843,22 @@ fn fail_if_blocking_loop_start_outcomes(outcomes: &[HookDispatchOutcome]) -> Res
         return Ok(());
     };
 
-    let reason = format_blocking_hook_reason(blocking_outcome);
-    error!(
-        phase_event = %blocking_outcome.phase_event,
-        hook_name = %blocking_outcome.hook_name,
-        reason = %reason,
-        "Lifecycle hook blocked loop.start boundary"
-    );
-
-    Err(anyhow::anyhow!(reason))
-}
-
-fn fail_if_blocking_iteration_start_outcomes(outcomes: &[HookDispatchOutcome]) -> Result<()> {
-    let Some(blocking_outcome) = outcomes
-        .iter()
-        .find(|outcome| outcome.disposition == HookDisposition::Block)
-    else {
-        return Ok(());
+    let boundary = match blocking_outcome.phase_event {
+        HookPhaseEvent::PreLoopStart | HookPhaseEvent::PostLoopStart => "loop.start",
+        HookPhaseEvent::PreIterationStart | HookPhaseEvent::PostIterationStart => "iteration.start",
+        HookPhaseEvent::PrePlanCreated | HookPhaseEvent::PostPlanCreated => "plan.created",
+        HookPhaseEvent::PreHumanInteract | HookPhaseEvent::PostHumanInteract => "human.interact",
+        HookPhaseEvent::PreLoopComplete
+        | HookPhaseEvent::PostLoopComplete
+        | HookPhaseEvent::PreLoopError
+        | HookPhaseEvent::PostLoopError => "loop termination",
     };
-
     let reason = format_blocking_hook_reason(blocking_outcome);
     error!(
         phase_event = %blocking_outcome.phase_event,
         hook_name = %blocking_outcome.hook_name,
         reason = %reason,
-        "Lifecycle hook blocked iteration.start boundary"
-    );
-
-    Err(anyhow::anyhow!(reason))
-}
-
-fn fail_if_blocking_plan_created_outcomes(outcomes: &[HookDispatchOutcome]) -> Result<()> {
-    let Some(blocking_outcome) = outcomes
-        .iter()
-        .find(|outcome| outcome.disposition == HookDisposition::Block)
-    else {
-        return Ok(());
-    };
-
-    let reason = format_blocking_hook_reason(blocking_outcome);
-    error!(
-        phase_event = %blocking_outcome.phase_event,
-        hook_name = %blocking_outcome.hook_name,
-        reason = %reason,
-        "Lifecycle hook blocked plan.created boundary"
-    );
-
-    Err(anyhow::anyhow!(reason))
-}
-
-fn fail_if_blocking_human_interact_outcomes(outcomes: &[HookDispatchOutcome]) -> Result<()> {
-    let Some(blocking_outcome) = outcomes
-        .iter()
-        .find(|outcome| outcome.disposition == HookDisposition::Block)
-    else {
-        return Ok(());
-    };
-
-    let reason = format_blocking_hook_reason(blocking_outcome);
-    error!(
-        phase_event = %blocking_outcome.phase_event,
-        hook_name = %blocking_outcome.hook_name,
-        reason = %reason,
-        "Lifecycle hook blocked human.interact boundary"
-    );
-
-    Err(anyhow::anyhow!(reason))
-}
-
-fn fail_if_blocking_loop_termination_outcomes(outcomes: &[HookDispatchOutcome]) -> Result<()> {
-    let Some(blocking_outcome) = outcomes
-        .iter()
-        .find(|outcome| outcome.disposition == HookDisposition::Block)
-    else {
-        return Ok(());
-    };
-
-    let reason = format_blocking_hook_reason(blocking_outcome);
-    error!(
-        phase_event = %blocking_outcome.phase_event,
-        hook_name = %blocking_outcome.hook_name,
-        reason = %reason,
-        "Lifecycle hook blocked loop termination boundary"
+        "Lifecycle hook blocked {boundary} boundary"
     );
 
     Err(anyhow::anyhow!(reason))
@@ -4412,6 +3084,7 @@ fn normalize_cli_output_for_parsing(
 ) -> String {
     match output_format {
         BackendOutputFormat::StreamJson => extract_claude_stream_text(raw_output),
+        BackendOutputFormat::AgyStreamJson => AgyStreamParser::extract_all_text(raw_output),
         BackendOutputFormat::CopilotStreamJson => CopilotStreamParser::extract_all_text(raw_output),
         // Pi-family text now flows from the structured ExecutionResult (the
         // shared processor owns extraction), so no raw re-parse arm is needed.
@@ -4643,8 +3316,9 @@ async fn execute_pty(
         // Use streaming handler for non-interactive mode (respects verbosity)
         // Use PrettyStreamHandler for StreamJson backends (Claude) on TTY for markdown rendering
         // Use ConsoleStreamHandler for Text format backends (Kiro, Gemini, etc.) for immediate output
-        let use_pretty =
-            backend.output_format == BackendOutputFormat::StreamJson && stdout().is_terminal();
+        let use_pretty = (backend.output_format == BackendOutputFormat::StreamJson
+            || backend.output_format == BackendOutputFormat::AgyStreamJson)
+            && stdout().is_terminal();
 
         match verbosity {
             Verbosity::Quiet => {
@@ -5279,16 +3953,11 @@ pub async fn start_loop(
     // Run the loop headlessly
     run_loop_impl(
         config,
-        ColorMode::Never,
-        false, // not resume
-        false, // no TUI
-        false, // no RPC
-        Verbosity::Normal,
-        None,               // no session recording
-        Some(loop_context), // loop context
-        Vec::new(),         // no custom args
-        None,               // default auto-merge
-        None,               // no explicit loop ID
+        LoopOptions {
+            color_mode: ColorMode::Never,
+            loop_context: Some(loop_context),
+            ..LoopOptions::default()
+        },
     )
     .await
 }
@@ -6632,6 +5301,39 @@ fn extract_readable_delta(line: &str, output_format: BackendOutputFormat) -> Opt
                 _ => None,
             }
         }
+        BackendOutputFormat::AgyStreamJson => {
+            use ralph_adapters::AgyStreamEvent;
+            match AgyStreamParser::parse_line(line) {
+                Some(AgyStreamEvent::StepUpdate { step_update }) => {
+                    if step_update.step_type.as_deref() == Some("agent_response") {
+                        step_update.text_delta
+                    } else if step_update.step_type.as_deref() == Some("tool") {
+                        if let Some(tool_info) = step_update.tool_info {
+                            if step_update.state.as_deref() == Some("ACTIVE") {
+                                let name = tool_info
+                                    .name
+                                    .or(step_update.tool_name)
+                                    .unwrap_or_else(|| "tool".to_string());
+                                let params =
+                                    tool_info.parameters.unwrap_or(serde_json::Value::Null);
+                                Some(format!("⚙ {name}({params})\n"))
+                            } else if step_update.state.as_deref() == Some("DONE") {
+                                tool_info.output.map(|out| {
+                                    format!("→ {}\n", truncate_wave_worker_preview(&out))
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
     }
 }
 
@@ -6883,38 +5585,6 @@ mod tests {
     }
 
     #[test]
-    fn test_pty_only_enabled_for_tui_rpc_or_interactive() {
-        let should_use_pty = |enable_tui: bool, enable_rpc: bool, user_interactive: bool| -> bool {
-            enable_tui || enable_rpc || user_interactive
-        };
-
-        assert!(!should_use_pty(false, false, false));
-        assert!(should_use_pty(true, false, false));
-        assert!(should_use_pty(false, true, false));
-        assert!(should_use_pty(false, false, true));
-    }
-
-    #[test]
-    fn test_user_interactive_mode_determination() {
-        // user_interactive is determined by default_mode setting, not PTY.
-        // PTY handles output streaming; user_interactive handles input forwarding.
-
-        // Autonomous mode: no user input forwarding
-        let autonomous_interactive = false;
-        assert!(
-            !autonomous_interactive,
-            "Autonomous mode should not forward user input"
-        );
-
-        // Interactive mode with TTY: forward user input
-        let interactive_with_tty = true;
-        assert!(
-            interactive_with_tty,
-            "Interactive mode with TTY should forward user input"
-        );
-    }
-
-    #[test]
     fn test_prepare_tui_iteration_seeds_max_iterations() {
         let state = Arc::new(Mutex::new(ralph_tui::TuiState::new()));
 
@@ -7092,15 +5762,28 @@ printf '%s\n' "$payload" >> "$1""#
     }
 
     #[cfg(unix)]
-    fn hook_engine_with_events(
+    fn test_hooks(
+        ctx: &LoopContext,
         events: std::collections::HashMap<HookPhaseEvent, Vec<ralph_core::HookSpec>>,
-    ) -> HookEngine {
-        let hooks_config = ralph_core::HooksConfig {
-            enabled: true,
-            events,
-            ..ralph_core::HooksConfig::default()
-        };
-        HookEngine::new(&hooks_config)
+    ) -> LoopHooks<'_> {
+        LoopHooks::new(
+            "loop-test",
+            ctx,
+            5,
+            &ralph_core::HooksConfig {
+                enabled: true,
+                events,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn task_context(active_hat: &str) -> HookPayloadContextInput {
+        HookPayloadContextInput {
+            selected_hat: Some("builder".to_string()),
+            selected_task: Some("task-123".to_string()),
+            ..active_hat_context(active_hat)
+        }
     }
 
     #[cfg(unix)]
@@ -7214,169 +5897,6 @@ printf '%s\n' "$payload" >> "$1""#
             .block_on(future)
     }
 
-    fn empty_hook_metadata() -> serde_json::Map<String, serde_json::Value> {
-        serde_json::Map::new()
-    }
-
-    fn build_loop_start_payload_input(
-        loop_id: &str,
-        ctx: &LoopContext,
-        max_iterations: u32,
-        iteration_current: u32,
-        active_hat: Option<String>,
-    ) -> HookPayloadBuilderInput {
-        super::build_loop_start_payload_input(
-            loop_id,
-            ctx,
-            max_iterations,
-            iteration_current,
-            active_hat,
-            &empty_hook_metadata(),
-        )
-    }
-
-    fn build_iteration_start_payload_input(
-        loop_id: &str,
-        ctx: &LoopContext,
-        max_iterations: u32,
-        iteration_current: u32,
-        active_hat: Option<String>,
-        selected_hat: Option<String>,
-        selected_task: Option<String>,
-    ) -> HookPayloadBuilderInput {
-        super::build_iteration_start_payload_input(
-            loop_id,
-            ctx,
-            max_iterations,
-            iteration_current,
-            active_hat,
-            selected_hat,
-            selected_task,
-            &empty_hook_metadata(),
-        )
-    }
-
-    fn build_plan_created_payload_input(
-        loop_id: &str,
-        ctx: &LoopContext,
-        max_iterations: u32,
-        iteration_current: u32,
-        active_hat: Option<String>,
-        selected_hat: Option<String>,
-        selected_task: Option<String>,
-    ) -> HookPayloadBuilderInput {
-        super::build_plan_created_payload_input(
-            loop_id,
-            ctx,
-            max_iterations,
-            iteration_current,
-            active_hat,
-            selected_hat,
-            selected_task,
-            &empty_hook_metadata(),
-        )
-    }
-
-    fn build_human_interact_payload_input(
-        loop_id: &str,
-        ctx: &LoopContext,
-        max_iterations: u32,
-        iteration_current: u32,
-        active_hat: Option<String>,
-        selected_hat: Option<String>,
-        selected_task: Option<String>,
-        human_interact: Option<serde_json::Value>,
-    ) -> HookPayloadBuilderInput {
-        super::build_human_interact_payload_input(
-            loop_id,
-            ctx,
-            max_iterations,
-            iteration_current,
-            active_hat,
-            selected_hat,
-            selected_task,
-            human_interact,
-            &empty_hook_metadata(),
-        )
-    }
-
-    fn build_loop_termination_payload_input(
-        loop_id: &str,
-        ctx: &LoopContext,
-        max_iterations: u32,
-        iteration_current: u32,
-        active_hat: Option<String>,
-        selected_hat: Option<String>,
-        selected_task: Option<String>,
-        termination_reason: &TerminationReason,
-    ) -> HookPayloadBuilderInput {
-        super::build_loop_termination_payload_input(
-            loop_id,
-            ctx,
-            max_iterations,
-            iteration_current,
-            active_hat,
-            selected_hat,
-            selected_task,
-            termination_reason,
-            &empty_hook_metadata(),
-        )
-    }
-
-    async fn dispatch_pre_loop_termination_hooks(
-        event_loop: &EventLoop,
-        hooks_dispatch_enabled: bool,
-        loop_id: &str,
-        hook_engine: &HookEngine,
-        hook_executor: &HookExecutor,
-        suspend_state_store: &SuspendStateStore,
-        ctx: &LoopContext,
-        max_iterations: u32,
-        reason: TerminationReason,
-    ) -> Result<TerminationReason> {
-        let mut accumulated_hook_metadata = serde_json::Map::new();
-        super::dispatch_pre_loop_termination_hooks(
-            event_loop,
-            hooks_dispatch_enabled,
-            loop_id,
-            hook_engine,
-            hook_executor,
-            suspend_state_store,
-            ctx,
-            max_iterations,
-            &mut accumulated_hook_metadata,
-            reason,
-        )
-        .await
-    }
-
-    async fn dispatch_post_loop_termination_hooks(
-        event_loop: &EventLoop,
-        hooks_dispatch_enabled: bool,
-        loop_id: &str,
-        hook_engine: &HookEngine,
-        hook_executor: &HookExecutor,
-        suspend_state_store: &SuspendStateStore,
-        ctx: &LoopContext,
-        max_iterations: u32,
-        reason: TerminationReason,
-    ) -> Result<TerminationReason> {
-        let mut accumulated_hook_metadata = serde_json::Map::new();
-        super::dispatch_post_loop_termination_hooks(
-            event_loop,
-            hooks_dispatch_enabled,
-            loop_id,
-            hook_engine,
-            hook_executor,
-            suspend_state_store,
-            ctx,
-            max_iterations,
-            &mut accumulated_hook_metadata,
-            reason,
-        )
-        .await
-    }
-
     #[cfg(unix)]
     #[test]
     fn test_dispatch_phase_event_hooks_routes_by_phase_and_preserves_order() {
@@ -7396,27 +5916,15 @@ printf '%s\n' "$payload" >> "$1""#
             vec![recording_hook("post-loop-only", &log_path)],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
 
-        dispatch_phase_event_hooks(
+        hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreIterationStart,
-            build_iteration_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                1,
-                Some("ralph".to_string()),
-                Some("builder".to_string()),
-                Some("task-123".to_string()),
-            ),
+            1,
+            task_context("ralph"),
         );
 
         assert_eq!(
@@ -7427,14 +5935,11 @@ printf '%s\n' "$payload" >> "$1""#
             ]
         );
 
-        dispatch_phase_event_hooks(
+        hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PostLoopStart,
-            build_loop_start_payload_input("loop-test", &loop_ctx, 5, 1, Some("ralph".to_string())),
+            1,
+            active_hat_context("ralph"),
         );
 
         assert_eq!(
@@ -7475,28 +5980,19 @@ printf '%s\n' "$payload" >> "$1""#
             )],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
-        let mut accumulated_hook_metadata = serde_json::Map::new();
-        accumulated_hook_metadata.insert("upstream".to_string(), serde_json::json!("preserved"));
+        let mut hooks = test_hooks(&loop_ctx, events);
+        hooks
+            .metadata
+            .insert("upstream".to_string(), serde_json::json!("preserved"));
 
-        let pre_outcomes = dispatch_phase_event_hooks(
+        let metadata_before_merge = hooks.metadata.clone();
+        let pre_outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreLoopStart,
-            super::build_loop_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                0,
-                Some("planner".to_string()),
-                &accumulated_hook_metadata,
-            ),
+            0,
+            active_hat_context("planner"),
         );
 
         assert_eq!(pre_outcomes.len(), 1);
@@ -7507,32 +6003,13 @@ printf '%s\n' "$payload" >> "$1""#
             HookMutationParseOutcome::Disabled
         );
 
-        let metadata_before_merge = accumulated_hook_metadata.clone();
-        merge_accumulated_hook_metadata_from_outcomes(
-            &mut accumulated_hook_metadata,
-            &pre_outcomes,
-        );
-        assert_eq!(accumulated_hook_metadata, metadata_before_merge);
+        assert_eq!(hooks.metadata, metadata_before_merge);
 
-        let post_outcomes = dispatch_phase_event_hooks(
+        hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PostLoopStart,
-            super::build_loop_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                0,
-                Some("planner".to_string()),
-                &accumulated_hook_metadata,
-            ),
-        );
-        merge_accumulated_hook_metadata_from_outcomes(
-            &mut accumulated_hook_metadata,
-            &post_outcomes,
+            0,
+            active_hat_context("planner"),
         );
 
         let payloads = read_hook_payload_log(&payload_log_path);
@@ -7575,40 +6052,26 @@ printf '%s\n' "$payload" >> "$1""#
             )],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
-        let mut accumulated_hook_metadata = serde_json::Map::new();
-        accumulated_hook_metadata.insert("upstream".to_string(), serde_json::json!("preserved"));
+        let mut hooks = test_hooks(&loop_ctx, events);
+        hooks
+            .metadata
+            .insert("upstream".to_string(), serde_json::json!("preserved"));
 
-        let pre_outcomes = dispatch_phase_event_hooks(
+        let pre_outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreLoopStart,
-            super::build_loop_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                0,
-                Some("planner".to_string()),
-                &accumulated_hook_metadata,
-            ),
+            0,
+            active_hat_context("planner"),
         );
         assert!(matches!(
             pre_outcomes[0].mutation_parse_outcome,
             HookMutationParseOutcome::Parsed { .. }
         ));
 
-        merge_accumulated_hook_metadata_from_outcomes(
-            &mut accumulated_hook_metadata,
-            &pre_outcomes,
-        );
         assert_eq!(
-            serde_json::Value::Object(accumulated_hook_metadata.clone()),
+            serde_json::Value::Object(hooks.metadata.clone()),
             serde_json::json!({
                 "upstream": "preserved",
                 "hook_metadata": {
@@ -7620,25 +6083,11 @@ printf '%s\n' "$payload" >> "$1""#
             })
         );
 
-        let post_outcomes = dispatch_phase_event_hooks(
+        hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PostLoopStart,
-            super::build_loop_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                0,
-                Some("planner".to_string()),
-                &accumulated_hook_metadata,
-            ),
-        );
-        merge_accumulated_hook_metadata_from_outcomes(
-            &mut accumulated_hook_metadata,
-            &post_outcomes,
+            0,
+            active_hat_context("planner"),
         );
 
         let payloads = read_hook_payload_log(&payload_log_path);
@@ -7694,56 +6143,37 @@ printf '%s\n' "$payload" >> "$1""#
             vec![recording_hook("should-not-run", &log_path)],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let empty_engine = hook_engine_with_events(std::collections::HashMap::new());
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
-
-        let disabled_outcomes = dispatch_phase_event_hooks(
-            &event_loop,
-            false,
+        let mut disabled_hooks = LoopHooks::new(
             "loop-test",
-            &hook_engine,
-            &hook_executor,
+            &loop_ctx,
+            5,
+            &ralph_core::HooksConfig {
+                enabled: false,
+                events: events.clone(),
+                ..Default::default()
+            },
+        );
+        let disabled_outcomes = disabled_hooks.run(
+            &event_loop,
             HookPhaseEvent::PreIterationStart,
-            build_iteration_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                1,
-                Some("ralph".to_string()),
-                Some("builder".to_string()),
-                Some("task-123".to_string()),
-            ),
+            1,
+            task_context("ralph"),
         );
 
-        let empty_outcomes = dispatch_phase_event_hooks(
+        let empty_outcomes = test_hooks(&loop_ctx, std::collections::HashMap::new()).run(
             &event_loop,
-            true,
-            "loop-test",
-            &empty_engine,
-            &hook_executor,
             HookPhaseEvent::PreIterationStart,
-            build_iteration_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                1,
-                Some("ralph".to_string()),
-                Some("builder".to_string()),
-                Some("task-123".to_string()),
-            ),
+            1,
+            task_context("ralph"),
         );
 
-        let mismatched_phase_outcomes = dispatch_phase_event_hooks(
+        let mismatched_phase_outcomes = test_hooks(&loop_ctx, events).run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PostLoopStart,
-            build_loop_start_payload_input("loop-test", &loop_ctx, 5, 1, Some("ralph".to_string())),
+            1,
+            active_hat_context("ralph"),
         );
 
         assert!(
@@ -7789,19 +6219,15 @@ printf '%s\n' "$payload" >> "$1""#
             ],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
 
-        let outcomes = dispatch_phase_event_hooks(
+        let outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreLoopStart,
-            build_loop_start_payload_input("loop-test", &loop_ctx, 5, 1, Some("ralph".to_string())),
+            1,
+            active_hat_context("ralph"),
         );
 
         assert_eq!(outcomes.len(), 3);
@@ -7853,19 +6279,15 @@ printf '%s\n' "$payload" >> "$1""#
             ],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
 
-        let outcomes = dispatch_phase_event_hooks(
+        let outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreLoopStart,
-            build_loop_start_payload_input("loop-test", &loop_ctx, 5, 1, Some("ralph".to_string())),
+            1,
+            active_hat_context("ralph"),
         );
 
         assert_eq!(outcomes.len(), 2);
@@ -7914,19 +6336,15 @@ printf '%s\n' "$payload" >> "$1""#
         let mut events = std::collections::HashMap::new();
         events.insert(HookPhaseEvent::PreLoopStart, vec![warn_hook]);
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
 
-        let outcomes = dispatch_phase_event_hooks(
+        let outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreLoopStart,
-            build_loop_start_payload_input("loop-test", &loop_ctx, 5, 1, Some("ralph".to_string())),
+            1,
+            active_hat_context("ralph"),
         );
 
         assert_eq!(outcomes.len(), 1);
@@ -7940,7 +6358,7 @@ printf '%s\n' "$payload" >> "$1""#
             Some(HookDispatchFailure::InvalidMutationOutput { message })
             if message.contains("not valid JSON")
         ));
-        assert!(fail_if_blocking_loop_start_outcomes(&outcomes).is_ok());
+        assert!(fail_if_blocking(&outcomes).is_ok());
     }
 
     #[cfg(unix)]
@@ -7963,19 +6381,15 @@ printf '%s\n' "$payload" >> "$1""#
         let mut events = std::collections::HashMap::new();
         events.insert(HookPhaseEvent::PreLoopStart, vec![block_hook]);
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
 
-        let outcomes = dispatch_phase_event_hooks(
+        let outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreLoopStart,
-            build_loop_start_payload_input("loop-test", &loop_ctx, 5, 1, Some("ralph".to_string())),
+            1,
+            active_hat_context("ralph"),
         );
 
         assert_eq!(outcomes.len(), 1);
@@ -7986,7 +6400,7 @@ printf '%s\n' "$payload" >> "$1""#
             if message.contains("not valid JSON")
         ));
 
-        let block_error = fail_if_blocking_loop_start_outcomes(&outcomes)
+        let block_error = fail_if_blocking(&outcomes)
             .expect_err("block disposition should fail loop.start boundary");
         let block_message = block_error.to_string();
         assert!(block_message.contains("block-invalid-mutation"));
@@ -8015,19 +6429,15 @@ printf '%s\n' "$payload" >> "$1""#
         let mut events = std::collections::HashMap::new();
         events.insert(HookPhaseEvent::PreLoopStart, vec![block_hook]);
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
 
-        let outcomes = dispatch_phase_event_hooks(
+        let outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreLoopStart,
-            build_loop_start_payload_input("loop-test", &loop_ctx, 5, 1, Some("ralph".to_string())),
+            1,
+            active_hat_context("ralph"),
         );
 
         assert_eq!(outcomes.len(), 1);
@@ -8044,7 +6454,7 @@ printf '%s\n' "$payload" >> "$1""#
             HookMutationParseOutcome::Invalid(_)
         ));
 
-        let block_error = fail_if_blocking_loop_start_outcomes(&outcomes)
+        let block_error = fail_if_blocking(&outcomes)
             .expect_err("block disposition should fail loop.start boundary");
         let block_message = block_error.to_string();
         assert!(block_message.contains("hook exited with code 23"));
@@ -8070,28 +6480,16 @@ printf '%s\n' "$payload" >> "$1""#
         let mut events = std::collections::HashMap::new();
         events.insert(HookPhaseEvent::PreIterationStart, vec![suspend_hook]);
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
         let suspend_state_store = SuspendStateStore::new(temp_dir.path());
 
-        let outcomes = dispatch_phase_event_hooks(
+        let outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreIterationStart,
-            build_iteration_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                1,
-                Some("planner".to_string()),
-                None,
-                None,
-            ),
+            1,
+            active_hat_context("planner"),
         );
 
         assert_eq!(outcomes.len(), 1);
@@ -8101,7 +6499,7 @@ printf '%s\n' "$payload" >> "$1""#
             Some(HookDispatchFailure::InvalidMutationOutput { message })
             if message.contains("not valid JSON")
         ));
-        assert!(fail_if_blocking_iteration_start_outcomes(&outcomes).is_ok());
+        assert!(fail_if_blocking(&outcomes).is_ok());
 
         let resume_store = suspend_state_store.clone();
         let resume_handle = std::thread::spawn(move || {
@@ -8174,19 +6572,15 @@ printf '%s\n' "$payload" >> "$1""#
             )],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
 
-        let pre_loop_start_outcomes = dispatch_phase_event_hooks(
+        let pre_loop_start_outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreLoopStart,
-            build_loop_start_payload_input("loop-test", &loop_ctx, 5, 0, None),
+            0,
+            HookPayloadContextInput::default(),
         );
 
         assert_eq!(pre_loop_start_outcomes.len(), 1);
@@ -8202,24 +6596,15 @@ printf '%s\n' "$payload" >> "$1""#
             })
         );
         assert!(
-            fail_if_blocking_loop_start_outcomes(&pre_loop_start_outcomes).is_ok(),
+            fail_if_blocking(&pre_loop_start_outcomes).is_ok(),
             "warn disposition should continue across loop.start boundary"
         );
 
-        let post_loop_start_outcomes = dispatch_phase_event_hooks(
+        let post_loop_start_outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PostLoopStart,
-            build_loop_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                0,
-                Some("planner".to_string()),
-            ),
+            0,
+            active_hat_context("planner"),
         );
 
         assert_eq!(post_loop_start_outcomes.len(), 1);
@@ -8227,7 +6612,7 @@ printf '%s\n' "$payload" >> "$1""#
             post_loop_start_outcomes[0].disposition,
             HookDisposition::Block
         );
-        let post_loop_start_error = fail_if_blocking_loop_start_outcomes(&post_loop_start_outcomes)
+        let post_loop_start_error = fail_if_blocking(&post_loop_start_outcomes)
             .expect_err("block disposition should abort loop.start boundary");
         let post_loop_start_message = post_loop_start_error.to_string();
         assert!(post_loop_start_message.contains("block-post-loop-start"));
@@ -8258,27 +6643,15 @@ printf '%s\n' "$payload" >> "$1""#
             )],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
 
-        let pre_iteration_start_outcomes = dispatch_phase_event_hooks(
+        let pre_iteration_start_outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreIterationStart,
-            build_iteration_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                1,
-                Some("planner".to_string()),
-                None,
-                None,
-            ),
+            1,
+            active_hat_context("planner"),
         );
 
         assert_eq!(pre_iteration_start_outcomes.len(), 1);
@@ -8294,26 +6667,15 @@ printf '%s\n' "$payload" >> "$1""#
             })
         );
         assert!(
-            fail_if_blocking_iteration_start_outcomes(&pre_iteration_start_outcomes).is_ok(),
+            fail_if_blocking(&pre_iteration_start_outcomes).is_ok(),
             "warn disposition should continue across iteration.start boundary"
         );
 
-        let post_iteration_start_outcomes = dispatch_phase_event_hooks(
+        let post_iteration_start_outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PostIterationStart,
-            build_iteration_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                1,
-                Some("planner".to_string()),
-                Some("builder".to_string()),
-                Some("task-123".to_string()),
-            ),
+            1,
+            task_context("planner"),
         );
 
         assert_eq!(post_iteration_start_outcomes.len(), 1);
@@ -8321,9 +6683,8 @@ printf '%s\n' "$payload" >> "$1""#
             post_iteration_start_outcomes[0].disposition,
             HookDisposition::Block
         );
-        let post_iteration_start_error =
-            fail_if_blocking_iteration_start_outcomes(&post_iteration_start_outcomes)
-                .expect_err("block disposition should abort iteration.start boundary");
+        let post_iteration_start_error = fail_if_blocking(&post_iteration_start_outcomes)
+            .expect_err("block disposition should abort iteration.start boundary");
         let post_iteration_start_message = post_iteration_start_error.to_string();
         assert!(post_iteration_start_message.contains("block-post-iteration-start"));
         assert!(post_iteration_start_message.contains("post.iteration.start"));
@@ -8363,8 +6724,7 @@ printf '%s\n' "$payload" >> "$1""#
             HookPhaseEvent::PostPlanCreated,
             vec![payload_recording_hook("post-plan-created", &log_path)],
         );
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
+        let mut hooks = test_hooks(&loop_ctx, events);
 
         assert!(
             !event_loop
@@ -8400,24 +6760,13 @@ printf '%s\n' "$payload" >> "$1""#
             "plan.* batches should trigger pre.plan.created"
         );
 
-        let pre_outcomes = dispatch_phase_event_hooks(
+        let pre_outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PrePlanCreated,
-            build_plan_created_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                event_loop.state().iteration,
-                Some("planner".to_string()),
-                Some("planner".to_string()),
-                None,
-            ),
+            event_loop.state().iteration,
+            selected_hat_context("planner"),
         );
-        assert!(fail_if_blocking_plan_created_outcomes(&pre_outcomes).is_ok());
+        assert!(fail_if_blocking(&pre_outcomes).is_ok());
 
         let processed_plan = event_loop
             .process_events_from_jsonl()
@@ -8428,24 +6777,13 @@ printf '%s\n' "$payload" >> "$1""#
             "plan.* batches should trigger post.plan.created"
         );
 
-        let post_outcomes = dispatch_phase_event_hooks(
+        let post_outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PostPlanCreated,
-            build_plan_created_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                event_loop.state().iteration,
-                Some("planner".to_string()),
-                Some("planner".to_string()),
-                None,
-            ),
+            event_loop.state().iteration,
+            selected_hat_context("planner"),
         );
-        assert!(fail_if_blocking_plan_created_outcomes(&post_outcomes).is_ok());
+        assert!(fail_if_blocking(&post_outcomes).is_ok());
 
         let payloads = read_hook_payload_log(&log_path);
         let observed_phases: Vec<&str> = payloads
@@ -8497,8 +6835,7 @@ printf '%s\n' "$payload" >> "$1""#
             HookPhaseEvent::PostHumanInteract,
             vec![payload_recording_hook("post-human-interact", &log_path)],
         );
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
+        let mut hooks = test_hooks(&loop_ctx, events);
 
         let pending_context = event_loop
             .pending_human_interact_context_in_jsonl()
@@ -8513,25 +6850,16 @@ printf '%s\n' "$payload" >> "$1""#
             "pre human.interact context should not include an outcome"
         );
 
-        let pre_outcomes = dispatch_phase_event_hooks(
+        let pre_outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreHumanInteract,
-            build_human_interact_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                event_loop.state().iteration,
-                Some("planner".to_string()),
-                Some("planner".to_string()),
-                None,
-                Some(pending_context),
-            ),
+            event_loop.state().iteration,
+            HookPayloadContextInput {
+                human_interact: Some(pending_context),
+                ..selected_hat_context("planner")
+            },
         );
-        assert!(fail_if_blocking_human_interact_outcomes(&pre_outcomes).is_ok());
+        assert!(fail_if_blocking(&pre_outcomes).is_ok());
 
         let processed = event_loop
             .process_events_from_jsonl()
@@ -8548,25 +6876,16 @@ printf '%s\n' "$payload" >> "$1""#
             serde_json::json!("no_robot_service")
         );
 
-        let post_outcomes = dispatch_phase_event_hooks(
+        let post_outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PostHumanInteract,
-            build_human_interact_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                event_loop.state().iteration,
-                Some("planner".to_string()),
-                Some("planner".to_string()),
-                None,
-                Some(post_context),
-            ),
+            event_loop.state().iteration,
+            HookPayloadContextInput {
+                human_interact: Some(post_context),
+                ..selected_hat_context("planner")
+            },
         );
-        assert!(fail_if_blocking_human_interact_outcomes(&post_outcomes).is_ok());
+        assert!(fail_if_blocking(&post_outcomes).is_ok());
 
         let payloads = read_hook_payload_log(&log_path);
         assert_eq!(payloads.len(), 2);
@@ -8623,63 +6942,22 @@ printf '%s\n' "$payload" >> "$1""#
             vec![payload_recording_hook("post-loop-error", &log_path)],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
-        let suspend_state_store = SuspendStateStore::new(temp_dir.path());
-
-        let completed_reason = block_on_test_future(dispatch_pre_loop_termination_hooks(
-            &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
-            &suspend_state_store,
-            &loop_ctx,
-            5,
+        let mut hooks = test_hooks(&loop_ctx, events);
+        for reason in [
             TerminationReason::CompletionPromise,
-        ))
-        .expect("pre.loop.complete dispatch should succeed");
-        let completed_reason = block_on_test_future(dispatch_post_loop_termination_hooks(
-            &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
-            &suspend_state_store,
-            &loop_ctx,
-            5,
-            completed_reason,
-        ))
-        .expect("post.loop.complete dispatch should succeed");
-        assert_eq!(completed_reason, TerminationReason::CompletionPromise);
-
-        let error_reason = block_on_test_future(dispatch_pre_loop_termination_hooks(
-            &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
-            &suspend_state_store,
-            &loop_ctx,
-            5,
             TerminationReason::MaxRuntime,
-        ))
-        .expect("pre.loop.error dispatch should succeed");
-        let error_reason = block_on_test_future(dispatch_post_loop_termination_hooks(
-            &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
-            &suspend_state_store,
-            &loop_ctx,
-            5,
-            error_reason,
-        ))
-        .expect("post.loop.error dispatch should succeed");
-        assert_eq!(error_reason, TerminationReason::MaxRuntime);
+        ] {
+            let (pre, post) = loop_termination_phase_events(&reason);
+            let before =
+                block_on_test_future(hooks.dispatch_termination(&event_loop, pre, reason.clone()))
+                    .expect("pre-termination dispatch should succeed");
+            assert_eq!(before, reason);
+            let after = block_on_test_future(hooks.dispatch_termination(&event_loop, post, before))
+                .expect("post-termination dispatch should succeed");
+            assert_eq!(after, reason);
+        }
 
         let payloads = read_hook_payload_log(&log_path);
         let phases: Vec<&str> = payloads
@@ -8729,27 +7007,15 @@ printf '%s\n' "$payload" >> "$1""#
             )],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
 
-        let pre_iteration_start_outcomes = dispatch_phase_event_hooks(
+        let pre_iteration_start_outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreIterationStart,
-            build_iteration_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                1,
-                Some("planner".to_string()),
-                None,
-                None,
-            ),
+            1,
+            active_hat_context("planner"),
         );
 
         assert_eq!(pre_iteration_start_outcomes.len(), 1);
@@ -8765,7 +7031,7 @@ printf '%s\n' "$payload" >> "$1""#
             })
         );
         assert!(
-            fail_if_blocking_iteration_start_outcomes(&pre_iteration_start_outcomes).is_ok(),
+            fail_if_blocking(&pre_iteration_start_outcomes).is_ok(),
             "suspend disposition should not block iteration.start boundary"
         );
 
@@ -8860,27 +7126,15 @@ exit 0"#
             )],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop_with_diagnostics(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
 
-        let outcomes = dispatch_phase_event_hooks(
+        let outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreIterationStart,
-            build_iteration_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                1,
-                Some("planner".to_string()),
-                None,
-                None,
-            ),
+            1,
+            active_hat_context("planner"),
         );
 
         assert_eq!(outcomes.len(), 1);
@@ -8954,27 +7208,15 @@ exit 51"#
             )],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
 
-        let outcomes = dispatch_phase_event_hooks(
+        let outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PostIterationStart,
-            build_iteration_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                1,
-                Some("planner".to_string()),
-                Some("builder".to_string()),
-                Some("task-123".to_string()),
-            ),
+            1,
+            task_context("planner"),
         );
 
         assert_eq!(outcomes.len(), 1);
@@ -9034,19 +7276,15 @@ exit 61"#
             )],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
 
-        let outcomes = dispatch_phase_event_hooks(
+        let outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreLoopStart,
-            build_loop_start_payload_input("loop-test", &loop_ctx, 5, 1, Some("ralph".to_string())),
+            1,
+            active_hat_context("ralph"),
         );
 
         let attempts = std::fs::read_to_string(&attempts_path).expect("read attempts");
@@ -9102,10 +7340,9 @@ exit 0"#
             )],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop_with_diagnostics(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
         let suspend_state_store = SuspendStateStore::new(temp_dir.path());
 
         let resume_store = suspend_state_store.clone();
@@ -9124,22 +7361,11 @@ exit 0"#
                 .expect("write resume signal");
         });
 
-        let outcomes = dispatch_phase_event_hooks(
+        let outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreIterationStart,
-            build_iteration_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                1,
-                Some("planner".to_string()),
-                None,
-                None,
-            ),
+            1,
+            active_hat_context("planner"),
         );
 
         resume_handle
@@ -9228,10 +7454,9 @@ exit 72"#
             )],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
         let suspend_state_store = SuspendStateStore::new(temp_dir.path());
 
         let resume_store = suspend_state_store.clone();
@@ -9250,22 +7475,11 @@ exit 72"#
                 .expect("write resume signal");
         });
 
-        let outcomes = dispatch_phase_event_hooks(
+        let outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PostIterationStart,
-            build_iteration_start_payload_input(
-                "loop-test",
-                &loop_ctx,
-                5,
-                1,
-                Some("planner".to_string()),
-                Some("builder".to_string()),
-                Some("task-123".to_string()),
-            ),
+            1,
+            task_context("planner"),
         );
 
         resume_handle
@@ -9338,20 +7552,16 @@ exit 73"#
             )],
         );
 
-        let hook_engine = hook_engine_with_events(events);
-        let hook_executor = HookExecutor::new();
         let event_loop = dispatch_test_event_loop(temp_dir.path());
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
+        let mut hooks = test_hooks(&loop_ctx, events);
         let suspend_state_store = SuspendStateStore::new(temp_dir.path());
 
-        let outcomes = dispatch_phase_event_hooks(
+        let outcomes = hooks.run(
             &event_loop,
-            true,
-            "loop-test",
-            &hook_engine,
-            &hook_executor,
             HookPhaseEvent::PreLoopStart,
-            build_loop_start_payload_input("loop-test", &loop_ctx, 5, 1, Some("ralph".to_string())),
+            1,
+            active_hat_context("ralph"),
         );
 
         let attempts = std::fs::read_to_string(&attempts_path).expect("read attempts");
@@ -9622,7 +7832,7 @@ exit 73"#
             },
         ];
 
-        assert!(fail_if_blocking_loop_start_outcomes(&outcomes).is_ok());
+        assert!(fail_if_blocking(&outcomes).is_ok());
     }
 
     #[test]
@@ -9640,7 +7850,7 @@ exit 73"#
             mutation_parse_outcome: HookMutationParseOutcome::Disabled,
         }];
 
-        let blocked_exit_error = fail_if_blocking_loop_start_outcomes(&blocked_exit_outcomes)
+        let blocked_exit_error = fail_if_blocking(&blocked_exit_outcomes)
             .expect_err("block disposition should fail loop.start boundary");
         let blocked_exit_message = blocked_exit_error.to_string();
         assert!(blocked_exit_message.contains("block-hook"));
@@ -9659,7 +7869,7 @@ exit 73"#
             mutation_parse_outcome: HookMutationParseOutcome::Disabled,
         }];
 
-        let blocked_exec_error = fail_if_blocking_loop_start_outcomes(&blocked_exec_outcomes)
+        let blocked_exec_error = fail_if_blocking(&blocked_exec_outcomes)
             .expect_err("block disposition should fail loop.start boundary");
         let blocked_exec_message = blocked_exec_error.to_string();
         assert!(blocked_exec_message.contains("block-exec-hook"));
@@ -9693,7 +7903,7 @@ exit 73"#
             },
         ];
 
-        assert!(fail_if_blocking_iteration_start_outcomes(&outcomes).is_ok());
+        assert!(fail_if_blocking(&outcomes).is_ok());
     }
 
     #[test]
@@ -9711,9 +7921,8 @@ exit 73"#
             mutation_parse_outcome: HookMutationParseOutcome::Disabled,
         }];
 
-        let blocked_timeout_error =
-            fail_if_blocking_iteration_start_outcomes(&blocked_timeout_outcomes)
-                .expect_err("block disposition should fail iteration.start boundary");
+        let blocked_timeout_error = fail_if_blocking(&blocked_timeout_outcomes)
+            .expect_err("block disposition should fail iteration.start boundary");
         let blocked_timeout_message = blocked_timeout_error.to_string();
         assert!(blocked_timeout_message.contains("block-timeout-hook"));
         assert!(blocked_timeout_message.contains("pre.iteration.start"));
@@ -9731,7 +7940,7 @@ exit 73"#
             mutation_parse_outcome: HookMutationParseOutcome::Disabled,
         }];
 
-        let blocked_exec_error = fail_if_blocking_iteration_start_outcomes(&blocked_exec_outcomes)
+        let blocked_exec_error = fail_if_blocking(&blocked_exec_outcomes)
             .expect_err("block disposition should fail iteration.start boundary");
         let blocked_exec_message = blocked_exec_error.to_string();
         assert!(blocked_exec_message.contains("block-exec-hook"));
@@ -9765,7 +7974,7 @@ exit 73"#
             },
         ];
 
-        assert!(fail_if_blocking_human_interact_outcomes(&outcomes).is_ok());
+        assert!(fail_if_blocking(&outcomes).is_ok());
     }
 
     #[test]
@@ -9783,9 +7992,8 @@ exit 73"#
             mutation_parse_outcome: HookMutationParseOutcome::Disabled,
         }];
 
-        let blocked_timeout_error =
-            fail_if_blocking_human_interact_outcomes(&blocked_timeout_outcomes)
-                .expect_err("block disposition should fail human.interact boundary");
+        let blocked_timeout_error = fail_if_blocking(&blocked_timeout_outcomes)
+            .expect_err("block disposition should fail human.interact boundary");
         let blocked_timeout_message = blocked_timeout_error.to_string();
         assert!(blocked_timeout_message.contains("block-timeout-hook"));
         assert!(blocked_timeout_message.contains("post.human.interact"));
@@ -9803,7 +8011,7 @@ exit 73"#
             mutation_parse_outcome: HookMutationParseOutcome::Disabled,
         }];
 
-        let blocked_exec_error = fail_if_blocking_human_interact_outcomes(&blocked_exec_outcomes)
+        let blocked_exec_error = fail_if_blocking(&blocked_exec_outcomes)
             .expect_err("block disposition should fail human.interact boundary");
         let blocked_exec_message = blocked_exec_error.to_string();
         assert!(blocked_exec_message.contains("block-exec-hook"));
@@ -9859,15 +8067,18 @@ exit 73"#
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let loop_ctx = LoopContext::primary(temp_dir.path().to_path_buf());
 
-        let payload_input = build_loop_termination_payload_input(
+        let hooks = LoopHooks::new(
             "loop-test",
             &loop_ctx,
             42,
+            &ralph_core::HooksConfig::default(),
+        );
+        let payload_input = hooks.payload(
             7,
-            Some("planner".to_string()),
-            Some("builder".to_string()),
-            Some("task-123".to_string()),
-            &TerminationReason::RestartRequested,
+            termination_context(
+                &TerminationReason::RestartRequested,
+                task_context("planner"),
+            ),
         );
 
         assert_eq!(
@@ -10043,7 +8254,7 @@ exit 73"#
             },
         ];
 
-        assert!(fail_if_blocking_loop_termination_outcomes(&outcomes).is_ok());
+        assert!(fail_if_blocking(&outcomes).is_ok());
     }
 
     #[test]
@@ -10061,9 +8272,8 @@ exit 73"#
             mutation_parse_outcome: HookMutationParseOutcome::Disabled,
         }];
 
-        let blocked_timeout_error =
-            fail_if_blocking_loop_termination_outcomes(&blocked_timeout_outcomes)
-                .expect_err("block disposition should fail loop termination boundary");
+        let blocked_timeout_error = fail_if_blocking(&blocked_timeout_outcomes)
+            .expect_err("block disposition should fail loop termination boundary");
         let blocked_timeout_message = blocked_timeout_error.to_string();
         assert!(blocked_timeout_message.contains("block-timeout-hook"));
         assert!(blocked_timeout_message.contains("post.loop.error"));
@@ -10081,7 +8291,7 @@ exit 73"#
             mutation_parse_outcome: HookMutationParseOutcome::Disabled,
         }];
 
-        let blocked_exec_error = fail_if_blocking_loop_termination_outcomes(&blocked_exec_outcomes)
+        let blocked_exec_error = fail_if_blocking(&blocked_exec_outcomes)
             .expect_err("block disposition should fail loop termination boundary");
         let blocked_exec_message = blocked_exec_error.to_string();
         assert!(blocked_exec_message.contains("block-exec-hook"));
@@ -10205,88 +8415,24 @@ exit 73"#
     }
 
     #[test]
-    fn test_idle_timeout_interactive_mode_continues() {
-        // Given: interactive mode and IdleTimeout termination
-        let termination_type = ralph_adapters::TerminationType::IdleTimeout;
-        let interactive = true;
+    fn test_convert_termination_type_in_both_modes() {
+        use TerminationReason::{Interrupted, Stopped};
+        use ralph_adapters::TerminationType::{ForceKill, IdleTimeout, Natural, UserInterrupt};
 
-        // When: converting termination type
-        let result = convert_termination_type(termination_type, interactive);
-
-        // Then: should return None (allow iteration to continue)
-        assert!(
-            result.is_none(),
-            "Interactive mode idle timeout should return None to allow iteration progression"
-        );
-    }
-
-    #[test]
-    fn test_idle_timeout_autonomous_mode_stops() {
-        // Given: autonomous mode and IdleTimeout termination
-        let termination_type = ralph_adapters::TerminationType::IdleTimeout;
-        let interactive = false;
-
-        // When: converting termination type
-        let result = convert_termination_type(termination_type, interactive);
-
-        // Then: should return Some(Stopped)
-        assert_eq!(
-            result,
-            Some(TerminationReason::Stopped),
-            "Autonomous mode idle timeout should return Stopped"
-        );
-    }
-
-    #[test]
-    fn test_natural_termination_always_continues() {
-        // Given: Natural termination in any mode
-        let termination_type = ralph_adapters::TerminationType::Natural;
-
-        // When/Then: should return None regardless of mode
-        assert!(
-            convert_termination_type(termination_type.clone(), true).is_none(),
-            "Natural termination should continue in interactive mode"
-        );
-        assert!(
-            convert_termination_type(termination_type, false).is_none(),
-            "Natural termination should continue in autonomous mode"
-        );
-    }
-
-    #[test]
-    fn test_user_interrupt_always_terminates() {
-        // Given: UserInterrupt termination in any mode
-        let termination_type = ralph_adapters::TerminationType::UserInterrupt;
-
-        // When/Then: should return Interrupted regardless of mode
-        assert_eq!(
-            convert_termination_type(termination_type.clone(), true),
-            Some(TerminationReason::Interrupted),
-            "UserInterrupt should terminate in interactive mode"
-        );
-        assert_eq!(
-            convert_termination_type(termination_type, false),
-            Some(TerminationReason::Interrupted),
-            "UserInterrupt should terminate in autonomous mode"
-        );
-    }
-
-    #[test]
-    fn test_force_kill_always_terminates() {
-        // Given: ForceKill termination in any mode
-        let termination_type = ralph_adapters::TerminationType::ForceKill;
-
-        // When/Then: should return Interrupted regardless of mode
-        assert_eq!(
-            convert_termination_type(termination_type.clone(), true),
-            Some(TerminationReason::Interrupted),
-            "ForceKill should terminate in interactive mode"
-        );
-        assert_eq!(
-            convert_termination_type(termination_type, false),
-            Some(TerminationReason::Interrupted),
-            "ForceKill should terminate in autonomous mode"
-        );
+        for (termination, interactive, autonomous) in [
+            (Natural, None, None),
+            (IdleTimeout, None, Some(Stopped)),
+            (UserInterrupt, Some(Interrupted), Some(Interrupted)),
+            (ForceKill, Some(Interrupted), Some(Interrupted)),
+        ] {
+            for (mode, expected) in [(true, interactive), (false, autonomous)] {
+                assert_eq!(
+                    convert_termination_type(termination.clone(), mode),
+                    expected,
+                    "{termination:?}, interactive={mode}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -10361,6 +8507,21 @@ hats:
     }
 
     #[test]
+    fn test_normalize_cli_output_for_parsing_extracts_agy_text() {
+        let raw = concat!(
+            "{\"event\":\"init\",\"conversation_id\":\"c1\"}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"First line\\n\"}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"LOOP_COMPLETE\\n\"}}\n",
+            "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"First line\\nLOOP_COMPLETE\\n\"}}\n"
+        );
+
+        assert_eq!(
+            normalize_cli_output_for_parsing(BackendOutputFormat::AgyStreamJson, raw),
+            "First line\nLOOP_COMPLETE\n"
+        );
+    }
+
+    #[test]
     fn test_wave_worker_execution_mode_supports_all_backend_formats() {
         assert_eq!(
             wave_worker_execution_mode(BackendOutputFormat::Text),
@@ -10380,6 +8541,10 @@ hats:
         );
         assert_eq!(
             wave_worker_execution_mode(BackendOutputFormat::CopilotStreamJson),
+            WaveWorkerExecutionMode::Pty
+        );
+        assert_eq!(
+            wave_worker_execution_mode(BackendOutputFormat::AgyStreamJson),
             WaveWorkerExecutionMode::Pty
         );
         assert_eq!(
@@ -10421,6 +8586,18 @@ hats:
                 BackendOutputFormat::Text,
                 WaveWorkerExecutionMode::Pty,
                 "execution-mode:named:kiro",
+            ),
+            (
+                "agy",
+                BackendOutputFormat::AgyStreamJson,
+                WaveWorkerExecutionMode::Pty,
+                "execution-mode:named:agy",
+            ),
+            (
+                "antigravity",
+                BackendOutputFormat::AgyStreamJson,
+                WaveWorkerExecutionMode::Pty,
+                "execution-mode:named:antigravity",
             ),
             (
                 "gemini",
@@ -10640,28 +8817,30 @@ hats:
         publishes: Vec<String>,
         timeout_secs: u32,
     ) -> ralph_core::DetectedWave {
-        make_test_wave_with_timeout_and_payload(
-            publishes,
-            timeout_secs,
-            "ROLE: Validate this backend".to_string(),
-        )
+        make_test_wave_with_payloads(publishes, timeout_secs, &["ROLE: Validate this backend"])
     }
 
+    /// Each payload gets one worker. Using multiple entries exercises wave
+    /// aggregation (N results merged into one `CompletedWave`).
     #[cfg(unix)]
-    fn make_test_wave_with_timeout_and_payload(
+    fn make_test_wave_with_payloads(
         publishes: Vec<String>,
         timeout_secs: u32,
-        payload: String,
+        payloads: &[&str],
     ) -> ralph_core::DetectedWave {
-        let event = ralph_core::Event {
-            topic: "review.perspective".to_string(),
-            payload: Some(payload),
-            ts: "2026-01-01T00:00:00Z".to_string(),
-            wave_id: Some("w-test".to_string()),
-            wave_index: Some(0),
-            wave_total: Some(1),
-        };
-
+        let total = payloads.len() as u32;
+        let events = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, payload)| ralph_core::Event {
+                topic: "review.perspective".to_string(),
+                payload: Some(payload.to_string()),
+                ts: "2026-01-01T00:00:00Z".to_string(),
+                wave_id: Some("w-test".to_string()),
+                wave_index: Some(i as u32),
+                wave_total: Some(total),
+            })
+            .collect();
         ralph_core::DetectedWave {
             wave_id: "w-test".to_string(),
             target_hat: "reviewer".into(),
@@ -10685,9 +8864,56 @@ hats:
                 scratchpad: None,
                 run: None,
             },
-            events: vec![event],
-            total: 1,
+            events,
+            total,
         }
+    }
+
+    #[cfg(unix)]
+    fn prepend_backend_path(backend: &mut CliBackend, bin_dir: &Path) {
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let path_value = if existing_path.is_empty() {
+            bin_dir.display().to_string()
+        } else {
+            format!("{}:{}", bin_dir.display(), existing_path)
+        };
+        backend.env_vars.push(("PATH".to_string(), path_value));
+    }
+
+    #[cfg(unix)]
+    fn fake_named_backend(root: &Path, name: &str, body: &str) -> CliBackend {
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        let mut backend = CliBackend::from_name(name).expect("named backend");
+        let executable = Path::new(&backend.command)
+            .file_name()
+            .and_then(|file| file.to_str())
+            .unwrap_or(&backend.command);
+        write_fake_executable(&bin_dir, executable, body);
+        prepend_backend_path(&mut backend, &bin_dir);
+        backend
+    }
+
+    #[cfg(unix)]
+    async fn execute_test_wave(
+        root: &Path,
+        wave: &ralph_core::DetectedWave,
+        backend: &CliBackend,
+    ) -> ralph_core::CompletedWave {
+        execute_wave(
+            wave,
+            backend,
+            &ralph_core::CliConfig::default(),
+            wave_per_worker_secs(wave),
+            None,
+            &root.join("events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("wave execution")
     }
 
     #[cfg(unix)]
@@ -10731,62 +8957,16 @@ hats:
                 .collect(),
         };
 
-        let events_file = temp_dir.path().join("events.jsonl");
         let wave = make_test_wave_with_timeout(vec!["review.done".to_string()], timeout_secs);
-        execute_wave(
-            &wave,
-            &backend,
-            &ralph_core::CliConfig::default(),
-            wave_per_worker_secs(&wave),
-            None,
-            &events_file,
-            false,
-            false,
-            None,
-            None,
-        )
-        .await
-        .expect("wave execution")
+        execute_test_wave(temp_dir.path(), &wave, &backend).await
     }
 
     #[cfg(unix)]
     async fn run_wave_for_named_backend(name: &str, body: &str) -> ralph_core::CompletedWave {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let bin_dir = temp_dir.path().join("bin");
-        std::fs::create_dir_all(&bin_dir).expect("bin dir");
-
-        let mut backend = CliBackend::from_name(name).expect("named backend");
-        let executable_name = Path::new(&backend.command)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(backend.command.as_str())
-            .to_string();
-        write_fake_executable(&bin_dir, &executable_name, body);
-
-        let existing_path = std::env::var("PATH").unwrap_or_default();
-        let path_value = if existing_path.is_empty() {
-            bin_dir.display().to_string()
-        } else {
-            format!("{}:{}", bin_dir.display(), existing_path)
-        };
-        backend.env_vars.push(("PATH".to_string(), path_value));
-
-        let events_file = temp_dir.path().join("events.jsonl");
+        let backend = fake_named_backend(temp_dir.path(), name, body);
         let wave = make_test_wave(vec!["review.done".to_string()]);
-        execute_wave(
-            &wave,
-            &backend,
-            &ralph_core::CliConfig::default(),
-            wave_per_worker_secs(&wave),
-            None,
-            &events_file,
-            false,
-            false,
-            None,
-            None,
-        )
-        .await
-        .expect("wave execution")
+        execute_test_wave(temp_dir.path(), &wave, &backend).await
     }
 
     #[cfg(unix)]
@@ -10795,6 +8975,15 @@ hats:
         args: Vec<String>,
         env: std::collections::BTreeMap<String, String>,
         prompt: String,
+    }
+
+    #[cfg(unix)]
+    fn read_wave_capture<T: serde::de::DeserializeOwned>(root: &Path, kind: &str) -> T {
+        let path = root.join("wave-w-test-0.jsonl.capture");
+        let data = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("read captured {kind}: {error:?}"));
+        serde_json::from_str(&data)
+            .unwrap_or_else(|error| panic!("parse captured {kind}: {error:?}"))
     }
 
     #[cfg(unix)]
@@ -10817,55 +9006,15 @@ hats:
         task_payload: &str,
     ) -> (ralph_core::CompletedWave, CapturedWaveInvocation) {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let bin_dir = temp_dir.path().join("bin");
-        std::fs::create_dir_all(&bin_dir).expect("bin dir");
-
-        let worker_capture_path = temp_dir.path().join("wave-w-test-0.jsonl.capture");
-        let mut backend = CliBackend::from_name(name).expect("named backend");
-        let executable_name = Path::new(&backend.command)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(backend.command.as_str())
-            .to_string();
-        write_fake_executable(
-            &bin_dir,
-            &executable_name,
+        let backend = fake_named_backend(
+            temp_dir.path(),
+            name,
             &invocation_capture_backend_body(payload),
         );
-
-        let existing_path = std::env::var("PATH").unwrap_or_default();
-        let path_value = if existing_path.is_empty() {
-            bin_dir.display().to_string()
-        } else {
-            format!("{}:{}", bin_dir.display(), existing_path)
-        };
-        backend.env_vars.push(("PATH".to_string(), path_value));
-
-        let events_file = temp_dir.path().join("events.jsonl");
-        let wave = make_test_wave_with_timeout_and_payload(
-            vec!["review.done".to_string()],
-            30,
-            task_payload.to_string(),
-        );
-        let completed = execute_wave(
-            &wave,
-            &backend,
-            &ralph_core::CliConfig::default(),
-            wave_per_worker_secs(&wave),
-            None,
-            &events_file,
-            false,
-            false,
-            None,
-            None,
-        )
-        .await
-        .expect("wave execution");
-        let captured: CapturedWaveInvocation = serde_json::from_str(
-            &std::fs::read_to_string(&worker_capture_path).expect("read captured invocation"),
-        )
-        .expect("parse captured invocation");
-        (completed, captured)
+        let wave =
+            make_test_wave_with_payloads(vec!["review.done".to_string()], 30, &[task_payload]);
+        let completed = execute_test_wave(temp_dir.path(), &wave, &backend).await;
+        (completed, read_wave_capture(temp_dir.path(), "invocation"))
     }
 
     #[cfg(unix)]
@@ -10884,13 +9033,7 @@ hats:
             .expect("fake PATH backend bin lock")
             .clone()
         {
-            let existing_path = std::env::var("PATH").unwrap_or_default();
-            let path_value = if existing_path.is_empty() {
-                bin_dir.display().to_string()
-            } else {
-                format!("{}:{}", bin_dir.display(), existing_path)
-            };
-            backend.env_vars.push(("PATH".to_string(), path_value));
+            prepend_backend_path(&mut backend, &bin_dir);
         }
 
         backend
@@ -10903,25 +9046,11 @@ hats:
         global_backend: CliBackend,
     ) -> ralph_core::CompletedWave {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let events_file = temp_dir.path().join("events.jsonl");
         let mut wave = make_test_wave(vec!["review.done".to_string()]);
         wave.hat_config.backend = Some(hat_backend);
         wave.hat_config.backend_args = backend_args;
 
-        execute_wave(
-            &wave,
-            &global_backend,
-            &ralph_core::CliConfig::default(),
-            wave_per_worker_secs(&wave),
-            None,
-            &events_file,
-            false,
-            false,
-            None,
-            None,
-        )
-        .await
-        .expect("wave execution")
+        execute_test_wave(temp_dir.path(), &wave, &global_backend).await
     }
 
     #[cfg(unix)]
@@ -10944,35 +9073,14 @@ hats:
         task_payload: &str,
     ) -> (ralph_core::CompletedWave, CapturedWaveInvocation) {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let worker_capture_path = temp_dir.path().join("wave-w-test-0.jsonl.capture");
-        let events_file = temp_dir.path().join("events.jsonl");
-        let mut wave = make_test_wave_with_timeout_and_payload(
-            vec!["review.done".to_string()],
-            30,
-            task_payload.to_string(),
-        );
+        let mut wave =
+            make_test_wave_with_payloads(vec!["review.done".to_string()], 30, &[task_payload]);
         wave.hat_config.backend = Some(hat_backend);
         wave.hat_config.backend_args = backend_args;
 
-        let completed = execute_wave(
-            &wave,
-            &missing_global_wave_backend(),
-            &ralph_core::CliConfig::default(),
-            wave_per_worker_secs(&wave),
-            None,
-            &events_file,
-            false,
-            false,
-            None,
-            None,
-        )
-        .await
-        .expect("wave execution");
-        let captured: CapturedWaveInvocation = serde_json::from_str(
-            &std::fs::read_to_string(&worker_capture_path).expect("read captured invocation"),
-        )
-        .expect("parse captured invocation");
-        (completed, captured)
+        let completed =
+            execute_test_wave(temp_dir.path(), &wave, &missing_global_wave_backend()).await;
+        (completed, read_wave_capture(temp_dir.path(), "invocation"))
     }
 
     #[cfg(unix)]
@@ -10994,31 +9102,15 @@ hats:
             vec![make_worker_event("review.done", payload)],
         )]);
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let worker_capture_path = temp_dir.path().join("wave-w-test-0.jsonl.capture");
-        let events_file = temp_dir.path().join("events.jsonl");
         let mut wave = make_test_wave(vec!["review.done".to_string()]);
         wave.hat_config.backend_args = backend_args;
         let backend = CliBackend::from_name("kiro-acp").expect("named ACP backend");
 
-        let completed = execute_wave(
-            &wave,
-            &backend,
-            &ralph_core::CliConfig::default(),
-            wave_per_worker_secs(&wave),
-            None,
-            &events_file,
-            false,
-            false,
-            None,
-            None,
+        let completed = execute_test_wave(temp_dir.path(), &wave, &backend).await;
+        (
+            completed,
+            read_wave_capture(temp_dir.path(), "ACP invocation"),
         )
-        .await
-        .expect("wave execution");
-        let captured: CapturedAcpWaveInvocation = serde_json::from_str(
-            &std::fs::read_to_string(&worker_capture_path).expect("read captured ACP invocation"),
-        )
-        .expect("parse captured ACP invocation");
-        (completed, captured)
     }
 
     #[cfg(unix)]
@@ -11048,35 +9140,17 @@ hats:
             vec![make_worker_event("review.done", payload)],
         )]);
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let worker_capture_path = temp_dir.path().join("wave-w-test-0.jsonl.capture");
-        let events_file = temp_dir.path().join("events.jsonl");
-        let mut wave = make_test_wave_with_timeout_and_payload(
-            vec!["review.done".to_string()],
-            30,
-            task_payload.to_string(),
-        );
+        let mut wave =
+            make_test_wave_with_payloads(vec!["review.done".to_string()], 30, &[task_payload]);
         wave.hat_config.backend = Some(hat_backend);
         wave.hat_config.backend_args = backend_args;
 
-        let completed = execute_wave(
-            &wave,
-            &missing_global_wave_backend(),
-            &ralph_core::CliConfig::default(),
-            wave_per_worker_secs(&wave),
-            None,
-            &events_file,
-            false,
-            false,
-            None,
-            None,
+        let completed =
+            execute_test_wave(temp_dir.path(), &wave, &missing_global_wave_backend()).await;
+        (
+            completed,
+            read_wave_capture(temp_dir.path(), "ACP invocation"),
         )
-        .await
-        .expect("wave execution");
-        let captured: CapturedAcpWaveInvocation = serde_json::from_str(
-            &std::fs::read_to_string(&worker_capture_path).expect("read captured ACP invocation"),
-        )
-        .expect("parse captured ACP invocation");
-        (completed, captured)
     }
 
     #[cfg(unix)]
@@ -11145,6 +9219,19 @@ EOF"#,
     }
 
     #[cfg(unix)]
+    fn agy_backend_body(payload: &str) -> String {
+        format!(
+            r#"printf '%s\n' \
+'{{"event":"init","conversation_id":"c1"}}' \
+'{{"event":"step_update","step_update":{{"step_type":"agent_response","text_delta":"hello from named agy"}}}}' \
+'{{"event":"result","result":{{"status":"SUCCESS","response":"hello from named agy"}}}}'
+cat <<'EOF' > "$RALPH_EVENTS_FILE"
+{{"topic":"review.done","payload":"{payload}","ts":"2026-01-01T00:00:00Z"}}
+EOF"#,
+        )
+    }
+
+    #[cfg(unix)]
     fn invocation_capture_backend_body(payload: &str) -> String {
         format!(
             r#"python3 -c '
@@ -11197,6 +9284,7 @@ EOF"#,
     }
 
     #[cfg(unix)]
+    #[derive(Clone, Copy)]
     enum PromptDeliveryExpectation {
         Flag(&'static str),
         Positional,
@@ -11204,6 +9292,19 @@ EOF"#,
         TempFileFlag(&'static str),
         TempFilePositional,
         PromptFile,
+    }
+
+    #[cfg(unix)]
+    impl PromptDeliveryExpectation {
+        // Large prompts are passed through a temporary file only for backends
+        // that ordinarily take their prompts via argv.
+        fn large(self) -> Self {
+            match self {
+                Self::Flag(flag) => Self::TempFileFlag(flag),
+                Self::Positional => Self::TempFilePositional,
+                other => other,
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -11406,7 +9507,7 @@ EOF"#,
 
     #[cfg(unix)]
     fn body_with_post_event_sleep(body: String) -> String {
-        format!("{body}\npython3 - <<'PY'\nimport time\ntime.sleep(2)\nPY")
+        format!("{body}\nsleep 2")
     }
 
     #[cfg(unix)]
@@ -11621,6 +9722,18 @@ EOF"#,
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn test_execute_wave_supports_agy_stream_json_backend() {
+        let completed = run_wave_for_backend(
+            BackendOutputFormat::AgyStreamJson,
+            &agy_backend_body("agy stream ok"),
+        )
+        .await;
+
+        assert_single_success_marked(&completed, "agy stream ok", "output-format:agy-stream-json");
+    }
+
+    #[cfg(unix)]
     named_text_wave_backend_test!(
         test_execute_wave_supports_named_kiro_backend,
         "kiro",
@@ -11706,56 +9819,6 @@ EOF"#,
     // routing — all through the real `execute_wave` production path.
     // ─────────────────────────────────────────────────────────────────────────
 
-    /// Builds a test wave carrying N payloads (one worker per payload), modeling
-    /// `make_test_wave_with_timeout_and_payload` but with multiple events so wave
-    /// aggregation (N results merged into one `CompletedWave`) can be exercised.
-    #[cfg(unix)]
-    fn make_test_wave_with_payloads(
-        publishes: Vec<String>,
-        timeout_secs: u32,
-        payloads: &[&str],
-    ) -> ralph_core::DetectedWave {
-        let total = payloads.len() as u32;
-        let events = payloads
-            .iter()
-            .enumerate()
-            .map(|(i, payload)| ralph_core::Event {
-                topic: "review.perspective".to_string(),
-                payload: Some(payload.to_string()),
-                ts: "2026-01-01T00:00:00Z".to_string(),
-                wave_id: Some("w-test".to_string()),
-                wave_index: Some(i as u32),
-                wave_total: Some(total),
-            })
-            .collect();
-        ralph_core::DetectedWave {
-            wave_id: "w-test".to_string(),
-            target_hat: "reviewer".into(),
-            hat_config: ralph_core::HatConfig {
-                name: "Reviewer".to_string(),
-                description: Some("Wave worker test".to_string()),
-                triggers: vec!["review.perspective".to_string()],
-                publishes,
-                instructions: "Emit review.done when finished.".to_string(),
-                extra_instructions: vec![],
-                backend: None,
-                backend_args: None,
-                effort: None,
-                model: None,
-                default_publishes: None,
-                max_activations: None,
-                disallowed_tools: vec![],
-                timeout: Some(timeout_secs),
-                concurrency: 1,
-                aggregate: None,
-                scratchpad: None,
-                run: None,
-            },
-            events,
-            total,
-        }
-    }
-
     /// Runs a multi-payload OMP wave (one fake `omp` worker per payload) through
     /// `execute_wave`, returning the aggregated `CompletedWave`.
     #[cfg(unix)]
@@ -11767,30 +9830,10 @@ EOF"#,
         let mut backend = CliBackend::from_name("omp").expect("omp backend");
         write_fake_executable(&bin_dir, "omp", &omp_backend_body("omp wave aggregate ok"));
 
-        let existing_path = std::env::var("PATH").unwrap_or_default();
-        let path_value = if existing_path.is_empty() {
-            bin_dir.display().to_string()
-        } else {
-            format!("{}:{}", bin_dir.display(), existing_path)
-        };
-        backend.env_vars.push(("PATH".to_string(), path_value));
+        prepend_backend_path(&mut backend, &bin_dir);
 
-        let events_file = temp_dir.path().join("events.jsonl");
         let wave = make_test_wave_with_payloads(vec!["review.done".to_string()], 30, payloads);
-        execute_wave(
-            &wave,
-            &backend,
-            &ralph_core::CliConfig::default(),
-            wave_per_worker_secs(&wave),
-            None,
-            &events_file,
-            false,
-            false,
-            None,
-            None,
-        )
-        .await
-        .expect("wave execution")
+        execute_test_wave(temp_dir.path(), &wave, &backend).await
     }
 
     /// Per-hat OMP (`backend: omp`) appends hat runtime args exactly once after
@@ -12028,6 +10071,27 @@ EOF"#,
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn test_execute_wave_supports_named_agy_backend() {
+        let completed =
+            run_wave_for_named_backend("agy", &agy_backend_body("agy backend ok")).await;
+        assert_single_success_marked(&completed, "agy backend ok", "named-backend:agy");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_execute_wave_supports_named_antigravity_backend() {
+        let completed =
+            run_wave_for_named_backend("antigravity", &agy_backend_body("antigravity backend ok"))
+                .await;
+        assert_single_success_marked(
+            &completed,
+            "antigravity backend ok",
+            "named-backend:antigravity",
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn test_execute_wave_supports_named_kiro_acp_backend() {
         let _mock = install_mock_acp_executions(vec![MockAcpExecution::success(
             true,
@@ -12047,20 +10111,17 @@ EOF"#,
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn test_execute_wave_named_backend_invocation_contracts() {
-        struct NamedBackendInvocationCase {
-            name: &'static str,
-            success_payload: &'static str,
-            expected_prefix: &'static [&'static str],
-            prompt_delivery: PromptDeliveryExpectation,
-            marker_id: &'static str,
-        }
+    struct NamedBackendCase {
+        name: &'static str,
+        expected_prefix: &'static [&'static str],
+        prompt_delivery: PromptDeliveryExpectation,
+    }
 
-        for case in [
-            NamedBackendInvocationCase {
+    #[cfg(unix)]
+    fn named_backend_cases() -> [NamedBackendCase; 10] {
+        [
+            NamedBackendCase {
                 name: "claude",
-                success_payload: "claude invocation contract ok",
                 expected_prefix: &[
                     "--dangerously-skip-permissions",
                     "--verbose",
@@ -12072,190 +10133,223 @@ EOF"#,
                     "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet",
                 ],
                 prompt_delivery: PromptDeliveryExpectation::Stdin,
-                marker_id: "invocation-contract:named:claude",
             },
-            NamedBackendInvocationCase {
+            NamedBackendCase {
                 name: "pi",
-                success_payload: "pi invocation contract ok",
                 expected_prefix: &["-p", "--mode", "json", "--no-session"],
                 prompt_delivery: PromptDeliveryExpectation::Positional,
-                marker_id: "invocation-contract:named:pi",
             },
-            NamedBackendInvocationCase {
+            NamedBackendCase {
                 name: "kiro",
-                success_payload: "kiro invocation contract ok",
                 expected_prefix: &["chat", "--no-interactive", "--trust-all-tools"],
                 prompt_delivery: PromptDeliveryExpectation::Positional,
-                marker_id: "invocation-contract:named:kiro",
             },
-            NamedBackendInvocationCase {
+            NamedBackendCase {
                 name: "gemini",
-                success_payload: "gemini invocation contract ok",
                 expected_prefix: &["--yolo"],
                 prompt_delivery: PromptDeliveryExpectation::Flag("-p"),
-                marker_id: "invocation-contract:named:gemini",
             },
-            NamedBackendInvocationCase {
+            NamedBackendCase {
                 name: "codex",
-                success_payload: "codex invocation contract ok",
                 expected_prefix: &["exec", "--yolo"],
                 prompt_delivery: PromptDeliveryExpectation::Positional,
-                marker_id: "invocation-contract:named:codex",
             },
-            NamedBackendInvocationCase {
+            NamedBackendCase {
                 name: "amp",
-                success_payload: "amp invocation contract ok",
                 expected_prefix: &["--dangerously-allow-all"],
                 prompt_delivery: PromptDeliveryExpectation::Flag("-x"),
-                marker_id: "invocation-contract:named:amp",
             },
-            NamedBackendInvocationCase {
+            NamedBackendCase {
                 name: "copilot",
-                success_payload: "copilot invocation contract ok",
                 expected_prefix: &["--allow-all-tools", "--output-format", "json"],
                 prompt_delivery: PromptDeliveryExpectation::Flag("-p"),
-                marker_id: "invocation-contract:named:copilot",
             },
-            NamedBackendInvocationCase {
+            NamedBackendCase {
                 name: "opencode",
-                success_payload: "opencode invocation contract ok",
                 expected_prefix: &["run"],
                 prompt_delivery: PromptDeliveryExpectation::Positional,
-                marker_id: "invocation-contract:named:opencode",
             },
-            NamedBackendInvocationCase {
+            NamedBackendCase {
                 name: "roo",
-                success_payload: "roo invocation contract ok",
                 expected_prefix: &["--print", "--ephemeral"],
                 prompt_delivery: PromptDeliveryExpectation::PromptFile,
-                marker_id: "invocation-contract:named:roo",
             },
-            NamedBackendInvocationCase {
+            NamedBackendCase {
                 name: "omp",
-                success_payload: "omp invocation contract ok",
                 expected_prefix: &["-p", "--mode", "json", "--no-session", "--auto-approve"],
                 prompt_delivery: PromptDeliveryExpectation::Positional,
-                marker_id: "invocation-contract:named:omp",
             },
-        ] {
+        ]
+    }
+
+    #[cfg(unix)]
+    struct HatWithArgsCase {
+        backend_type: &'static str,
+        executable_name: &'static str,
+        extra_args: &'static [&'static str],
+        expected_prefix: &'static [&'static str],
+        prompt_delivery: PromptDeliveryExpectation,
+    }
+
+    #[cfg(unix)]
+    fn hat_with_args_cases() -> [HatWithArgsCase; 8] {
+        [
+            HatWithArgsCase {
+                backend_type: "claude",
+                executable_name: "claude",
+                extra_args: &["--model", "claude-sonnet-4"],
+                expected_prefix: &[
+                    "--dangerously-skip-permissions",
+                    "--verbose",
+                    "--output-format",
+                    "stream-json",
+                    "--setting-sources",
+                    "user,project,local",
+                    "--print",
+                    "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet",
+                    "--model",
+                    "claude-sonnet-4",
+                    "--hat-runtime-arg",
+                ],
+                prompt_delivery: PromptDeliveryExpectation::Stdin,
+            },
+            HatWithArgsCase {
+                backend_type: "pi",
+                executable_name: "pi",
+                extra_args: &["--provider", "anthropic", "--model", "claude-sonnet-4"],
+                expected_prefix: &[
+                    "-p",
+                    "--mode",
+                    "json",
+                    "--no-session",
+                    "--provider",
+                    "anthropic",
+                    "--model",
+                    "claude-sonnet-4",
+                    "--hat-runtime-arg",
+                ],
+                prompt_delivery: PromptDeliveryExpectation::Positional,
+            },
+            HatWithArgsCase {
+                backend_type: "kiro",
+                executable_name: "kiro-cli",
+                extra_args: &["--profile", "reviewer"],
+                expected_prefix: &[
+                    "chat",
+                    "--no-interactive",
+                    "--trust-all-tools",
+                    "--profile",
+                    "reviewer",
+                    "--hat-runtime-arg",
+                ],
+                prompt_delivery: PromptDeliveryExpectation::Positional,
+            },
+            HatWithArgsCase {
+                backend_type: "gemini",
+                executable_name: "gemini",
+                extra_args: &["--model", "gemini-2.5-pro"],
+                expected_prefix: &["--yolo", "--model", "gemini-2.5-pro", "--hat-runtime-arg"],
+                prompt_delivery: PromptDeliveryExpectation::Flag("-p"),
+            },
+            HatWithArgsCase {
+                backend_type: "codex",
+                executable_name: "codex",
+                extra_args: &["--dangerously-bypass-approvals-and-sandbox"],
+                expected_prefix: &["exec", "--yolo", "--hat-runtime-arg"],
+                prompt_delivery: PromptDeliveryExpectation::Positional,
+            },
+            HatWithArgsCase {
+                backend_type: "amp",
+                executable_name: "amp",
+                extra_args: &["--model", "gpt-5"],
+                expected_prefix: &[
+                    "--dangerously-allow-all",
+                    "--model",
+                    "gpt-5",
+                    "--hat-runtime-arg",
+                ],
+                prompt_delivery: PromptDeliveryExpectation::Flag("-x"),
+            },
+            HatWithArgsCase {
+                backend_type: "copilot",
+                executable_name: "copilot",
+                extra_args: &["--model", "gpt-5"],
+                expected_prefix: &[
+                    "--allow-all-tools",
+                    "--output-format",
+                    "json",
+                    "--model",
+                    "gpt-5",
+                    "--hat-runtime-arg",
+                ],
+                prompt_delivery: PromptDeliveryExpectation::Flag("-p"),
+            },
+            HatWithArgsCase {
+                backend_type: "roo",
+                executable_name: "roo",
+                extra_args: &["--model", "claude-sonnet-4"],
+                expected_prefix: &[
+                    "--print",
+                    "--ephemeral",
+                    "--model",
+                    "claude-sonnet-4",
+                    "--hat-runtime-arg",
+                ],
+                prompt_delivery: PromptDeliveryExpectation::PromptFile,
+            },
+        ]
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_execute_wave_named_backend_invocation_contracts() {
+        for case in named_backend_cases() {
+            let payload = format!("{} invocation contract ok", case.name);
+            let marker = format!("invocation-contract:named:{}", case.name);
             let (completed, captured) =
-                run_wave_for_named_backend_with_capture(case.name, case.success_payload).await;
-            assert_single_success(&completed, case.success_payload);
+                run_wave_for_named_backend_with_capture(case.name, &payload).await;
+            assert_single_success(&completed, &payload);
             assert_named_backend_invocation_contract(
                 &captured,
                 case.expected_prefix,
                 case.prompt_delivery,
             );
-            emit_wave_validation_marker(case.marker_id, &["backend"]);
+            emit_wave_validation_marker(&marker, &["backend"]);
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn test_execute_wave_named_backend_large_prompt_contracts() {
-        struct NamedBackendLargePromptCase {
-            name: &'static str,
-            success_payload: &'static str,
-            expected_prefix: &'static [&'static str],
-            prompt_delivery: PromptDeliveryExpectation,
-            marker_id: &'static str,
-        }
-
         let task_payload = large_wave_task_payload();
         assert!(task_payload.len() > 7000, "expected large task payload");
 
-        for case in [
-            NamedBackendLargePromptCase {
-                name: "claude",
-                success_payload: "claude large prompt contract ok",
-                expected_prefix: &[
-                    "--dangerously-skip-permissions",
-                    "--verbose",
-                    "--output-format",
-                    "stream-json",
-                    "--setting-sources",
-                    "user,project,local",
-                    "--print",
-                    "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet",
-                ],
-                prompt_delivery: PromptDeliveryExpectation::Stdin,
-                marker_id: "large-prompt-contract:named:claude",
-            },
-            NamedBackendLargePromptCase {
-                name: "pi",
-                success_payload: "pi large prompt contract ok",
-                expected_prefix: &["-p", "--mode", "json", "--no-session"],
-                prompt_delivery: PromptDeliveryExpectation::TempFilePositional,
-                marker_id: "large-prompt-contract:named:pi",
-            },
-            NamedBackendLargePromptCase {
-                name: "kiro",
-                success_payload: "kiro large prompt contract ok",
-                expected_prefix: &["chat", "--no-interactive", "--trust-all-tools"],
-                prompt_delivery: PromptDeliveryExpectation::TempFilePositional,
-                marker_id: "large-prompt-contract:named:kiro",
-            },
-            NamedBackendLargePromptCase {
-                name: "gemini",
-                success_payload: "gemini large prompt contract ok",
-                expected_prefix: &["--yolo"],
-                prompt_delivery: PromptDeliveryExpectation::TempFileFlag("-p"),
-                marker_id: "large-prompt-contract:named:gemini",
-            },
-            NamedBackendLargePromptCase {
-                name: "codex",
-                success_payload: "codex large prompt contract ok",
-                expected_prefix: &["exec", "--yolo"],
-                prompt_delivery: PromptDeliveryExpectation::TempFilePositional,
-                marker_id: "large-prompt-contract:named:codex",
-            },
-            NamedBackendLargePromptCase {
-                name: "amp",
-                success_payload: "amp large prompt contract ok",
-                expected_prefix: &["--dangerously-allow-all"],
-                prompt_delivery: PromptDeliveryExpectation::TempFileFlag("-x"),
-                marker_id: "large-prompt-contract:named:amp",
-            },
-            NamedBackendLargePromptCase {
-                name: "copilot",
-                success_payload: "copilot large prompt contract ok",
-                expected_prefix: &["--allow-all-tools", "--output-format", "json"],
-                prompt_delivery: PromptDeliveryExpectation::TempFileFlag("-p"),
-                marker_id: "large-prompt-contract:named:copilot",
-            },
-            NamedBackendLargePromptCase {
-                name: "opencode",
-                success_payload: "opencode large prompt contract ok",
-                expected_prefix: &["run"],
-                prompt_delivery: PromptDeliveryExpectation::TempFilePositional,
-                marker_id: "large-prompt-contract:named:opencode",
-            },
-            NamedBackendLargePromptCase {
-                name: "omp",
-                success_payload: "omp large prompt contract ok",
-                expected_prefix: &["-p", "--mode", "json", "--no-session", "--auto-approve"],
-                prompt_delivery: PromptDeliveryExpectation::TempFilePositional,
-                marker_id: "large-prompt-contract:named:omp",
-            },
-        ] {
+        for case in named_backend_cases() {
+            // Roo uses native prompt files. Its large prompt case is covered
+            // by the per-hat contracts below.
+            if case.name == "roo" {
+                continue;
+            }
+            let payload = format!("{} large prompt contract ok", case.name);
+            let marker = format!("large-prompt-contract:named:{}", case.name);
             let (completed, captured) = run_wave_for_named_backend_with_capture_and_task_payload(
                 case.name,
-                case.success_payload,
+                &payload,
                 &task_payload,
             )
             .await;
-            assert_single_success(&completed, case.success_payload);
+            assert_single_success(&completed, &payload);
             assert_named_backend_invocation_contract(
                 &captured,
                 case.expected_prefix,
-                case.prompt_delivery,
+                case.prompt_delivery.large(),
             );
             assert!(
                 captured.prompt.contains(&task_payload),
                 "captured prompt should include full large task payload for {}",
                 case.name
             );
-            emit_wave_validation_marker(case.marker_id, &["backend"]);
+            emit_wave_validation_marker(&marker, &["backend"]);
         }
     }
 
@@ -12303,138 +10397,16 @@ EOF"#,
         }
 
         {
-            struct HatNamedWithArgsInvocationCase {
-                backend_type: &'static str,
-                executable_name: &'static str,
-                extra_args: &'static [&'static str],
-                expected_prefix: &'static [&'static str],
-                prompt_delivery: PromptDeliveryExpectation,
-                success_payload: &'static str,
-                marker_id: &'static str,
-            }
-
-            for case in [
-                HatNamedWithArgsInvocationCase {
-                    backend_type: "claude",
-                    executable_name: "claude",
-                    extra_args: &["--model", "claude-sonnet-4"],
-                    expected_prefix: &[
-                        "--dangerously-skip-permissions",
-                        "--verbose",
-                        "--output-format",
-                        "stream-json",
-                        "--setting-sources",
-                        "user,project,local",
-                        "--print",
-                        "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet",
-                        "--model",
-                        "claude-sonnet-4",
-                        "--hat-runtime-arg",
-                    ],
-                    prompt_delivery: PromptDeliveryExpectation::Stdin,
-                    success_payload: "hat claude named-with-args invocation contract ok",
-                    marker_id: "invocation-contract:hat:named-with-args:claude",
-                },
-                HatNamedWithArgsInvocationCase {
-                    backend_type: "pi",
-                    executable_name: "pi",
-                    extra_args: &["--provider", "anthropic", "--model", "claude-sonnet-4"],
-                    expected_prefix: &[
-                        "-p",
-                        "--mode",
-                        "json",
-                        "--no-session",
-                        "--provider",
-                        "anthropic",
-                        "--model",
-                        "claude-sonnet-4",
-                        "--hat-runtime-arg",
-                    ],
-                    prompt_delivery: PromptDeliveryExpectation::Positional,
-                    success_payload: "hat pi named-with-args invocation contract ok",
-                    marker_id: "invocation-contract:hat:named-with-args:pi",
-                },
-                HatNamedWithArgsInvocationCase {
-                    backend_type: "kiro",
-                    executable_name: "kiro-cli",
-                    extra_args: &["--profile", "reviewer"],
-                    expected_prefix: &[
-                        "chat",
-                        "--no-interactive",
-                        "--trust-all-tools",
-                        "--profile",
-                        "reviewer",
-                        "--hat-runtime-arg",
-                    ],
-                    prompt_delivery: PromptDeliveryExpectation::Positional,
-                    success_payload: "hat kiro named-with-args invocation contract ok",
-                    marker_id: "invocation-contract:hat:named-with-args:kiro",
-                },
-                HatNamedWithArgsInvocationCase {
-                    backend_type: "gemini",
-                    executable_name: "gemini",
-                    extra_args: &["--model", "gemini-2.5-pro"],
-                    expected_prefix: &["--yolo", "--model", "gemini-2.5-pro", "--hat-runtime-arg"],
-                    prompt_delivery: PromptDeliveryExpectation::Flag("-p"),
-                    success_payload: "hat gemini named-with-args invocation contract ok",
-                    marker_id: "invocation-contract:hat:named-with-args:gemini",
-                },
-                HatNamedWithArgsInvocationCase {
-                    backend_type: "codex",
-                    executable_name: "codex",
-                    extra_args: &["--dangerously-bypass-approvals-and-sandbox"],
-                    expected_prefix: &["exec", "--yolo", "--hat-runtime-arg"],
-                    prompt_delivery: PromptDeliveryExpectation::Positional,
-                    success_payload: "hat codex named-with-args invocation contract ok",
-                    marker_id: "invocation-contract:hat:named-with-args:codex",
-                },
-                HatNamedWithArgsInvocationCase {
-                    backend_type: "amp",
-                    executable_name: "amp",
-                    extra_args: &["--model", "gpt-5"],
-                    expected_prefix: &[
-                        "--dangerously-allow-all",
-                        "--model",
-                        "gpt-5",
-                        "--hat-runtime-arg",
-                    ],
-                    prompt_delivery: PromptDeliveryExpectation::Flag("-x"),
-                    success_payload: "hat amp named-with-args invocation contract ok",
-                    marker_id: "invocation-contract:hat:named-with-args:amp",
-                },
-                HatNamedWithArgsInvocationCase {
-                    backend_type: "copilot",
-                    executable_name: "copilot",
-                    extra_args: &["--model", "gpt-5"],
-                    expected_prefix: &[
-                        "--allow-all-tools",
-                        "--output-format",
-                        "json",
-                        "--model",
-                        "gpt-5",
-                        "--hat-runtime-arg",
-                    ],
-                    prompt_delivery: PromptDeliveryExpectation::Flag("-p"),
-                    success_payload: "hat copilot named-with-args invocation contract ok",
-                    marker_id: "invocation-contract:hat:named-with-args:copilot",
-                },
-                HatNamedWithArgsInvocationCase {
-                    backend_type: "roo",
-                    executable_name: "roo",
-                    extra_args: &["--model", "claude-sonnet-4"],
-                    expected_prefix: &[
-                        "--print",
-                        "--ephemeral",
-                        "--model",
-                        "claude-sonnet-4",
-                        "--hat-runtime-arg",
-                    ],
-                    prompt_delivery: PromptDeliveryExpectation::PromptFile,
-                    success_payload: "hat roo named-with-args invocation contract ok",
-                    marker_id: "invocation-contract:hat:named-with-args:roo",
-                },
-            ] {
-                let body = invocation_capture_backend_body(case.success_payload);
+            for case in hat_with_args_cases() {
+                let payload = format!(
+                    "hat {} named-with-args invocation contract ok",
+                    case.backend_type
+                );
+                let marker = format!(
+                    "invocation-contract:hat:named-with-args:{}",
+                    case.backend_type
+                );
+                let body = invocation_capture_backend_body(&payload);
                 let _fake = install_fake_path_backends(&[(case.executable_name, body.as_str())]);
                 let (completed, captured) = run_wave_for_hat_backend_with_capture(
                     ralph_core::HatBackend::NamedWithArgs {
@@ -12449,13 +10421,13 @@ EOF"#,
                 )
                 .await;
 
-                assert_single_success(&completed, case.success_payload);
+                assert_single_success(&completed, &payload);
                 assert_named_backend_invocation_contract(
                     &captured,
                     case.expected_prefix,
                     case.prompt_delivery,
                 );
-                emit_wave_validation_marker(case.marker_id, &["backend"]);
+                emit_wave_validation_marker(&marker, &["backend"]);
             }
         }
 
@@ -12518,16 +10490,6 @@ EOF"#,
         struct HatNamedLargePromptCase {
             backend_type: &'static str,
             executable_name: &'static str,
-            expected_prefix: &'static [&'static str],
-            prompt_delivery: PromptDeliveryExpectation,
-            success_payload: &'static str,
-            marker_id: &'static str,
-        }
-
-        struct HatNamedWithArgsLargePromptCase {
-            backend_type: &'static str,
-            executable_name: &'static str,
-            extra_args: &'static [&'static str],
             expected_prefix: &'static [&'static str],
             prompt_delivery: PromptDeliveryExpectation,
             success_payload: &'static str,
@@ -12672,128 +10634,16 @@ EOF"#,
             emit_wave_validation_marker("large-prompt-contract:hat:named:kiro-acp", &["backend"]);
         }
 
-        for case in [
-            HatNamedWithArgsLargePromptCase {
-                backend_type: "claude",
-                executable_name: "claude",
-                extra_args: &["--model", "claude-sonnet-4"],
-                expected_prefix: &[
-                    "--dangerously-skip-permissions",
-                    "--verbose",
-                    "--output-format",
-                    "stream-json",
-                    "--setting-sources",
-                    "user,project,local",
-                    "--print",
-                    "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet",
-                    "--model",
-                    "claude-sonnet-4",
-                    "--hat-runtime-arg",
-                ],
-                prompt_delivery: PromptDeliveryExpectation::Stdin,
-                success_payload: "hat claude named-with-args large prompt contract ok",
-                marker_id: "large-prompt-contract:hat:named-with-args:claude",
-            },
-            HatNamedWithArgsLargePromptCase {
-                backend_type: "pi",
-                executable_name: "pi",
-                extra_args: &["--provider", "anthropic", "--model", "claude-sonnet-4"],
-                expected_prefix: &[
-                    "-p",
-                    "--mode",
-                    "json",
-                    "--no-session",
-                    "--provider",
-                    "anthropic",
-                    "--model",
-                    "claude-sonnet-4",
-                    "--hat-runtime-arg",
-                ],
-                prompt_delivery: PromptDeliveryExpectation::TempFilePositional,
-                success_payload: "hat pi named-with-args large prompt contract ok",
-                marker_id: "large-prompt-contract:hat:named-with-args:pi",
-            },
-            HatNamedWithArgsLargePromptCase {
-                backend_type: "kiro",
-                executable_name: "kiro-cli",
-                extra_args: &["--profile", "reviewer"],
-                expected_prefix: &[
-                    "chat",
-                    "--no-interactive",
-                    "--trust-all-tools",
-                    "--profile",
-                    "reviewer",
-                    "--hat-runtime-arg",
-                ],
-                prompt_delivery: PromptDeliveryExpectation::TempFilePositional,
-                success_payload: "hat kiro named-with-args large prompt contract ok",
-                marker_id: "large-prompt-contract:hat:named-with-args:kiro",
-            },
-            HatNamedWithArgsLargePromptCase {
-                backend_type: "gemini",
-                executable_name: "gemini",
-                extra_args: &["--model", "gemini-2.5-pro"],
-                expected_prefix: &["--yolo", "--model", "gemini-2.5-pro", "--hat-runtime-arg"],
-                prompt_delivery: PromptDeliveryExpectation::TempFileFlag("-p"),
-                success_payload: "hat gemini named-with-args large prompt contract ok",
-                marker_id: "large-prompt-contract:hat:named-with-args:gemini",
-            },
-            HatNamedWithArgsLargePromptCase {
-                backend_type: "codex",
-                executable_name: "codex",
-                extra_args: &["--dangerously-bypass-approvals-and-sandbox"],
-                expected_prefix: &["exec", "--yolo", "--hat-runtime-arg"],
-                prompt_delivery: PromptDeliveryExpectation::TempFilePositional,
-                success_payload: "hat codex named-with-args large prompt contract ok",
-                marker_id: "large-prompt-contract:hat:named-with-args:codex",
-            },
-            HatNamedWithArgsLargePromptCase {
-                backend_type: "amp",
-                executable_name: "amp",
-                extra_args: &["--model", "gpt-5"],
-                expected_prefix: &[
-                    "--dangerously-allow-all",
-                    "--model",
-                    "gpt-5",
-                    "--hat-runtime-arg",
-                ],
-                prompt_delivery: PromptDeliveryExpectation::TempFileFlag("-x"),
-                success_payload: "hat amp named-with-args large prompt contract ok",
-                marker_id: "large-prompt-contract:hat:named-with-args:amp",
-            },
-            HatNamedWithArgsLargePromptCase {
-                backend_type: "copilot",
-                executable_name: "copilot",
-                extra_args: &["--model", "gpt-5"],
-                expected_prefix: &[
-                    "--allow-all-tools",
-                    "--output-format",
-                    "json",
-                    "--model",
-                    "gpt-5",
-                    "--hat-runtime-arg",
-                ],
-                prompt_delivery: PromptDeliveryExpectation::TempFileFlag("-p"),
-                success_payload: "hat copilot named-with-args large prompt contract ok",
-                marker_id: "large-prompt-contract:hat:named-with-args:copilot",
-            },
-            HatNamedWithArgsLargePromptCase {
-                backend_type: "roo",
-                executable_name: "roo",
-                extra_args: &["--model", "claude-sonnet-4"],
-                expected_prefix: &[
-                    "--print",
-                    "--ephemeral",
-                    "--model",
-                    "claude-sonnet-4",
-                    "--hat-runtime-arg",
-                ],
-                prompt_delivery: PromptDeliveryExpectation::PromptFile,
-                success_payload: "hat roo named-with-args large prompt contract ok",
-                marker_id: "large-prompt-contract:hat:named-with-args:roo",
-            },
-        ] {
-            let body = invocation_capture_backend_body(case.success_payload);
+        for case in hat_with_args_cases() {
+            let payload = format!(
+                "hat {} named-with-args large prompt contract ok",
+                case.backend_type
+            );
+            let marker = format!(
+                "large-prompt-contract:hat:named-with-args:{}",
+                case.backend_type
+            );
+            let body = invocation_capture_backend_body(&payload);
             let _fake = install_fake_path_backends(&[(case.executable_name, body.as_str())]);
             let (completed, captured) = run_wave_for_hat_backend_with_capture_and_task_payload(
                 ralph_core::HatBackend::NamedWithArgs {
@@ -12809,18 +10659,18 @@ EOF"#,
             )
             .await;
 
-            assert_single_success(&completed, case.success_payload);
+            assert_single_success(&completed, &payload);
             assert_named_backend_invocation_contract(
                 &captured,
                 case.expected_prefix,
-                case.prompt_delivery,
+                case.prompt_delivery.large(),
             );
             assert!(
                 captured.prompt.contains(&task_payload),
                 "captured prompt should include full large task payload for {}",
                 case.backend_type
             );
-            emit_wave_validation_marker(case.marker_id, &["backend"]);
+            emit_wave_validation_marker(&marker, &["backend"]);
         }
 
         {
@@ -13224,23 +11074,10 @@ EOF"#,
     #[tokio::test]
     async fn test_execute_wave_synthesizes_failure_events_for_missing_text_backend_command() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let events_file = temp_dir.path().join("events.jsonl");
         let wave = make_test_wave(vec!["review.done".to_string()]);
 
-        let completed = execute_wave(
-            &wave,
-            &missing_global_wave_backend(),
-            &ralph_core::CliConfig::default(),
-            wave_per_worker_secs(&wave),
-            None,
-            &events_file,
-            false,
-            false,
-            None,
-            None,
-        )
-        .await
-        .expect("wave execution");
+        let completed =
+            execute_test_wave(temp_dir.path(), &wave, &missing_global_wave_backend()).await;
 
         assert_single_failure_with_synthetic_events_marked(
             &completed,
@@ -13754,36 +11591,6 @@ sleep 300
     }
 
     #[test]
-    fn test_process_pending_merges_handles_missing_preset() {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let repo_root = temp_dir.path();
-        std::fs::create_dir_all(repo_root.join(".ralph/merge-queue")).expect("queue dir");
-
-        process_pending_merges(repo_root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_process_pending_merges_spawns_for_queue_entry() {
-        let temp_dir = tempfile::tempdir().expect("temp dir");
-        let repo_root = temp_dir.path();
-        std::fs::create_dir_all(repo_root.join(".ralph/merge-queue")).expect("queue dir");
-
-        let queue_file = repo_root.join(".ralph/merge-queue/loop-1234.json");
-        std::fs::write(
-            &queue_file,
-            r#"{"loop_id":"1234","state":"queued","created_at":"2026-01-01T00:00:00Z"}"#,
-        )
-        .expect("queue file");
-
-        let bin_dir = repo_root.join("bin");
-        std::fs::create_dir_all(&bin_dir).expect("bin dir");
-        let ralph_path = write_fake_executable(&bin_dir, "ralph", "exit 0");
-
-        process_pending_merges_with_command(repo_root, ralph_path.as_os_str());
-    }
-
-    #[test]
     fn test_process_pending_merges_missing_command_keeps_queue() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let repo_root = temp_dir.path();
@@ -13810,7 +11617,7 @@ sleep 300
         let config_path = repo_root.join(".ralph/merge-loop-config.yml");
         assert!(!config_path.exists());
 
-        process_pending_merges_with_command(repo_root, OsStr::new("ralph"));
+        process_pending_merges(repo_root);
 
         assert!(!config_path.exists());
     }
@@ -13831,30 +11638,40 @@ sleep 300
         let ralph_path = write_fake_executable(
             &bin_dir,
             "ralph",
-            "echo 'stdout output' && echo 'stderr output' >&2 && sleep 0.1",
+            "printf '%s\\n' \"$@\" && echo 'stdout output' && echo 'stderr output' >&2 && sleep 0.1",
         );
 
         process_pending_merges_with_command(repo_root, ralph_path.as_os_str());
 
         // Wait for subprocess to finish writing
-        std::thread::sleep(std::time::Duration::from_millis(500));
-
-        // Verify a log file was created under .ralph/diagnostics/logs/
         let logs_dir = repo_root.join(".ralph/diagnostics/logs");
+        let mut log_content = String::new();
+        for _ in 0..60 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if logs_dir.exists()
+                && let Ok(entries) = std::fs::read_dir(&logs_dir)
+            {
+                let log_files: Vec<_> = entries
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("ralph-merge-"))
+                    .collect();
+                if !log_files.is_empty()
+                    && let Ok(content) = std::fs::read_to_string(log_files[0].path())
+                {
+                    if content.contains("stdout output") && content.contains("stderr output") {
+                        log_content = content;
+                        break;
+                    }
+                    log_content = content;
+                }
+            }
+        }
+
         assert!(logs_dir.exists(), "diagnostics logs directory should exist");
-
-        let log_files: Vec<_> = std::fs::read_dir(&logs_dir)
-            .expect("read logs dir")
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with("ralph-merge-"))
-            .collect();
         assert!(
-            !log_files.is_empty(),
-            "should have at least one merge subprocess log file"
+            log_content.lines().any(|arg| arg == "--exclusive"),
+            "{log_content}"
         );
-
-        // Verify the log file contains the subprocess output
-        let log_content = std::fs::read_to_string(log_files[0].path()).expect("read log file");
         assert!(
             log_content.contains("stdout output"),
             "log file should contain stdout, got: {log_content}"
@@ -14636,11 +12453,8 @@ hats:
             let temp_dir = tempfile::tempdir().expect("temp dir");
             let capture_path = temp_dir.path().join("wave-w-test-0.jsonl.capture");
             let events_file = temp_dir.path().join("events.jsonl");
-            let mut wave = make_test_wave_with_timeout_and_payload(
-                vec!["review.done".to_string()],
-                30,
-                "ROLE: model".to_string(),
-            );
+            let mut wave =
+                make_test_wave_with_payloads(vec!["review.done".to_string()], 30, &["ROLE: model"]);
             wave.hat_config.backend = Some(ralph_core::HatBackend::Named("claude".to_string()));
             wave.hat_config.model = hat_model.map(String::from);
             wave.hat_config.backend_args = backend_args;

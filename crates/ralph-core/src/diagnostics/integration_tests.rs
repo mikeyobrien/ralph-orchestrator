@@ -46,13 +46,31 @@ mod tests {
         )
     }
 
+    fn orchestration_lines(temp_dir: &TempDir) -> Vec<String> {
+        let diagnostics_dir = temp_dir.path().join(".ralph").join("diagnostics");
+        let session_dirs: Vec<_> = std::fs::read_dir(&diagnostics_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        let session_dir = session_dirs[0].path();
+        let orchestration_file = session_dir.join("orchestration.jsonl");
+
+        let file = File::open(orchestration_file).unwrap();
+        let reader = BufReader::new(file);
+        reader.lines().map(|l| l.unwrap()).collect()
+    }
+
+    fn diagnostic_loop(temp_dir: &TempDir) -> EventLoop {
+        let config = RalphConfig::default();
+        let diagnostics = DiagnosticsCollector::with_enabled(temp_dir.path(), true).unwrap();
+        EventLoop::with_diagnostics(config, diagnostics)
+    }
+
     #[test]
     fn test_event_loop_logs_iteration_started() {
         let temp_dir = TempDir::new().unwrap();
 
-        let config = RalphConfig::default();
-        let diagnostics = DiagnosticsCollector::with_enabled(temp_dir.path(), true).unwrap();
-        let mut event_loop = EventLoop::with_diagnostics(config, diagnostics);
+        let mut event_loop = diagnostic_loop(&temp_dir);
 
         // Simulate processing output (which increments iteration)
         event_loop.process_output(&"ralph".into(), "some output", true);
@@ -96,24 +114,12 @@ mod tests {
     fn test_event_loop_logs_hat_selected() {
         let temp_dir = TempDir::new().unwrap();
 
-        let config = RalphConfig::default();
-        let diagnostics = DiagnosticsCollector::with_enabled(temp_dir.path(), true).unwrap();
-        let mut event_loop = EventLoop::with_diagnostics(config, diagnostics);
+        let mut event_loop = diagnostic_loop(&temp_dir);
 
         // Process output which should trigger hat selection logging
         event_loop.process_output(&"ralph".into(), "some output", true);
 
-        let diagnostics_dir = temp_dir.path().join(".ralph").join("diagnostics");
-        let session_dirs: Vec<_> = std::fs::read_dir(&diagnostics_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        let session_dir = session_dirs[0].path();
-        let orchestration_file = session_dir.join("orchestration.jsonl");
-
-        let file = File::open(orchestration_file).unwrap();
-        let reader = BufReader::new(file);
-        let lines: Vec<_> = reader.lines().map(|l| l.unwrap()).collect();
+        let lines = orchestration_lines(&temp_dir);
 
         // Should have HatSelected event
         let has_hat_selected = lines.iter().any(|line| {
@@ -147,26 +153,14 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let events_path = temp_dir.path().join("events.jsonl");
 
-        let config = RalphConfig::default();
-        let diagnostics = DiagnosticsCollector::with_enabled(temp_dir.path(), true).unwrap();
-        let mut event_loop = EventLoop::with_diagnostics(config, diagnostics);
+        let mut event_loop = diagnostic_loop(&temp_dir);
         event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
 
         // Write event to JSONL file
         write_event_to_jsonl(&events_path, "build.start", "Starting build");
         let _ = event_loop.process_events_from_jsonl();
 
-        let diagnostics_dir = temp_dir.path().join(".ralph").join("diagnostics");
-        let session_dirs: Vec<_> = std::fs::read_dir(&diagnostics_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        let session_dir = session_dirs[0].path();
-        let orchestration_file = session_dir.join("orchestration.jsonl");
-
-        let file = File::open(orchestration_file).unwrap();
-        let reader = BufReader::new(file);
-        let lines: Vec<_> = reader.lines().map(|l| l.unwrap()).collect();
+        let lines = orchestration_lines(&temp_dir);
 
         // Should have EventPublished
         let has_event_published = lines.iter().any(|line| {
@@ -184,26 +178,14 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let events_path = temp_dir.path().join("events.jsonl");
 
-        let config = RalphConfig::default();
-        let diagnostics = DiagnosticsCollector::with_enabled(temp_dir.path(), true).unwrap();
-        let mut event_loop = EventLoop::with_diagnostics(config, diagnostics);
+        let mut event_loop = diagnostic_loop(&temp_dir);
         event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
 
         // Write build.done event without backpressure evidence
         write_event_to_jsonl(&events_path, "build.done", "Done");
         let _ = event_loop.process_events_from_jsonl();
 
-        let diagnostics_dir = temp_dir.path().join(".ralph").join("diagnostics");
-        let session_dirs: Vec<_> = std::fs::read_dir(&diagnostics_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        let session_dir = session_dirs[0].path();
-        let orchestration_file = session_dir.join("orchestration.jsonl");
-
-        let file = File::open(orchestration_file).unwrap();
-        let reader = BufReader::new(file);
-        let lines: Vec<_> = reader.lines().map(|l| l.unwrap()).collect();
+        let lines = orchestration_lines(&temp_dir);
 
         // Should have BackpressureTriggered
         let has_backpressure = lines.iter().any(|line| {
@@ -244,17 +226,7 @@ mod tests {
         let _ = event_loop.process_events_from_jsonl();
         let _ = event_loop.check_completion_event();
 
-        let diagnostics_dir = temp_dir.path().join(".ralph").join("diagnostics");
-        let session_dirs: Vec<_> = std::fs::read_dir(&diagnostics_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        let session_dir = session_dirs[0].path();
-        let orchestration_file = session_dir.join("orchestration.jsonl");
-
-        let file = File::open(orchestration_file).unwrap();
-        let reader = BufReader::new(file);
-        let lines: Vec<_> = reader.lines().map(|l| l.unwrap()).collect();
+        let lines = orchestration_lines(&temp_dir);
 
         // Should have LoopTerminated
         let has_terminated = lines.iter().any(|line| {

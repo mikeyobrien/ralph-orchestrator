@@ -194,32 +194,15 @@ describe("ThreadList merge button state propagation", () => {
       expect(mergeButton).not.toHaveClass("opacity-50");
     });
 
-    it("renders merge button as blocked when mergeButtonState is blocked", () => {
-      // Given: ThreadList with tasks mapped to loops via loopId
+    it("disables blocked merges and explains why in the tooltip", () => {
       render(<ThreadList />, { wrapper: createTestWrapper() });
-
-      // Then: The task card for feature-b (loopId maps to blocked merge state) should show disabled merge
       const taskList = screen.getByRole("list", { name: /task list/i });
       const featureBCard = within(taskList)
         .getByText(/implement feature b/i)
         .closest("[role='button']") as HTMLElement;
-
       const mergeButton = within(featureBCard).getByRole("button", { name: /merge/i });
       expect(mergeButton).toBeDisabled();
       expect(mergeButton).toHaveClass("opacity-50");
-    });
-
-    it("shows blocked reason in tooltip when mergeButtonState is blocked", () => {
-      // Given: ThreadList with tasks mapped to loops via loopId
-      render(<ThreadList />, { wrapper: createTestWrapper() });
-
-      // Then: The blocked merge button should show the reason in its tooltip
-      const taskList = screen.getByRole("list", { name: /task list/i });
-      const featureBCard = within(taskList)
-        .getByText(/implement feature b/i)
-        .closest("[role='button']") as HTMLElement;
-
-      const mergeButton = within(featureBCard).getByRole("button", { name: /merge/i });
       expect(mergeButton).toHaveAttribute("title", expect.stringContaining("Primary loop is running"));
     });
 

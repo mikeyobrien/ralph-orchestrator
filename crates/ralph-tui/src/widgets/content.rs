@@ -3,7 +3,7 @@
 //! This widget replaces the VT100 terminal widget with a simpler line-based
 //! renderer that displays formatted Lines from an IterationBuffer.
 
-use crate::state::IterationBuffer;
+use crate::state::{IterationBuffer, SearchState};
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
@@ -155,28 +155,21 @@ fn highlight_search_matches(line: &Line<'static>, query: &str) -> Line<'static> 
 
     for span in &line.spans {
         let content = span.content.as_ref();
-        let content_lower = content.to_lowercase();
         let mut last_end = 0;
 
         // Find all matches in this span's content
-        for (match_start, _) in content_lower.match_indices(&query_lower) {
-            let match_end = match_start + query.len();
-
+        for range in SearchState::ranges(content, &query_lower) {
             // Add the part before the match with original style
-            if match_start > last_end {
+            if range.start > last_end {
                 new_spans.push(Span::styled(
-                    content[last_end..match_start].to_string(),
+                    content[last_end..range.start].to_string(),
                     span.style,
                 ));
             }
 
             // Add the matched part with highlight style
-            new_spans.push(Span::styled(
-                content[match_start..match_end].to_string(),
-                highlight_style,
-            ));
-
-            last_end = match_end;
+            last_end = range.end;
+            new_spans.push(Span::styled(content[range].to_string(), highlight_style));
         }
 
         // Add any remaining content after the last match
@@ -408,6 +401,20 @@ mod tests {
             has_highlight_style(&buffer, "foo", 40, 1, 16, 0),
             "second 'foo' should be highlighted"
         );
+    }
+
+    #[test]
+    fn search_highlights_original_unicode_characters_only() {
+        let mut buffer = IterationBuffer::new(1);
+        buffer.append_line(Line::from("İx\u{212a}x"));
+        for (query, expected) in [("i", vec![0]), ("X", vec![1, 3]), ("k", vec![2])] {
+            let lines = render_content_pane(&buffer, Some(query), 8, 1);
+            assert_eq!(lines[0].trim_end(), "İx\u{212a}x");
+            let highlighted: Vec<_> = (0..4)
+                .filter(|&x| has_highlight_style(&buffer, query, 8, 1, x, 0))
+                .collect();
+            assert_eq!(highlighted, expected, "query {query}");
+        }
     }
 
     #[test]

@@ -8,23 +8,17 @@ use std::path::Path;
 use std::process::Output;
 use tempfile::TempDir;
 
-fn ralph_hooks_validate(temp_path: &Path, args: &[&str]) -> Output {
-    common::ralph_command()
-        .args(["--color", "never"])
-        .args(args)
+fn validate(temp_path: &Path, config: Option<&Path>, home: Option<&Path>) -> Output {
+    let mut cmd = common::ralph_command();
+    cmd.args(["--color", "never"]);
+    if let Some(path) = config {
+        cmd.arg("--config").arg(path);
+    }
+    if let Some(path) = home {
+        cmd.env("HOME", path).env("USERPROFILE", path);
+    }
+    cmd.args(["hooks", "validate", "--format", "json"])
         .current_dir(temp_path)
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("Failed to execute ralph hooks validate command")
-}
-
-fn ralph_hooks_validate_with_home(temp_path: &Path, home_path: &Path, args: &[&str]) -> Output {
-    common::ralph_command()
-        .args(["--color", "never"])
-        .args(args)
-        .current_dir(temp_path)
-        .env("HOME", home_path)
-        .env("USERPROFILE", home_path)
         .env("NO_COLOR", "1")
         .output()
         .expect("Failed to execute ralph hooks validate command")
@@ -76,14 +70,17 @@ fn assert_report_shape(report: &Value) {
     }
 }
 
-fn make_executable(path: &Path) {
+fn write_hook_script(temp_path: &Path) {
+    let hook_path = temp_path.join("hook-ok.sh");
+    fs::write(&hook_path, "#!/bin/sh\nexit 0\n").expect("write hook script");
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let mut permissions = fs::metadata(path).expect("metadata").permissions();
+        let mut permissions = fs::metadata(&hook_path).expect("metadata").permissions();
         permissions.set_mode(0o755);
-        fs::set_permissions(path, permissions).expect("set executable permissions");
+        fs::set_permissions(&hook_path, permissions).expect("set executable permissions");
     }
 }
 
@@ -92,9 +89,7 @@ fn test_hooks_validate_json_success_report_and_exit_code() {
     let temp_dir = TempDir::new().expect("temp dir");
     let temp_path = temp_dir.path();
 
-    let hook_path = temp_path.join("hook-ok.sh");
-    fs::write(&hook_path, "#!/bin/sh\nexit 0\n").expect("write hook script");
-    make_executable(&hook_path);
+    write_hook_script(temp_path);
 
     let config_path = temp_path.join("ralph.yml");
     fs::write(
@@ -111,17 +106,7 @@ hooks:
     )
     .expect("write config");
 
-    let output = ralph_hooks_validate(
-        temp_path,
-        &[
-            "--config",
-            config_path.to_str().expect("config path to str"),
-            "hooks",
-            "validate",
-            "--format",
-            "json",
-        ],
-    );
+    let output = validate(temp_path, Some(&config_path), None);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -150,17 +135,7 @@ fn test_hooks_validate_malformed_config_fails_with_json_diagnostic() {
     let config_path = temp_path.join("ralph.yml");
     fs::write(&config_path, "hooks: [\n").expect("write malformed config");
 
-    let output = ralph_hooks_validate(
-        temp_path,
-        &[
-            "--config",
-            config_path.to_str().expect("config path to str"),
-            "hooks",
-            "validate",
-            "--format",
-            "json",
-        ],
-    );
+    let output = validate(temp_path, Some(&config_path), None);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -213,17 +188,7 @@ hooks:
     )
     .expect("write config");
 
-    let output = ralph_hooks_validate(
-        temp_path,
-        &[
-            "--config",
-            config_path.to_str().expect("config path to str"),
-            "hooks",
-            "validate",
-            "--format",
-            "json",
-        ],
-    );
+    let output = validate(temp_path, Some(&config_path), None);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -258,9 +223,7 @@ fn test_hooks_validate_uses_user_scoped_hooks_when_local_config_missing() {
     let temp_dir = TempDir::new().expect("temp dir");
     let home_dir = TempDir::new().expect("temp home");
     let temp_path = temp_dir.path();
-    let hook_path = temp_path.join("hook-ok.sh");
-    fs::write(&hook_path, "#!/bin/sh\nexit 0\n").expect("write hook script");
-    make_executable(&hook_path);
+    write_hook_script(temp_path);
 
     let user_config_dir = home_dir.path().join(".ralph");
     fs::create_dir_all(&user_config_dir).expect("create user config dir");
@@ -278,11 +241,7 @@ hooks:
     )
     .expect("write user config");
 
-    let output = ralph_hooks_validate_with_home(
-        temp_path,
-        home_dir.path(),
-        &["hooks", "validate", "--format", "json"],
-    );
+    let output = validate(temp_path, None, Some(home_dir.path()));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

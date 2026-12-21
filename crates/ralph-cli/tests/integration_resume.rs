@@ -1,8 +1,39 @@
 mod common;
+#[path = "common/run.rs"]
+mod run;
 
 use anyhow::Result;
 use std::fs;
 use tempfile::TempDir;
+
+const SCRATCHPAD_ONLY: &str = r"
+memories:
+  enabled: false
+
+tasks:
+  enabled: false
+";
+
+fn write_config(root: &std::path::Path, timeout: u64, extra: &str) -> Result<()> {
+    let config = format!(
+        r#"
+event_loop:
+  prompt_file: "PROMPT.md"
+  completion_promise: "LOOP_COMPLETE"
+  max_iterations: 1
+  max_runtime_seconds: {timeout}
+
+cli:
+  backend: "custom"
+  command: "true"
+
+core:
+  scratchpad: ".ralph/agent/scratchpad.md"
+{extra}"#
+    );
+    fs::write(root.join("ralph.yml"), config)?;
+    Ok(())
+}
 
 /// Integration tests for continue mode (--continue flag) acceptance criteria.
 ///
@@ -17,22 +48,7 @@ fn test_continue_requires_existing_scratchpad() -> Result<()> {
     let temp_path = temp_dir.path();
 
     // Create a basic config file with custom backend that will fail fast
-    // Using "nonexistent_backend" ensures auto-detection fails immediately
-    let config_content = r#"
-event_loop:
-  prompt_file: "PROMPT.md"
-  completion_promise: "LOOP_COMPLETE"
-  max_iterations: 1
-  max_runtime_seconds: 30
-
-cli:
-  backend: "custom"
-  command: "true"
-
-core:
-  scratchpad: ".ralph/agent/scratchpad.md"
-"#;
-    fs::write(temp_path.join("ralph.yml"), config_content)?;
+    write_config(temp_path, 30, "")?;
 
     // Create a prompt file
     fs::write(temp_path.join("PROMPT.md"), "Test task")?;
@@ -42,13 +58,7 @@ core:
     assert!(!scratchpad_path.exists());
 
     // Run ralph run --continue - should fail with error about missing scratchpad
-    let output = common::ralph_command()
-        .arg("run")
-        .arg("--continue")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let output = run::with_config(temp_path, &["--continue"])?;
 
     // Should exit with error
     assert!(!output.status.success());
@@ -68,27 +78,7 @@ fn test_continue_with_existing_scratchpad() -> Result<()> {
 
     // Create a basic config file with short timeout and fast backend
     // Disable memories/tasks to test legacy scratchpad mode
-    let config_content = r#"
-event_loop:
-  prompt_file: "PROMPT.md"
-  completion_promise: "LOOP_COMPLETE"
-  max_iterations: 1
-  max_runtime_seconds: 5
-
-cli:
-  backend: "custom"
-  command: "true"
-
-core:
-  scratchpad: ".ralph/agent/scratchpad.md"
-
-memories:
-  enabled: false
-
-tasks:
-  enabled: false
-"#;
-    fs::write(temp_path.join("ralph.yml"), config_content)?;
+    write_config(temp_path, 5, SCRATCHPAD_ONLY)?;
 
     // Create a prompt file
     fs::write(temp_path.join("PROMPT.md"), "Test task")?;
@@ -110,14 +100,7 @@ Previous work completed on feature B.
     fs::write(agent_dir.join("scratchpad.md"), scratchpad_content)?;
 
     // Run ralph run --continue --no-tui (needed for tracing output to stdout)
-    let output = common::ralph_command()
-        .arg("run")
-        .arg("--continue")
-        .arg("--no-tui")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let output = run::with_config(temp_path, &["--continue", "--no-tui"])?;
 
     let _stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -134,22 +117,7 @@ fn test_continue_publishes_task_resume_event() -> Result<()> {
     let temp_path = temp_dir.path();
 
     // Create config with short timeout and fast backend
-    let config_content = r#"
-event_loop:
-  prompt_file: "PROMPT.md"
-  completion_promise: "LOOP_COMPLETE"
-  max_iterations: 1
-  max_runtime_seconds: 5
-
-cli:
-  backend: "custom"
-  command: "true"
-
-core:
-  scratchpad: ".ralph/agent/scratchpad.md"
-"#;
-
-    fs::write(temp_path.join("ralph.yml"), config_content)?;
+    write_config(temp_path, 5, "")?;
 
     // Create a prompt file
     fs::write(temp_path.join("PROMPT.md"), "Continue test task")?;
@@ -177,13 +145,7 @@ This is a continued session.
     fs::write(agent_dir.join("scratchpad.md"), scratchpad_content)?;
 
     // Run ralph run --continue
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--continue")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let _output = run::with_config(temp_path, &["--continue"])?;
 
     // Check that the event log contains task.resume instead of task.start
     // Events are now stored in .ralph/ directory, read path from marker file
@@ -211,22 +173,7 @@ fn test_continue_vs_run_event_difference() -> Result<()> {
     let temp_path = temp_dir.path();
 
     // Create config with short timeout and fast backend
-    let config_content = r#"
-event_loop:
-  prompt_file: "PROMPT.md"
-  completion_promise: "LOOP_COMPLETE"
-  max_iterations: 1
-  max_runtime_seconds: 5
-
-cli:
-  backend: "custom"
-  command: "true"
-
-core:
-  scratchpad: ".ralph/agent/scratchpad.md"
-"#;
-
-    fs::write(temp_path.join("ralph.yml"), config_content)?;
+    write_config(temp_path, 5, "")?;
 
     // Create a prompt file
     fs::write(temp_path.join("PROMPT.md"), "Test task")?;
@@ -239,12 +186,7 @@ core:
     let scratchpad_content = "# Initial scratchpad\n- [ ] Task 1\n";
     fs::write(agent_dir.join("scratchpad.md"), scratchpad_content)?;
 
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let _output = run::with_config(temp_path, &[])?;
 
     // EventLogger writes to the default path .ralph/events.jsonl
     // The marker file points to a timestamped path for isolation, but EventLogger
@@ -259,13 +201,7 @@ core:
     };
 
     // Test 2: Run ralph run --continue (should publish task.resume)
-    let _output = common::ralph_command()
-        .arg("run")
-        .arg("--continue")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let _output = run::with_config(temp_path, &["--continue"])?;
 
     // Check events after continue
     let continue_events = if events_file.exists() {
@@ -306,28 +242,7 @@ fn test_continue_logs_scratchpad_found() -> Result<()> {
 
     // Create config with short timeout and fast backend
     // Disable memories/tasks to test legacy scratchpad mode
-    let config_content = r#"
-event_loop:
-  prompt_file: "PROMPT.md"
-  completion_promise: "LOOP_COMPLETE"
-  max_iterations: 1
-  max_runtime_seconds: 5
-
-cli:
-  backend: "custom"
-  command: "true"
-
-core:
-  scratchpad: ".ralph/agent/scratchpad.md"
-
-memories:
-  enabled: false
-
-tasks:
-  enabled: false
-"#;
-
-    fs::write(temp_path.join("ralph.yml"), config_content)?;
+    write_config(temp_path, 5, SCRATCHPAD_ONLY)?;
 
     // Create a prompt file
     fs::write(temp_path.join("PROMPT.md"), "Test task")?;
@@ -348,14 +263,7 @@ This scratchpad contains UNIQUE_CONTENT_MARKER for testing.
     fs::write(agent_dir.join("scratchpad.md"), scratchpad_content)?;
 
     // Run ralph run --continue --no-tui (needed for tracing output to stdout)
-    let output = common::ralph_command()
-        .arg("run")
-        .arg("--continue")
-        .arg("--no-tui")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let output = run::with_config(temp_path, &["--continue", "--no-tui"])?;
 
     let _stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);

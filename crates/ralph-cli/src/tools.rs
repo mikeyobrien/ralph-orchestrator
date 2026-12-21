@@ -18,6 +18,8 @@ use crate::memory;
 use crate::skill_cli;
 use crate::task_cli;
 
+mod obligations;
+
 /// Ralph's runtime tools (agent-facing).
 #[derive(Parser, Debug)]
 pub struct ToolsArgs {
@@ -27,6 +29,9 @@ pub struct ToolsArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ToolsCommands {
+    /// Plan or verify affected project obligations against a Git baseline
+    Obligations(obligations::Args),
+
     /// Manage persistent memories for accumulated learning
     Memory(memory::MemoryArgs),
 
@@ -43,6 +48,7 @@ pub enum ToolsCommands {
 /// Execute a tools command.
 pub async fn execute(args: ToolsArgs, use_colors: bool) -> Result<()> {
     match args.command {
+        ToolsCommands::Obligations(args) => obligations::execute(args),
         ToolsCommands::Memory(memory_args) => memory::execute(memory_args, use_colors),
         ToolsCommands::Task(task_args) => task_cli::execute(task_args, use_colors),
         ToolsCommands::Skill(skill_args) => skill_cli::execute(skill_args),

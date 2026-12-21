@@ -16,6 +16,7 @@ pub use loop_state::LoopState;
 pub use script_hats::{SCRIPT_STDERR_TAIL_BYTES, ScriptFailure};
 
 use crate::config::{HatBackend, InjectMode, RalphConfig, ScratchpadConfig};
+use crate::diagnostics::DiagnosticsCollector;
 use crate::event_parser::{EventParser, MutationEvidence, MutationStatus};
 use crate::event_reader::EventReader;
 use crate::hat_registry::HatRegistry;
@@ -177,6 +178,13 @@ impl TerminationReason {
     }
 }
 
+/// Optional run-local verification after configured project gates. The hat
+/// comes from dispatch, never from the event payload.
+pub trait ReviewGate: Send + Sync {
+    fn observe(&mut self, hat: &str, topic: &str, payload: &str) -> Result<(), Box<Event>>;
+    fn finish(&mut self, hat: &str) -> Result<(), Box<Event>>;
+}
+
 /// The main event loop orchestrator.
 pub struct EventLoop {
     config: RalphConfig,
@@ -190,7 +198,7 @@ pub struct EventLoop {
     /// Event reader for consuming events from JSONL file.
     /// Made pub(crate) to allow tests to override the path.
     pub(crate) event_reader: EventReader,
-    diagnostics: crate::diagnostics::DiagnosticsCollector,
+    diagnostics: DiagnosticsCollector,
     /// Loop context for path resolution (None for legacy single-loop mode).
     loop_context: Option<LoopContext>,
     /// Skill registry for the current loop.
@@ -205,23 +213,17 @@ pub struct EventLoop {
     iteration_start_head: Option<crate::gates::StartHead>,
     /// Gate outcome of completion promises emitted this iteration.
     completion_gate: CompletionGate,
+    review: Option<Box<dyn ReviewGate>>,
 }
 
 impl EventLoop {
+    pub fn set_review_gate(&mut self, gate: impl ReviewGate + 'static) {
+        self.review = Some(Box::new(gate));
+    }
+
     /// Creates a new event loop from configuration.
     pub fn new(config: RalphConfig) -> Self {
-        // Try to create diagnostics collector, but fall back to disabled if it fails
-        // (e.g., in tests without proper directory setup)
-        let diagnostics = crate::diagnostics::DiagnosticsCollector::new(std::path::Path::new("."))
-            .unwrap_or_else(|e| {
-                debug!(
-                    "Failed to initialize diagnostics: {}, using disabled collector",
-                    e
-                );
-                crate::diagnostics::DiagnosticsCollector::disabled()
-            });
-
-        Self::with_diagnostics(config, diagnostics)
+        Self::build(config, None, None)
     }
 
     /// Creates a new event loop with a loop context for path resolution.
@@ -230,144 +232,41 @@ impl EventLoop {
     /// are located. Use this for multi-loop scenarios where each loop runs
     /// in an isolated workspace (git worktree).
     pub fn with_context(config: RalphConfig, context: LoopContext) -> Self {
-        let diagnostics = crate::diagnostics::DiagnosticsCollector::new(context.workspace())
-            .unwrap_or_else(|e| {
-                debug!(
-                    "Failed to initialize diagnostics: {}, using disabled collector",
-                    e
-                );
-                crate::diagnostics::DiagnosticsCollector::disabled()
-            });
-
-        Self::with_context_and_diagnostics(config, context, diagnostics)
+        Self::build(config, Some(context), None)
     }
 
     /// Creates a new event loop with explicit loop context and diagnostics.
     pub fn with_context_and_diagnostics(
-        mut config: RalphConfig,
+        config: RalphConfig,
         context: LoopContext,
-        diagnostics: crate::diagnostics::DiagnosticsCollector,
+        diagnostics: DiagnosticsCollector,
     ) -> Self {
-        // Solo mode safety guard: force scratchpad enabled when no hats defined
-        if config.hats.is_empty() && !config.core.scratchpad.enabled {
-            warn!(
-                "core.scratchpad.enabled is false but no hats are defined. \
-                 Scratchpad is the only continuity mechanism in solo mode — forcing enabled."
-            );
-            config.core.scratchpad.enabled = true;
-        }
-
-        let registry = HatRegistry::from_config(&config);
-        let instruction_builder =
-            InstructionBuilder::with_events(config.core.clone(), config.events.clone());
-
-        let mut bus = EventBus::new();
-
-        // Per spec: "Hatless Ralph is constant — Cannot be replaced, overwritten, or configured away"
-        // Ralph is ALWAYS registered as the universal fallback for orphaned events.
-        // Custom hats are registered first (higher priority), Ralph catches everything else.
-        for hat in registry.all() {
-            bus.register(hat.clone());
-        }
-
-        // Always register Ralph as catch-all coordinator
-        // Per spec: "Ralph runs when no hat triggered — Universal fallback for orphaned events"
-        let ralph_hat = ralph_proto::Hat::new("ralph", "Ralph").subscribe("*"); // Subscribe to all events
-        bus.register(ralph_hat);
-
-        if registry.is_empty() {
-            debug!("Solo mode: Ralph is the only coordinator");
-        } else {
-            debug!(
-                "Multi-hat mode: {} custom hats + Ralph as fallback",
-                registry.len()
-            );
-        }
-
-        // Build skill registry from config
-        let mut skill_registry = if config.skills.enabled {
-            SkillRegistry::from_config(
-                &config.skills,
-                context.workspace(),
-                Some(config.cli.backend.as_str()),
-            )
-            .unwrap_or_else(|e| {
-                warn!(
-                    "Failed to build skill registry: {}, using empty registry",
-                    e
-                );
-                SkillRegistry::new(Some(config.cli.backend.as_str()))
-            })
-        } else {
-            SkillRegistry::new(Some(config.cli.backend.as_str()))
-        };
-
-        // Remove task/memory skills from the index when their config is disabled
-        if !config.tasks.enabled {
-            skill_registry.remove("ralph-tools-tasks");
-        }
-        if !config.memories.enabled {
-            skill_registry.remove("ralph-tools-memories");
-        }
-
-        let skill_index = if config.skills.enabled {
-            skill_registry.build_index(None)
-        } else {
-            String::new()
-        };
-
-        // When memories are enabled, add tasks CLI instructions alongside scratchpad
-        let ralph = HatlessRalph::new(
-            config.event_loop.completion_promise.clone(),
-            config.core.clone(),
-            &registry,
-            config.event_loop.starting_event.clone(),
-        )
-        .with_memories_enabled(config.memories.enabled)
-        .with_skill_index(skill_index)
-        .with_coordinator_fragments(
-            config
-                .coordinator_fragments()
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        );
-
-        // Read timestamped events path from marker file, fall back to default
-        // The marker file contains a relative path like ".ralph/events-20260127-123456.jsonl"
-        // which we resolve relative to the workspace root
-        let events_path = std::fs::read_to_string(context.current_events_marker())
-            .map(|s| {
-                let relative = s.trim();
-                context.workspace().join(relative)
-            })
-            .unwrap_or_else(|_| context.events_path());
-        let event_reader = EventReader::new(&events_path);
-
-        Self {
-            config,
-            registry,
-            bus,
-            state: LoopState::new(),
-            instruction_builder,
-            ralph,
-            robot_guidance: Vec::new(),
-            event_reader,
-            diagnostics,
-            loop_context: Some(context),
-            skill_registry,
-            robot_service: None,
-            gate_runner: Box::new(crate::gates::HookGateCommandRunner::new()),
-            iteration_start_head: None,
-            completion_gate: CompletionGate::NotGated,
-        }
+        Self::build(config, Some(context), Some(diagnostics))
     }
 
     /// Creates a new event loop with explicit diagnostics collector (for testing).
-    pub fn with_diagnostics(
+    pub fn with_diagnostics(config: RalphConfig, diagnostics: DiagnosticsCollector) -> Self {
+        Self::build(config, None, Some(diagnostics))
+    }
+
+    fn build(
         mut config: RalphConfig,
-        diagnostics: crate::diagnostics::DiagnosticsCollector,
+        loop_context: Option<LoopContext>,
+        diagnostics: Option<DiagnosticsCollector>,
     ) -> Self {
+        let workspace = loop_context
+            .as_ref()
+            .map_or(Path::new("."), LoopContext::workspace);
+        let diagnostics = diagnostics.unwrap_or_else(|| {
+            DiagnosticsCollector::new(workspace).unwrap_or_else(|e| {
+                debug!(
+                    "Failed to initialize diagnostics: {}, using disabled collector",
+                    e
+                );
+                DiagnosticsCollector::disabled()
+            })
+        });
+
         // Solo mode safety guard: force scratchpad enabled when no hats defined
         if config.hats.is_empty() && !config.core.scratchpad.enabled {
             warn!(
@@ -383,17 +282,11 @@ impl EventLoop {
 
         let mut bus = EventBus::new();
 
-        // Per spec: "Hatless Ralph is constant — Cannot be replaced, overwritten, or configured away"
-        // Ralph is ALWAYS registered as the universal fallback for orphaned events.
-        // Custom hats are registered first (higher priority), Ralph catches everything else.
+        // Custom subscriptions take priority. Ralph catches orphaned events.
         for hat in registry.all() {
             bus.register(hat.clone());
         }
-
-        // Always register Ralph as catch-all coordinator
-        // Per spec: "Ralph runs when no hat triggered — Universal fallback for orphaned events"
-        let ralph_hat = ralph_proto::Hat::new("ralph", "Ralph").subscribe("*"); // Subscribe to all events
-        bus.register(ralph_hat);
+        bus.register(Hat::new("ralph", "Ralph").subscribe("*"));
 
         if registry.is_empty() {
             debug!("Solo mode: Ralph is the only coordinator");
@@ -404,23 +297,17 @@ impl EventLoop {
             );
         }
 
-        // Build skill registry from config
-        let workspace_root = std::path::Path::new(".");
+        let backend = Some(config.cli.backend.as_str());
         let mut skill_registry = if config.skills.enabled {
-            SkillRegistry::from_config(
-                &config.skills,
-                workspace_root,
-                Some(config.cli.backend.as_str()),
-            )
-            .unwrap_or_else(|e| {
+            SkillRegistry::from_config(&config.skills, workspace, backend).unwrap_or_else(|e| {
                 warn!(
                     "Failed to build skill registry: {}, using empty registry",
                     e
                 );
-                SkillRegistry::new(Some(config.cli.backend.as_str()))
+                SkillRegistry::new(backend)
             })
         } else {
-            SkillRegistry::new(Some(config.cli.backend.as_str()))
+            SkillRegistry::new(backend)
         };
 
         // Remove task/memory skills from the index when their config is disabled
@@ -454,12 +341,14 @@ impl EventLoop {
                 .collect(),
         );
 
-        // Read events path from marker file, fall back to default if not present
-        // The marker file is written by run_loop_impl() at run startup
-        let events_path = std::fs::read_to_string(".ralph/current-events")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| ".ralph/events.jsonl".to_string());
-        let event_reader = EventReader::new(&events_path);
+        // Without an explicit context the configured marker is used verbatim,
+        // including its relative path for in-place runs.
+        let events_path = match &loop_context {
+            Some(ctx) => ctx.current_events_path(),
+            None => std::fs::read_to_string(".ralph/current-events")
+                .map(|path| PathBuf::from(path.trim()))
+                .unwrap_or_else(|_| crate::event_logger::EventLogger::DEFAULT_PATH.into()),
+        };
 
         Self {
             config,
@@ -469,14 +358,15 @@ impl EventLoop {
             instruction_builder,
             ralph,
             robot_guidance: Vec::new(),
-            event_reader,
+            event_reader: EventReader::new(events_path),
             diagnostics,
-            loop_context: None,
+            loop_context,
             skill_registry,
             robot_service: None,
             gate_runner: Box::new(crate::gates::HookGateCommandRunner::new()),
             iteration_start_head: None,
             completion_gate: CompletionGate::NotGated,
+            review: None,
         }
     }
 
@@ -924,6 +814,17 @@ impl EventLoop {
             warn!("Completion event with pending scratchpad tasks - trusting agent decision");
         }
 
+        if let Some(review) = &mut self.review {
+            let hat = self
+                .state
+                .last_active_hat_ids
+                .first()
+                .map_or("", HatId::as_str);
+            if let Err(rejected) = review.finish(hat) {
+                self.bus.publish(*rejected);
+                return None;
+            }
+        }
         info!("Completion event detected - terminating");
 
         // Log loop terminated
@@ -1149,7 +1050,9 @@ impl EventLoop {
             .iter()
             .find(|event| event.topic == "human.interact")
             .map(|event| {
-                Self::parse_human_interact_context(event.payload.as_deref().unwrap_or_default())
+                Value::Object(Self::parse_human_interact_context(
+                    event.payload.as_deref().unwrap_or_default(),
+                ))
             }))
     }
 
@@ -2400,6 +2303,138 @@ impl EventLoop {
         vec![]
     }
 
+    /// Reject missing or failed evidence before publishing an event to the bus.
+    fn validate_evidence(&self, event: Event, is_wave_event: bool) -> Event {
+        let blocked = |topic: &str, payload: &str, reason: String| {
+            self.diagnostics.log_orchestration(
+                self.state.iteration,
+                "jsonl",
+                crate::diagnostics::OrchestrationEvent::BackpressureTriggered { reason },
+            );
+            Event::new(topic, payload)
+        };
+        let payload = &event.payload;
+        match event.topic.as_str() {
+            "build.done" => {
+                let Some(evidence) = EventParser::parse_backpressure_evidence(payload) else {
+                    warn!("build.done rejected: missing backpressure evidence");
+                    return blocked(
+                        "build.blocked",
+                        "Missing backpressure evidence. Include 'tests: pass', 'lint: pass', 'typecheck: pass', 'audit: pass', 'coverage: pass', 'complexity: <score>', 'duplication: pass', 'performance: pass' (optional), 'specs: pass' (optional) in build.done payload.",
+                        "missing backpressure evidence".into(),
+                    );
+                };
+                if !evidence.all_passed() {
+                    warn!(
+                        tests = evidence.tests_passed,
+                        lint = evidence.lint_passed,
+                        typecheck = evidence.typecheck_passed,
+                        audit = evidence.audit_passed,
+                        coverage = evidence.coverage_passed,
+                        complexity = evidence.complexity_score,
+                        duplication = evidence.duplication_passed,
+                        performance = evidence.performance_regression,
+                        specs = evidence.specs_verified,
+                        "build.done rejected: backpressure checks failed"
+                    );
+
+                    let complexity = evidence
+                        .complexity_score
+                        .map(|value| format!("{value:.2}"))
+                        .unwrap_or_else(|| "missing".to_string());
+                    let performance = match evidence.performance_regression {
+                        Some(true) => "regression",
+                        Some(false) => "pass",
+                        None => "missing",
+                    };
+                    let specs = match evidence.specs_verified {
+                        Some(true) => "pass",
+                        Some(false) => "fail",
+                        None => "not reported",
+                    };
+
+                    return blocked(
+                        "build.blocked",
+                        "Backpressure checks failed. Fix tests/lint/typecheck/audit/coverage/complexity/duplication/specs before emitting build.done.",
+                        format!(
+                            "backpressure checks failed: tests={}, lint={}, typecheck={}, audit={}, coverage={}, complexity={}, duplication={}, performance={}, specs={}",
+                            evidence.tests_passed,
+                            evidence.lint_passed,
+                            evidence.typecheck_passed,
+                            evidence.audit_passed,
+                            evidence.coverage_passed,
+                            complexity,
+                            evidence.duplication_passed,
+                            performance,
+                            specs
+                        ),
+                    );
+                }
+                self.warn_on_mutation_evidence(&evidence);
+            }
+            // Wave reviews are read-only and don't run tests or builds.
+            "review.done" if !is_wave_event => {
+                let Some(evidence) = EventParser::parse_review_evidence(payload) else {
+                    warn!("review.done rejected: missing verification evidence");
+                    return blocked(
+                        "review.blocked",
+                        "Missing verification evidence. Include 'tests: pass' and 'build: pass' in review.done payload.",
+                        "missing review verification evidence".into(),
+                    );
+                };
+                if !evidence.is_verified() {
+                    warn!(
+                        tests = evidence.tests_passed,
+                        build = evidence.build_passed,
+                        "review.done rejected: verification checks failed"
+                    );
+                    return blocked(
+                        "review.blocked",
+                        "Review verification failed. Run tests and build before emitting review.done.",
+                        format!(
+                            "review verification failed: tests={}, build={}",
+                            evidence.tests_passed, evidence.build_passed
+                        ),
+                    );
+                }
+            }
+            "verify.passed" => {
+                let Some(report) = EventParser::parse_quality_report(payload) else {
+                    warn!("verify.passed rejected: missing quality report");
+                    return blocked(
+                        "verify.failed",
+                        "Missing quality report. Include quality.tests, quality.coverage, quality.lint, quality.audit, quality.mutation, quality.complexity in verify.passed payload.",
+                        "missing quality report".into(),
+                    );
+                };
+                if !report.meets_thresholds() {
+                    let failed = report.failed_dimensions();
+                    let reason = if failed.is_empty() {
+                        "quality thresholds failed".to_string()
+                    } else {
+                        format!("quality thresholds failed: {}", failed.join(", "))
+                    };
+
+                    warn!(
+                        failed_dimensions = ?failed,
+                        "verify.passed rejected: quality thresholds failed"
+                    );
+
+                    return blocked(
+                        "verify.failed",
+                        "Quality thresholds failed. Include quality.tests, quality.coverage, quality.lint, quality.audit, quality.mutation, quality.complexity with thresholds in verify.passed payload.",
+                        reason,
+                    );
+                }
+            }
+            "verify.failed" if EventParser::parse_quality_report(payload).is_none() => {
+                warn!("verify.failed missing quality report");
+            }
+            _ => {}
+        }
+        event
+    }
+
     fn warn_on_mutation_evidence(&self, evidence: &crate::event_parser::BackpressureEvidence) {
         let threshold = self.config.event_loop.mutation_score_warn_threshold;
 
@@ -2462,26 +2497,15 @@ impl EventLoop {
         }
     }
 
-    fn parse_human_interact_context(payload: &str) -> Value {
-        let mut context = match serde_json::from_str::<Value>(payload) {
-            Ok(Value::Object(map)) => map,
-            Ok(value) => {
-                let mut map = Map::new();
-                map.insert("question".to_string(), value);
-                map
+    fn parse_human_interact_context(payload: &str) -> Map<String, Value> {
+        let raw_question = || Value::String(payload.to_owned());
+        match serde_json::from_str(payload).unwrap_or_else(|_| raw_question()) {
+            Value::Object(mut context) => {
+                context.entry("question").or_insert_with(raw_question);
+                context
             }
-            Err(_) => {
-                let mut map = Map::new();
-                map.insert("question".to_string(), Value::String(payload.to_string()));
-                map
-            }
-        };
-
-        if !context.contains_key("question") {
-            context.insert("question".to_string(), Value::String(payload.to_string()));
+            question => Map::from_iter([("question".to_string(), question)]),
         }
-
-        Value::Object(context)
     }
 
     fn is_restart_request_payload(payload: &str) -> bool {
@@ -2658,7 +2682,8 @@ impl EventLoop {
         let cancellation_topic = self.config.event_loop.cancellation_promise.clone();
         let total_events = events.len();
         for (index, event) in events.into_iter().enumerate() {
-            let payload = event.payload.clone().unwrap_or_default();
+            let is_wave_event = event.is_wave_event();
+            let payload = event.payload.unwrap_or_default();
 
             // Gates run before any topic-specific handling, so a gated
             // completion promise or cancel that fails is never acted on.
@@ -2681,7 +2706,7 @@ impl EventLoop {
 
             if event.topic.as_str() == "human.guidance" {
                 self.state.unacknowledged_guidance.push(payload.clone());
-                validated_events.push(Event::new(event.topic.as_str(), &payload));
+                validated_events.push(Event::new(event.topic, payload));
                 continue;
             }
 
@@ -2692,7 +2717,7 @@ impl EventLoop {
                     "human.guidance acknowledged"
                 );
                 self.state.unacknowledged_guidance.clear();
-                validated_events.push(Event::new(event.topic.as_str(), &payload));
+                validated_events.push(Event::new(event.topic, payload));
                 continue;
             }
 
@@ -2722,197 +2747,18 @@ impl EventLoop {
                 continue;
             }
 
-            if event.topic == "build.done" {
-                // Validate build.done events have backpressure evidence
-                if let Some(evidence) = EventParser::parse_backpressure_evidence(&payload) {
-                    if evidence.all_passed() {
-                        self.warn_on_mutation_evidence(&evidence);
-                        validated_events.push(Event::new(event.topic.as_str(), &payload));
-                    } else {
-                        // Evidence present but checks failed - synthesize build.blocked
-                        warn!(
-                            tests = evidence.tests_passed,
-                            lint = evidence.lint_passed,
-                            typecheck = evidence.typecheck_passed,
-                            audit = evidence.audit_passed,
-                            coverage = evidence.coverage_passed,
-                            complexity = evidence.complexity_score,
-                            duplication = evidence.duplication_passed,
-                            performance = evidence.performance_regression,
-                            specs = evidence.specs_verified,
-                            "build.done rejected: backpressure checks failed"
-                        );
-
-                        let complexity = evidence
-                            .complexity_score
-                            .map(|value| format!("{value:.2}"))
-                            .unwrap_or_else(|| "missing".to_string());
-                        let performance = match evidence.performance_regression {
-                            Some(true) => "regression".to_string(),
-                            Some(false) => "pass".to_string(),
-                            None => "missing".to_string(),
-                        };
-                        let specs = match evidence.specs_verified {
-                            Some(true) => "pass".to_string(),
-                            Some(false) => "fail".to_string(),
-                            None => "not reported".to_string(),
-                        };
-
-                        self.diagnostics.log_orchestration(
-                            self.state.iteration,
-                            "jsonl",
-                            crate::diagnostics::OrchestrationEvent::BackpressureTriggered {
-                                reason: format!(
-                                    "backpressure checks failed: tests={}, lint={}, typecheck={}, audit={}, coverage={}, complexity={}, duplication={}, performance={}, specs={}",
-                                    evidence.tests_passed,
-                                    evidence.lint_passed,
-                                    evidence.typecheck_passed,
-                                    evidence.audit_passed,
-                                    evidence.coverage_passed,
-                                    complexity,
-                                    evidence.duplication_passed,
-                                    performance,
-                                    specs
-                                ),
-                            },
-                        );
-
-                        validated_events.push(Event::new(
-                            "build.blocked",
-                            "Backpressure checks failed. Fix tests/lint/typecheck/audit/coverage/complexity/duplication/specs before emitting build.done.",
-                        ));
-                    }
-                } else {
-                    // No evidence found - synthesize build.blocked
-                    warn!("build.done rejected: missing backpressure evidence");
-
-                    self.diagnostics.log_orchestration(
-                        self.state.iteration,
-                        "jsonl",
-                        crate::diagnostics::OrchestrationEvent::BackpressureTriggered {
-                            reason: "missing backpressure evidence".to_string(),
-                        },
-                    );
-
-                    validated_events.push(Event::new(
-                        "build.blocked",
-                        "Missing backpressure evidence. Include 'tests: pass', 'lint: pass', 'typecheck: pass', 'audit: pass', 'coverage: pass', 'complexity: <score>', 'duplication: pass', 'performance: pass' (optional), 'specs: pass' (optional) in build.done payload.",
-                    ));
-                }
-            } else if event.topic == "review.done" && !event.is_wave_event() {
-                // Validate review.done events have verification evidence.
-                // Wave worker events skip this — wave reviews are read-only
-                // and don't run tests/builds.
-                if let Some(evidence) = EventParser::parse_review_evidence(&payload) {
-                    if evidence.is_verified() {
-                        validated_events.push(Event::new(event.topic.as_str(), &payload));
-                    } else {
-                        // Evidence present but checks failed - synthesize review.blocked
-                        warn!(
-                            tests = evidence.tests_passed,
-                            build = evidence.build_passed,
-                            "review.done rejected: verification checks failed"
-                        );
-
-                        self.diagnostics.log_orchestration(
-                            self.state.iteration,
-                            "jsonl",
-                            crate::diagnostics::OrchestrationEvent::BackpressureTriggered {
-                                reason: format!(
-                                    "review verification failed: tests={}, build={}",
-                                    evidence.tests_passed, evidence.build_passed
-                                ),
-                            },
-                        );
-
-                        validated_events.push(Event::new(
-                            "review.blocked",
-                            "Review verification failed. Run tests and build before emitting review.done.",
-                        ));
-                    }
-                } else {
-                    // No evidence found - synthesize review.blocked
-                    warn!("review.done rejected: missing verification evidence");
-
-                    self.diagnostics.log_orchestration(
-                        self.state.iteration,
-                        "jsonl",
-                        crate::diagnostics::OrchestrationEvent::BackpressureTriggered {
-                            reason: "missing review verification evidence".to_string(),
-                        },
-                    );
-
-                    validated_events.push(Event::new(
-                        "review.blocked",
-                        "Missing verification evidence. Include 'tests: pass' and 'build: pass' in review.done payload.",
-                    ));
-                }
-            } else if event.topic == "verify.passed" {
-                if let Some(report) = EventParser::parse_quality_report(&payload) {
-                    if report.meets_thresholds() {
-                        validated_events.push(Event::new(event.topic.as_str(), &payload));
-                    } else {
-                        let failed = report.failed_dimensions();
-                        let reason = if failed.is_empty() {
-                            "quality thresholds failed".to_string()
-                        } else {
-                            format!("quality thresholds failed: {}", failed.join(", "))
-                        };
-
-                        warn!(
-                            failed_dimensions = ?failed,
-                            "verify.passed rejected: quality thresholds failed"
-                        );
-
-                        self.diagnostics.log_orchestration(
-                            self.state.iteration,
-                            "jsonl",
-                            crate::diagnostics::OrchestrationEvent::BackpressureTriggered {
-                                reason,
-                            },
-                        );
-
-                        validated_events.push(Event::new(
-                            "verify.failed",
-                            "Quality thresholds failed. Include quality.tests, quality.coverage, quality.lint, quality.audit, quality.mutation, quality.complexity with thresholds in verify.passed payload.",
-                        ));
-                    }
-                } else {
-                    // No quality report found - synthesize verify.failed
-                    warn!("verify.passed rejected: missing quality report");
-
-                    self.diagnostics.log_orchestration(
-                        self.state.iteration,
-                        "jsonl",
-                        crate::diagnostics::OrchestrationEvent::BackpressureTriggered {
-                            reason: "missing quality report".to_string(),
-                        },
-                    );
-
-                    validated_events.push(Event::new(
-                        "verify.failed",
-                        "Missing quality report. Include quality.tests, quality.coverage, quality.lint, quality.audit, quality.mutation, quality.complexity in verify.passed payload.",
-                    ));
-                }
-            } else if event.topic == "verify.failed" {
-                if EventParser::parse_quality_report(&payload).is_none() {
-                    warn!("verify.failed missing quality report");
-                }
-                validated_events.push(Event::new(event.topic.as_str(), &payload));
-            } else {
-                // Non-backpressure events pass through unchanged
-                validated_events.push(Event::new(event.topic.as_str(), &payload));
-            }
+            let event = Event::new(event.topic, payload);
+            validated_events.push(self.validate_evidence(event, is_wave_event));
         }
         validated_events.extend(blocked_wave_events);
 
         // Track build.blocked events for thrashing detection
-        let blocked_events: Vec<_> = validated_events
+        let mut has_blocked_event = false;
+        for blocked_event in validated_events
             .iter()
-            .filter(|e| e.topic == "build.blocked".into())
-            .collect();
-
-        for blocked_event in &blocked_events {
+            .filter(|e| e.topic.as_str() == "build.blocked")
+        {
+            has_blocked_event = true;
             let task_id = Self::extract_task_id(&blocked_event.payload);
 
             let count = self
@@ -2961,8 +2807,6 @@ impl EventLoop {
         }
 
         // Track hat-level blocking for legacy thrashing detection
-        let has_blocked_event = !blocked_events.is_empty();
-
         if has_blocked_event {
             self.state.consecutive_blocked += 1;
         } else {
@@ -2976,18 +2820,12 @@ impl EventLoop {
         let mut response_event = None;
         let mut human_interact_context = None;
         let mut events_arrived_during_robot_wait = Vec::new();
-        let ask_human_idx = validated_events
+        if let Some(ask_event) = validated_events
             .iter()
-            .position(|e| e.topic == "human.interact".into());
-
-        if let Some(idx) = ask_human_idx {
-            let ask_event = &validated_events[idx];
-            let payload = ask_event.payload.clone();
-
-            let mut context = match Self::parse_human_interact_context(&payload) {
-                Value::Object(map) => map,
-                _ => Map::new(),
-            };
+            .find(|e| e.topic.as_str() == "human.interact")
+        {
+            let payload = &ask_event.payload;
+            let mut context = Self::parse_human_interact_context(payload);
             context
                 .entry("iteration".to_string())
                 .or_insert_with(|| Value::from(self.state.iteration));
@@ -3153,9 +2991,9 @@ impl EventLoop {
 
         let intervening_count = events_arrived_during_robot_wait.len();
         for (index, event) in events_arrived_during_robot_wait.into_iter().enumerate() {
-            let payload = event.payload.clone();
+            let payload = &event.payload;
 
-            if let Some(blocked) = self.gate_event(event.topic.as_str(), &payload) {
+            if let Some(blocked) = self.gate_event(event.topic.as_str(), payload) {
                 validated_events.push(blocked);
                 continue;
             }
@@ -3171,7 +3009,7 @@ impl EventLoop {
             }
 
             if event.topic.as_str() == "human.guidance" {
-                self.state.unacknowledged_guidance.push(payload);
+                self.state.unacknowledged_guidance.push(payload.clone());
                 validated_events.push(event);
                 continue;
             }

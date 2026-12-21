@@ -1,14 +1,42 @@
 use anyhow::Result;
-use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, PaginatedRequestParams};
+use rmcp::{RoleClient, ServiceExt, service::RunningService};
 use serde_json::{Map, Value, json};
 
 use ralph_api::{ApiConfig, mcp::RalphMcpServer};
 
-fn test_config(workspace_root: std::path::PathBuf) -> ApiConfig {
-    ApiConfig {
-        workspace_root,
-        ..ApiConfig::default()
+struct TestServer {
+    client: RunningService<RoleClient, ()>,
+    handle: tokio::task::JoinHandle<Result<()>>,
+    _workspace: tempfile::TempDir,
+}
+
+impl TestServer {
+    async fn start() -> Result<Self> {
+        let workspace = tempfile::tempdir()?;
+        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+        let config = ApiConfig {
+            workspace_root: workspace.path().to_path_buf(),
+            ..ApiConfig::default()
+        };
+        let handle = tokio::spawn(async move {
+            let server = RalphMcpServer::new(config)?;
+            let running = server.serve(server_transport).await?;
+            let _ = running.waiting().await?;
+            anyhow::Ok(())
+        });
+
+        let client = ().serve(client_transport).await?;
+        Ok(Self {
+            client,
+            handle,
+            _workspace: workspace,
+        })
+    }
+
+    async fn stop(self) -> Result<()> {
+        self.client.cancel().await?;
+        self.handle.await?
     }
 }
 
@@ -21,18 +49,8 @@ fn obj(value: Value) -> Map<String, Value> {
 
 #[tokio::test]
 async fn mcp_lists_expected_tools() -> Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
-    let server_config = test_config(workspace.path().to_path_buf());
-
-    let server_handle = tokio::spawn(async move {
-        let server = RalphMcpServer::new(server_config)?;
-        let running = server.serve(server_transport).await?;
-        let _ = running.waiting().await?;
-        anyhow::Ok(())
-    });
-
-    let client = ().serve(client_transport).await?;
+    let server = TestServer::start().await?;
+    let client = &server.client;
     let tools = client.peer().list_all_tools().await?;
     let names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
     assert!(names.contains(&"task_list"));
@@ -46,25 +64,13 @@ async fn mcp_lists_expected_tools() -> Result<()> {
     assert!(names.contains(&"stream_next"));
     assert!(!names.contains(&"_internal_publish"));
 
-    client.cancel().await?;
-    server_handle.await??;
-    Ok(())
+    server.stop().await
 }
 
 #[tokio::test]
 async fn mcp_call_tool_round_trips_structured_results() -> Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
-    let server_config = test_config(workspace.path().to_path_buf());
-
-    let server_handle = tokio::spawn(async move {
-        let server = RalphMcpServer::new(server_config)?;
-        let running = server.serve(server_transport).await?;
-        let _ = running.waiting().await?;
-        anyhow::Ok(())
-    });
-
-    let client = ().serve(client_transport).await?;
+    let server = TestServer::start().await?;
+    let client = &server.client;
     let created = client
         .peer()
         .call_tool(
@@ -91,25 +97,13 @@ async fn mcp_call_tool_round_trips_structured_results() -> Result<()> {
         "task-mcp-1"
     );
 
-    client.cancel().await?;
-    server_handle.await??;
-    Ok(())
+    server.stop().await
 }
 
 #[tokio::test]
 async fn mcp_returns_tool_errors_for_invalid_arguments() -> Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
-    let server_config = test_config(workspace.path().to_path_buf());
-
-    let server_handle = tokio::spawn(async move {
-        let server = RalphMcpServer::new(server_config)?;
-        let running = server.serve(server_transport).await?;
-        let _ = running.waiting().await?;
-        anyhow::Ok(())
-    });
-
-    let client = ().serve(client_transport).await?;
+    let server = TestServer::start().await?;
+    let client = &server.client;
     let result = client
         .peer()
         .call_tool(
@@ -123,25 +117,13 @@ async fn mcp_returns_tool_errors_for_invalid_arguments() -> Result<()> {
         "INVALID_PARAMS"
     );
 
-    client.cancel().await?;
-    server_handle.await??;
-    Ok(())
+    server.stop().await
 }
 
 #[tokio::test]
 async fn mcp_stream_tools_support_polling() -> Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
-    let server_config = test_config(workspace.path().to_path_buf());
-
-    let server_handle = tokio::spawn(async move {
-        let server = RalphMcpServer::new(server_config)?;
-        let running = server.serve(server_transport).await?;
-        let _ = running.waiting().await?;
-        anyhow::Ok(())
-    });
-
-    let client = ().serve(client_transport).await?;
+    let server = TestServer::start().await?;
+    let client = &server.client;
     let subscribed = client
         .peer()
         .call_tool(
@@ -218,25 +200,13 @@ async fn mcp_stream_tools_support_polling() -> Result<()> {
         .await?;
     assert_eq!(unsubscribe.is_error, Some(false));
 
-    client.cancel().await?;
-    server_handle.await??;
-    Ok(())
+    server.stop().await
 }
 
 #[tokio::test]
 async fn mcp_accepts_paginated_tools_requests() -> Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
-    let server_config = test_config(workspace.path().to_path_buf());
-
-    let server_handle = tokio::spawn(async move {
-        let server = RalphMcpServer::new(server_config)?;
-        let running = server.serve(server_transport).await?;
-        let _ = running.waiting().await?;
-        anyhow::Ok(())
-    });
-
-    let client = ().serve(client_transport).await?;
+    let server = TestServer::start().await?;
+    let client = &server.client;
     let result = client
         .peer()
         .list_tools(Some(
@@ -245,7 +215,5 @@ async fn mcp_accepts_paginated_tools_requests() -> Result<()> {
         .await?;
     assert_ne!(result.tools, [] as [rmcp::model::Tool; 0]);
 
-    client.cancel().await?;
-    server_handle.await??;
-    Ok(())
+    server.stop().await
 }

@@ -1,7 +1,7 @@
-use crate::state::{ExportOutcome, TuiState};
+use crate::state::{ExportOutcome, GuidanceMode, GuidanceResult, TuiState};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style},
+    style::Color,
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Widget},
 };
@@ -15,53 +15,42 @@ impl<'a> Footer<'a> {
     pub fn new(state: &'a TuiState) -> Self {
         Self { state }
     }
-}
 
-impl Widget for Footer<'_> {
-    fn render(self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
-        // Render block with top border as separator
-        let block = Block::default().borders(Borders::TOP);
-        let inner_area = block.inner(area);
-        block.render(area, buf);
+    /// Guidance takes priority over export feedback, then search and the default status.
+    fn overlay(&self) -> Option<Line<'_>> {
+        fn message<'a>(text: impl Into<std::borrow::Cow<'a, str>>, color: Color) -> Line<'a> {
+            Line::from(vec![Span::raw(" "), Span::styled(text, color)])
+        }
 
         // Guidance input mode takes priority
         if let Some(mode) = self.state.guidance_mode {
             let label = match mode {
-                crate::state::GuidanceMode::Next => "guidance (next)",
-                crate::state::GuidanceMode::Now => "guidance (now!)",
+                GuidanceMode::Next => "guidance (next)",
+                GuidanceMode::Now => "guidance (now!)",
             };
             let line = Line::from(vec![
                 Span::raw(" "),
-                Span::styled(format!("{}: ", label), Style::default().fg(Color::Yellow)),
+                Span::styled(format!("{}: ", label), Color::Yellow),
                 Span::raw(&self.state.guidance_input),
-                Span::styled("\u{2588}", Style::default().fg(Color::Yellow)), // block cursor
+                Span::styled("\u{2588}", Color::Yellow), // block cursor
             ]);
-            Paragraph::new(line).render(inner_area, buf);
-            return;
+            return Some(line);
         }
 
         // Guidance flash (brief after attempting send)
         if let Some((mode, result)) = self.state.active_guidance_flash() {
             let (msg, color) = match (mode, result) {
-                (crate::state::GuidanceMode::Next, crate::state::GuidanceResult::Queued) => {
+                (GuidanceMode::Next, GuidanceResult::Queued) => {
                     ("\u{2713} guidance queued (next)", Color::Green)
                 }
-                (crate::state::GuidanceMode::Now, crate::state::GuidanceResult::Sent) => {
+                (GuidanceMode::Now, GuidanceResult::Sent) => {
                     ("\u{2713} guidance sent (now!)", Color::Green)
                 }
-                (_, crate::state::GuidanceResult::Failed) => {
-                    ("\u{2717} failed to send guidance", Color::Red)
-                }
-                // Shouldn't happen, but degrade gracefully
+                // A failed send or unexpected mode/result combination.
                 _ => ("\u{2717} failed to send guidance", Color::Red),
             };
 
-            let line = Line::from(vec![
-                Span::raw(" "),
-                Span::styled(msg, Style::default().fg(color)),
-            ]);
-            Paragraph::new(line).render(inner_area, buf);
-            return;
+            return Some(message(msg, color));
         }
 
         // Export flash (brief after writing iteration buffers)
@@ -81,53 +70,50 @@ impl Widget for Footer<'_> {
                 ),
             };
 
-            let line = Line::from(vec![
-                Span::raw(" "),
-                Span::styled(msg, Style::default().fg(color)),
-            ]);
-            Paragraph::new(line).render(inner_area, buf);
-            return;
+            return Some(message(msg, color));
         }
 
         // If search state has an active query, render search display
         if let Some(query) = &self.state.search_state.query {
+            let matches = self.state.search_state.matches.len();
             let match_info = if query.is_empty() {
                 // Still typing the query; no count to show yet.
                 String::new()
-            } else if self.state.search_state.matches.is_empty() {
+            } else if matches == 0 {
                 "no matches".to_string()
             } else {
-                format!(
-                    "{}/{}",
-                    self.state.search_state.current_match + 1,
-                    self.state.search_state.matches.len()
-                )
+                format!("{}/{}", self.state.search_state.current_match + 1, matches)
             };
 
             let line = Line::from(vec![
                 Span::raw(" "),
-                Span::styled(
-                    format!("Search: {} ", query),
-                    Style::default().fg(Color::Yellow),
-                ),
-                Span::styled(match_info, Style::default().fg(Color::Cyan)),
+                Span::styled(format!("Search: {} ", query), Color::Yellow),
+                Span::styled(match_info, Color::Cyan),
             ]);
 
-            Paragraph::new(line).render(inner_area, buf);
-            return;
+            return Some(line);
         }
 
-        // Show search input prompt (legacy fallback for when search_query is used)
         if !self.state.search_query.is_empty() {
             let prompt = if self.state.search_forward { "/" } else { "?" };
-            let line = Line::from(vec![
-                Span::raw(" "),
-                Span::styled(
-                    format!("{}{}", prompt, self.state.search_query),
-                    Style::default().fg(Color::Yellow),
-                ),
-            ]);
+            let line = message(
+                format!("{prompt}{}", self.state.search_query),
+                Color::Yellow,
+            );
+            return Some(line);
+        }
+        None
+    }
+}
 
+impl Widget for Footer<'_> {
+    fn render(self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+        // Render block with top border as separator
+        let block = Block::default().borders(Borders::TOP);
+        let inner_area = block.inner(area);
+        block.render(area, buf);
+
+        if let Some(line) = self.overlay() {
             Paragraph::new(line).render(inner_area, buf);
             return;
         }
@@ -142,46 +128,30 @@ impl Widget for Footer<'_> {
         {
             left_spans.push(Span::styled(
                 format!("▶ New: iter {} ", iter_num),
-                Style::default().fg(Color::Green),
+                Color::Green,
             ));
             left_spans.push(Span::raw("│ "));
         }
 
-        // Show total elapsed time (default to 00:00 if loop hasn't started)
-        let elapsed_display = if let Some(elapsed) = self.state.get_loop_elapsed() {
-            let total_secs = elapsed.as_secs();
-            let mins = total_secs / 60;
-            let secs = total_secs % 60;
-            format!("Total Time Elapsed: {mins:02}:{secs:02}")
-        } else {
-            "Total Time Elapsed: 00:00".to_string()
-        };
-        left_spans.push(Span::raw(elapsed_display));
-        if inner_area.width >= 58 {
-            left_spans.push(Span::raw(" │ "));
-            left_spans.push(Span::styled(
-                "e export E all",
-                Style::default().fg(Color::DarkGray),
-            ));
+        let seconds = self.state.get_loop_elapsed().unwrap_or_default().as_secs();
+        left_spans.push(Span::raw(format!(
+            "Total Time Elapsed: {:02}:{:02}",
+            seconds / 60,
+            seconds % 60
+        )));
+        for (visible, text) in [
+            (inner_area.width >= 58, "e export E all"),
+            (self.state.mouse_capture_enabled, "Mouse: scroll (m)"),
+        ] {
+            if visible {
+                left_spans.push(Span::raw(" │ "));
+                left_spans.push(Span::styled(text, Color::DarkGray));
+            }
         }
-        if self.state.mouse_capture_enabled {
-            left_spans.push(Span::raw(" │ "));
-            left_spans.push(Span::styled(
-                "Mouse: scroll (m)",
-                Style::default().fg(Color::DarkGray),
-            ));
-        }
-
-        let indicator_text = if self.state.loop_completed {
-            "■ DONE"
+        let (indicator_text, indicator_style) = if self.state.loop_completed {
+            ("■ DONE", Color::Blue)
         } else {
-            "◉ ACTIVE"
-        };
-
-        let indicator_style = if self.state.loop_completed {
-            Style::default().fg(Color::Blue)
-        } else {
-            Style::default().fg(Color::Green)
+            ("◉ ACTIVE", Color::Green)
         };
 
         // Calculate left content width for layout
@@ -189,13 +159,13 @@ impl Widget for Footer<'_> {
 
         // Use horizontal layout: left content | flexible spacer | right indicator
         let chunks = Layout::horizontal([
-            Constraint::Length(left_content_width as u16), // Alert + " Last: event"
+            Constraint::Length(left_content_width as u16), // Alert, time and shortcuts
             Constraint::Fill(1),                           // Flexible spacer
             Constraint::Length((indicator_text.len() + 2) as u16), // "indicator "
         ])
         .split(inner_area);
 
-        // Render left side (alert + last event)
+        // Render the status and right-aligned indicator.
         let left = Line::from(left_spans);
         Paragraph::new(left).render(chunks[0], buf);
 
@@ -216,31 +186,14 @@ pub fn render(state: &TuiState) -> Footer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
+    use crate::widgets::tests::{assert_hides, assert_shows, render_bar};
 
     fn render_to_string(state: &TuiState) -> String {
         render_to_string_with_width(state, 80)
     }
 
     fn render_to_string_with_width(state: &TuiState, width: u16) -> String {
-        // Height of 2: 1 for top border + 1 for content
-        let backend = TestBackend::new(width, 2);
-        let mut terminal = Terminal::new(backend).unwrap();
-
-        terminal
-            .draw(|f| {
-                let widget = render(state);
-                f.render_widget(widget, f.area());
-            })
-            .unwrap();
-
-        let buffer = terminal.backend().buffer();
-        buffer
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>()
+        render_bar(render(state), width)
     }
 
     // =========================================================================
@@ -258,11 +211,7 @@ mod tests {
         let text = render_to_string(&state);
 
         // Then output contains "▶ New: iter 5"
-        assert!(
-            text.contains("▶ New: iter 5"),
-            "should show new iteration alert, got: {}",
-            text
-        );
+        assert_shows(&text, "▶ New: iter 5");
     }
 
     #[test]
@@ -276,11 +225,7 @@ mod tests {
         let text = render_to_string(&state);
 
         // Then no alert is shown
-        assert!(
-            !text.contains("▶ New:"),
-            "should NOT show alert when following_latest=true, got: {}",
-            text
-        );
+        assert_hides(&text, "▶ New:");
     }
 
     #[test]
@@ -297,11 +242,7 @@ mod tests {
         let text = render_to_string(&state);
 
         // Then output contains "Total Time Elapsed: MM:SS" format
-        assert!(
-            text.contains("Total Time Elapsed: 02:30"),
-            "should show 'Total Time Elapsed: 02:30', got: {}",
-            text
-        );
+        assert_shows(&text, "Total Time Elapsed: 02:30");
     }
 
     #[test]
@@ -322,6 +263,33 @@ mod tests {
     }
 
     #[test]
+    fn guidance_temporarily_replaces_search_and_reports_delivery() {
+        use crate::{dispatch_action, input::Action};
+        let mut state = TuiState::new();
+        state.search_query = "needle".into();
+        state.search_forward = false;
+        for (action, label, success, message) in [
+            (Action::GuidanceNext, "next", true, "guidance queued (next)"),
+            (
+                Action::GuidanceNow,
+                "now!",
+                false,
+                "failed to send guidance",
+            ),
+        ] {
+            dispatch_action(action, &mut state, 10);
+            state.guidance_input = "verify".into();
+            let input = render_to_string(&state);
+            assert!(input.contains(&format!("guidance ({label}): verify")));
+            assert!(!input.contains("needle"));
+            assert_eq!(state.send_guidance(), success);
+            assert!(render_to_string(&state).contains(message));
+            state.guidance_flash = None;
+            assert!(render_to_string(&state).contains("?needle"));
+        }
+    }
+
+    #[test]
     fn footer_shows_search_query() {
         // Given search_state has an active query
         let mut state = TuiState::new();
@@ -332,16 +300,8 @@ mod tests {
         let text = render_to_string(&state);
 
         // Then output contains "Search: test 1/2"
-        assert!(
-            text.contains("Search: test"),
-            "should show search query, got: {}",
-            text
-        );
-        assert!(
-            text.contains("1/2"),
-            "should show match position, got: {}",
-            text
-        );
+        assert_shows(&text, "Search: test");
+        assert_shows(&text, "1/2");
     }
 
     #[test]
@@ -355,11 +315,7 @@ mod tests {
         let text = render_to_string(&state);
 
         // Then output contains "no matches"
-        assert!(
-            text.contains("no matches"),
-            "should show no matches indicator, got: {}",
-            text
-        );
+        assert_shows(&text, "no matches");
     }
 
     #[test]
@@ -399,19 +355,11 @@ mod tests {
     fn footer_shows_mouse_mode() {
         let mut state = TuiState::new();
         let select_text = render_to_string(&state);
-        assert!(
-            !select_text.contains("Mouse:"),
-            "should keep default footer uncluttered when mouse capture is off, got: {}",
-            select_text
-        );
+        assert_hides(&select_text, "Mouse:");
 
         state.mouse_capture_enabled = true;
         let scroll_text = render_to_string(&state);
-        assert!(
-            scroll_text.contains("Mouse: scroll (m)"),
-            "should show scroll mode when mouse capture enabled, got: {}",
-            scroll_text
-        );
+        assert_shows(&scroll_text, "Mouse: scroll (m)");
     }
 
     #[test]
@@ -419,11 +367,7 @@ mod tests {
         let state = TuiState::new();
         let text = render_to_string(&state);
 
-        assert!(
-            text.contains("e export E all"),
-            "should show export key hint, got: {}",
-            text
-        );
+        assert_shows(&text, "e export E all");
     }
 
     #[test]
@@ -440,16 +384,8 @@ mod tests {
 
         let text = render_to_string(&state);
 
-        assert!(
-            text.contains("exported current iteration"),
-            "should show export success, got: {}",
-            text
-        );
-        assert!(
-            text.contains(".ralph/tui-exports/ralph-tui-current.txt"),
-            "should show relative export path, got: {}",
-            text
-        );
+        assert_shows(&text, "exported current iteration");
+        assert_shows(&text, ".ralph/tui-exports/ralph-tui-current.txt");
     }
 
     #[test]
@@ -465,10 +401,6 @@ mod tests {
 
         let text = render_to_string(&state);
 
-        assert!(
-            text.contains("export all iterations failed: permission denied"),
-            "should show export failure, got: {}",
-            text
-        );
+        assert_shows(&text, "export all iterations failed: permission denied");
     }
 }

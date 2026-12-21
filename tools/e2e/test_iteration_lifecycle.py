@@ -5,7 +5,6 @@ These tests validate that:
 2. Max iterations causes termination with exit code 2
 3. Completion requires dual confirmation
 4. Fresh context is provided each iteration (scratchpad re-read)
-5. Exit codes match spec
 
 Per AGENTS.md Tenet #1: Fresh Context Is Reliability
 Per AGENTS.md Tenet #2: Backpressure Over Prescription (LLM-as-judge)
@@ -447,42 +446,6 @@ async def test_fresh_context_scratchpad_reread(
 
 
 # ============================================================================
-# Exit Code Verification Tests
-# ============================================================================
-
-
-@pytest.mark.asyncio
-@pytest.mark.e2e
-@pytest.mark.requires_tmux
-async def test_exit_code_documentation(
-    iteration_evidence_dir: Path,
-):
-    """Document expected exit codes per spec.
-
-    Per spec:
-    - 0 = Completed (LOOP_COMPLETE)
-    - 1 = Stopped/ConsecutiveFailures
-    - 2 = MaxIterations/MaxRuntime/MaxCost
-    - 130 = Interrupted (SIGINT)
-
-    This test documents the expected exit codes for reference.
-    """
-    exit_codes = {
-        0: "Completed - LOOP_COMPLETE detected",
-        1: "Stopped - ConsecutiveFailures, LoopThrashing, or manual stop",
-        2: "Limit - MaxIterations, MaxRuntime, or MaxCost exceeded",
-        130: "Interrupted - SIGINT (128 + 2)",
-    }
-
-    # Save documentation
-    doc_path = iteration_evidence_dir / "exit_codes.json"
-    doc_path.write_text(json.dumps(exit_codes, indent=2))
-
-    # This test always passes - it's documentation
-    assert True
-
-
-# ============================================================================
 # Helper Tests for Infrastructure
 # ============================================================================
 
@@ -491,13 +454,6 @@ async def test_exit_code_documentation(
 @pytest.mark.e2e
 async def test_iteration_capture_pattern_matching():
     """Test that IterationCapture correctly extracts iteration numbers."""
-    from .helpers.iteration_capture import IterationState
-    import re
-
-    # Test pattern matching via IterationState.from_content()
-    # TUI header format is [iter N/M] where N is current and M is total
-    ITER_PATTERN = re.compile(r'\[iter\s+(\d+)(?:/\d+)?\]')
-
     content_samples = [
         ("[iter 1/3] 00:05 | 🔨 Build | ▶ auto", 1, "00:05", "auto"),
         ("[iter 2/5] 01:23 | 🔧 Test | ▶ auto", 2, "01:23", "auto"),
@@ -506,7 +462,7 @@ async def test_iteration_capture_pattern_matching():
     ]
 
     for content, expected_iter, expected_time, expected_mode in content_samples:
-        state = IterationState.from_content(content, expected_iter)
+        state = IterationState.from_content(content, expected_iter=-1)
         assert state.iteration == expected_iter, f"Iteration mismatch for: {content}"
         assert state.elapsed_time == expected_time, f"Time mismatch for: {content}"
         assert state.mode == expected_mode, f"Mode mismatch for: {content}"

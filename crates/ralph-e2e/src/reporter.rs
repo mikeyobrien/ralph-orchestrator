@@ -29,7 +29,7 @@
 use crate::analyzer::{
     AnalyzedResult, Diagnosis, FailureType, PassedAnalysis, QualityScore, Recommendation, Severity,
 };
-use crate::models::TestResult;
+use crate::models::{ReportFormat, TestResult};
 use crate::runner::{ProgressEvent, RunResults};
 use chrono::{DateTime, Utc};
 use colored::Colorize;
@@ -54,7 +54,7 @@ pub enum Verbosity {
 }
 
 /// Terminal reporter for E2E test results.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct TerminalReporter {
     /// Verbosity level.
     verbosity: Verbosity,
@@ -63,19 +63,10 @@ pub struct TerminalReporter {
     current_tier: Option<String>,
 }
 
-impl Default for TerminalReporter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl TerminalReporter {
     /// Creates a new terminal reporter with normal verbosity.
     pub fn new() -> Self {
-        Self {
-            verbosity: Verbosity::Normal,
-            current_tier: None,
-        }
+        Self::default()
     }
 
     /// Creates a reporter with the specified verbosity.
@@ -433,7 +424,7 @@ pub fn create_incremental_progress_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Assertion;
+    use crate::models::{Assertion, test_result};
 
     fn mock_results() -> RunResults {
         RunResults {
@@ -512,15 +503,7 @@ mod tests {
             scenario_id: "test-1".to_string(),
             passed: true,
             duration: Duration::from_secs(5),
-            result: TestResult {
-                scenario_id: "test-1".to_string(),
-                scenario_description: "Test scenario".to_string(),
-                backend: "Claude".to_string(),
-                tier: "Tier 1".to_string(),
-                passed: true,
-                assertions: vec![],
-                duration: Duration::from_secs(5),
-            },
+            result: test_result("test-1", "Test scenario", "Tier 1", true, 5),
         });
     }
 
@@ -547,15 +530,7 @@ mod tests {
     #[test]
     fn test_print_summary_all_passed() {
         let results = RunResults {
-            results: vec![TestResult {
-                scenario_id: "test-1".to_string(),
-                scenario_description: "Test".to_string(),
-                backend: "Claude".to_string(),
-                tier: "Tier 1".to_string(),
-                passed: true,
-                assertions: vec![],
-                duration: Duration::from_secs(1),
-            }],
+            results: vec![test_result("test-1", "Test", "Tier 1", true, 1)],
             duration: Duration::from_secs(1),
             skipped_count: 0,
         };
@@ -575,15 +550,7 @@ mod tests {
     #[test]
     fn test_print_failures_none() {
         let results = RunResults {
-            results: vec![TestResult {
-                scenario_id: "test-1".to_string(),
-                scenario_description: "Test".to_string(),
-                backend: "Claude".to_string(),
-                tier: "Tier 1".to_string(),
-                passed: true,
-                assertions: vec![],
-                duration: Duration::from_secs(1),
-            }],
+            results: vec![test_result("test-1", "Test", "Tier 1", true, 1)],
             duration: Duration::from_secs(1),
             skipped_count: 0,
         };
@@ -648,7 +615,7 @@ pub struct TestReport {
     pub ralph_version: String,
 
     /// Total duration of the test run.
-    #[serde(with = "duration_serde")]
+    #[serde(with = "crate::models::duration_serde")]
     pub duration: Duration,
 
     /// Overall pass/fail verdict.
@@ -701,6 +668,47 @@ pub struct QualityBreakdown {
     pub suboptimal: usize,
 }
 
+// A passing test without a detailed analysis counts as Good.
+fn passing_quality(result: &AnalyzedResult) -> QualityScore {
+    result
+        .analysis
+        .as_ref()
+        .map_or(QualityScore::Good, |analysis| analysis.quality_score)
+}
+
+fn quality_label(score: QualityScore) -> &'static str {
+    match score {
+        QualityScore::Optimal => "🟢 Optimal",
+        QualityScore::Good => "🟡 Good",
+        QualityScore::Acceptable => "🟠 Acceptable",
+        QualityScore::Suboptimal => "🔴 Suboptimal",
+    }
+}
+
+impl QualityBreakdown {
+    fn from_analyzed(analyzed: &[AnalyzedResult]) -> Self {
+        let mut counts = Self::default();
+        for result in analyzed.iter().filter(|r| r.result.passed) {
+            match passing_quality(result) {
+                QualityScore::Optimal => counts.optimal += 1,
+                QualityScore::Good => counts.good += 1,
+                QualityScore::Acceptable => counts.acceptable += 1,
+                QualityScore::Suboptimal => counts.suboptimal += 1,
+            }
+        }
+        counts
+    }
+
+    fn rows(&self) -> [(&'static str, usize); 4] {
+        [
+            (quality_label(QualityScore::Optimal), self.optimal),
+            (quality_label(QualityScore::Good), self.good),
+            (quality_label(QualityScore::Acceptable), self.acceptable),
+            (quality_label(QualityScore::Suboptimal), self.suboptimal),
+        ]
+    }
+}
+
 /// Summary for a single tier.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TierSummary {
@@ -736,7 +744,7 @@ pub struct AnalyzedResultData {
     pub passed: bool,
 
     /// Test duration.
-    #[serde(with = "duration_serde")]
+    #[serde(with = "crate::models::duration_serde")]
     pub duration: Duration,
 
     /// Assertions.
@@ -770,38 +778,49 @@ impl From<&TestResult> for AnalyzedResultData {
 impl From<&AnalyzedResult> for AnalyzedResultData {
     fn from(result: &AnalyzedResult) -> Self {
         Self {
-            scenario_id: result.result.scenario_id.clone(),
-            description: result.result.scenario_description.clone(),
-            backend: result.result.backend.clone(),
-            tier: result.result.tier.clone(),
-            passed: result.result.passed,
-            duration: result.result.duration,
-            assertions: result.result.assertions.clone(),
             diagnosis: result.diagnosis.clone(),
             analysis: result.analysis.clone(),
+            ..Self::from(&result.result)
         }
     }
 }
 
-/// Serde helper for Duration serialization.
-mod duration_serde {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::time::Duration;
+fn collect_recommendations(analyzed: &[AnalyzedResult]) -> Vec<Recommendation> {
+    let mut recommendations = Vec::new();
 
-    pub fn serialize<S>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        duration.as_secs_f64().serialize(serializer)
+    // From failed tests
+    for result in analyzed.iter().filter(|r| !r.result.passed) {
+        if let Some(fix) = result
+            .diagnosis
+            .as_ref()
+            .and_then(|d| d.potential_fixes.first())
+        {
+            recommendations.push(Recommendation {
+                severity: Severity::Critical,
+                category: "failure".to_string(),
+                title: format!("Fix: {}", result.result.scenario_id),
+                description: fix.description.clone(),
+                affected_tests: vec![result.result.scenario_id.clone()],
+            });
+        }
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Duration, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let secs = f64::deserialize(deserializer)?;
-        Ok(Duration::from_secs_f64(secs))
+    // From passed tests with warnings
+    for result in analyzed.iter().filter(|r| r.result.passed) {
+        if let Some(ref analysis) = result.analysis {
+            for warning in &analysis.warnings {
+                recommendations.push(Recommendation {
+                    severity: Severity::Warning,
+                    category: "optimization".to_string(),
+                    title: warning.message.clone(),
+                    description: warning.evidence.clone(),
+                    affected_tests: vec![result.result.scenario_id.clone()],
+                });
+            }
+        }
     }
+
+    recommendations
 }
 
 // ============================================================================
@@ -812,6 +831,7 @@ mod duration_serde {
 ///
 /// The markdown format is designed for AI agents to parse and act upon,
 /// with collapsible sections for full context and structured analysis.
+#[derive(Default)]
 pub struct MarkdownReporter;
 
 impl MarkdownReporter {
@@ -916,7 +936,7 @@ impl MarkdownReporter {
 
         // Quality breakdown if we have analysis
         if let Some(analyzed) = analyzed {
-            let quality_counts = self.count_quality_scores(analyzed);
+            let quality_counts = QualityBreakdown::from_analyzed(analyzed).rows();
             if quality_counts.iter().any(|(_, count)| *count > 0) {
                 report.push_str("### Quality Breakdown\n");
                 report.push_str("| Quality | Count |\n");
@@ -931,36 +951,6 @@ impl MarkdownReporter {
         }
 
         report.push_str("---\n\n");
-    }
-
-    fn count_quality_scores(&self, analyzed: &[AnalyzedResult]) -> Vec<(&str, usize)> {
-        let mut optimal = 0;
-        let mut good = 0;
-        let mut acceptable = 0;
-        let mut suboptimal = 0;
-
-        for result in analyzed {
-            if result.result.passed {
-                if let Some(ref analysis) = result.analysis {
-                    match analysis.quality_score {
-                        QualityScore::Optimal => optimal += 1,
-                        QualityScore::Good => good += 1,
-                        QualityScore::Acceptable => acceptable += 1,
-                        QualityScore::Suboptimal => suboptimal += 1,
-                    }
-                } else {
-                    // No analysis = assume good
-                    good += 1;
-                }
-            }
-        }
-
-        vec![
-            ("🟢 Optimal", optimal),
-            ("🟡 Good", good),
-            ("🟠 Acceptable", acceptable),
-            ("🔴 Suboptimal", suboptimal),
-        ]
     }
 
     fn write_failed_tests(
@@ -1126,28 +1116,18 @@ impl MarkdownReporter {
 
         report.push_str("## ✅ Passed Tests\n\n");
 
-        // Summary by quality if analyzed
         if let Some(analyzed) = analyzed {
             self.write_quality_summary(report, analyzed);
-        }
 
-        // Tests that need attention (acceptable or suboptimal)
-        if let Some(analyzed) = analyzed {
-            let needs_attention: Vec<_> = analyzed
-                .iter()
-                .filter(|a| {
-                    a.result.passed
-                        && a.analysis.as_ref().is_some_and(|an| {
-                            matches!(
-                                an.quality_score,
-                                QualityScore::Acceptable | QualityScore::Suboptimal
-                            ) || !an.warnings.is_empty()
-                        })
-                })
-                .collect();
-
-            for result in needs_attention {
-                self.write_passed_test_with_warnings(report, result);
+            for result in analyzed.iter().filter(|a| a.result.passed) {
+                if let Some(analysis) = &result.analysis
+                    && (matches!(
+                        analysis.quality_score,
+                        QualityScore::Acceptable | QualityScore::Suboptimal
+                    ) || !analysis.warnings.is_empty())
+                {
+                    self.write_passed_test_with_warnings(report, &result.result, analysis);
+                }
             }
         }
 
@@ -1159,20 +1139,16 @@ impl MarkdownReporter {
         report.push_str("|------|----------|---------|-------|\n");
 
         for result in &passed {
-            let quality = if let Some(analyzed) = analyzed {
-                analyzed
-                    .iter()
-                    .find(|a| a.result.scenario_id == result.scenario_id)
-                    .and_then(|a| a.analysis.as_ref())
-                    .map_or("🟢 Good", |an| match an.quality_score {
-                        QualityScore::Optimal => "🟢 Optimal",
-                        QualityScore::Good => "🟡 Good",
-                        QualityScore::Acceptable => "🟠 Acceptable",
-                        QualityScore::Suboptimal => "🔴 Suboptimal",
-                    })
-            } else {
-                "🟢 Good"
-            };
+            let quality = analyzed
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|a| a.result.scenario_id == result.scenario_id)
+                })
+                .and_then(|entry| entry.analysis.as_ref())
+                .map_or("🟢 Good", |analysis| {
+                    quality_label(analysis.quality_score)
+                });
 
             report.push_str(&format!(
                 "| {} | {:.1}s | {} | - |\n",
@@ -1187,21 +1163,12 @@ impl MarkdownReporter {
     }
 
     fn write_quality_summary(&self, report: &mut String, analyzed: &[AnalyzedResult]) {
-        let quality_counts = self.count_quality_scores(analyzed);
+        let quality_counts = QualityBreakdown::from_analyzed(analyzed).rows();
         let mut tests_by_quality: HashMap<&str, Vec<&str>> = HashMap::new();
 
         for result in analyzed {
             if result.result.passed {
-                let quality =
-                    result
-                        .analysis
-                        .as_ref()
-                        .map_or("🟡 Good", |an| match an.quality_score {
-                            QualityScore::Optimal => "🟢 Optimal",
-                            QualityScore::Good => "🟡 Good",
-                            QualityScore::Acceptable => "🟠 Acceptable",
-                            QualityScore::Suboptimal => "🔴 Suboptimal",
-                        });
+                let quality = quality_label(passing_quality(result));
                 tests_by_quality
                     .entry(quality)
                     .or_default()
@@ -1229,8 +1196,12 @@ impl MarkdownReporter {
         report.push('\n');
     }
 
-    fn write_passed_test_with_warnings(&self, report: &mut String, result: &AnalyzedResult) {
-        let analysis = result.analysis.as_ref().unwrap();
+    fn write_passed_test_with_warnings(
+        &self,
+        report: &mut String,
+        result: &TestResult,
+        analysis: &PassedAnalysis,
+    ) {
         let quality_label = match analysis.quality_score {
             QualityScore::Optimal => "Optimal",
             QualityScore::Good => "Good",
@@ -1240,16 +1211,16 @@ impl MarkdownReporter {
 
         report.push_str(&format!(
             "### 🟠 `{}` ({} - Needs Attention)\n\n",
-            result.result.scenario_id, quality_label
+            result.scenario_id, quality_label
         ));
         report.push_str(&format!(
             "**Description:** {}\n",
-            result.result.scenario_description
+            result.scenario_description
         ));
-        report.push_str(&format!("**Backend:** {}\n", result.result.backend));
+        report.push_str(&format!("**Backend:** {}\n", result.backend));
         report.push_str(&format!(
             "**Duration:** {:.1}s\n",
-            result.result.duration.as_secs_f64()
+            result.duration.as_secs_f64()
         ));
         report.push_str(&format!("**Quality:** {}\n\n", quality_label));
 
@@ -1284,40 +1255,7 @@ impl MarkdownReporter {
     }
 
     fn write_recommendations(&self, report: &mut String, analyzed: &[AnalyzedResult]) {
-        // Collect recommendations from diagnoses
-        let mut recommendations: Vec<Recommendation> = Vec::new();
-
-        // Critical: from failed tests
-        for result in analyzed.iter().filter(|r| !r.result.passed) {
-            if let Some(ref diagnosis) = result.diagnosis
-                && !diagnosis.potential_fixes.is_empty()
-            {
-                let fix = &diagnosis.potential_fixes[0];
-                recommendations.push(Recommendation {
-                    severity: Severity::Critical,
-                    category: "failure".to_string(),
-                    title: format!("Fix: {}", result.result.scenario_id),
-                    description: fix.description.clone(),
-                    affected_tests: vec![result.result.scenario_id.clone()],
-                });
-            }
-        }
-
-        // Warnings: from passed tests with warnings
-        for result in analyzed.iter().filter(|r| r.result.passed) {
-            if let Some(ref analysis) = result.analysis {
-                for warning in &analysis.warnings {
-                    recommendations.push(Recommendation {
-                        severity: Severity::Warning,
-                        category: "optimization".to_string(),
-                        title: warning.message.clone(),
-                        description: warning.evidence.clone(),
-                        affected_tests: vec![result.result.scenario_id.clone()],
-                    });
-                }
-            }
-        }
-
+        let recommendations = collect_recommendations(analyzed);
         if recommendations.is_empty() {
             return;
         }
@@ -1395,12 +1333,6 @@ impl MarkdownReporter {
     }
 }
 
-impl Default for MarkdownReporter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 // ============================================================================
 // JSON Reporter
 // ============================================================================
@@ -1409,6 +1341,7 @@ impl Default for MarkdownReporter {
 ///
 /// The JSON format is designed for programmatic consumption,
 /// enabling CI/CD analysis and trend tracking.
+#[derive(Default)]
 pub struct JsonReporter;
 
 impl JsonReporter {
@@ -1455,7 +1388,7 @@ impl JsonReporter {
         let summary = self.build_summary(results, analyzed);
 
         // Collect recommendations
-        let recommendations = self.collect_recommendations(analyzed);
+        let recommendations = collect_recommendations(analyzed.unwrap_or_default());
 
         TestReport {
             timestamp: Utc::now(),
@@ -1474,26 +1407,13 @@ impl JsonReporter {
         results: &RunResults,
         analyzed: Option<&[AnalyzedResult]>,
     ) -> ReportSummary {
-        let mut quality_breakdown = QualityBreakdown::default();
-
-        if let Some(analyzed) = analyzed {
-            for result in analyzed {
-                if result.result.passed {
-                    if let Some(ref analysis) = result.analysis {
-                        match analysis.quality_score {
-                            QualityScore::Optimal => quality_breakdown.optimal += 1,
-                            QualityScore::Good => quality_breakdown.good += 1,
-                            QualityScore::Acceptable => quality_breakdown.acceptable += 1,
-                            QualityScore::Suboptimal => quality_breakdown.suboptimal += 1,
-                        }
-                    } else {
-                        quality_breakdown.good += 1;
-                    }
-                }
-            }
-        } else {
-            quality_breakdown.good = results.passed_count();
-        }
+        let quality_breakdown = match analyzed {
+            Some(analyzed) => QualityBreakdown::from_analyzed(analyzed),
+            None => QualityBreakdown {
+                good: results.passed_count(),
+                ..QualityBreakdown::default()
+            },
+        };
 
         // By tier
         let mut by_tier: HashMap<String, TierSummary> = HashMap::new();
@@ -1528,53 +1448,6 @@ impl JsonReporter {
             by_backend,
         }
     }
-
-    fn collect_recommendations(&self, analyzed: Option<&[AnalyzedResult]>) -> Vec<Recommendation> {
-        let Some(analyzed) = analyzed else {
-            return Vec::new();
-        };
-
-        let mut recommendations = Vec::new();
-
-        // From failed tests
-        for result in analyzed.iter().filter(|r| !r.result.passed) {
-            if let Some(ref diagnosis) = result.diagnosis
-                && !diagnosis.potential_fixes.is_empty()
-            {
-                let fix = &diagnosis.potential_fixes[0];
-                recommendations.push(Recommendation {
-                    severity: Severity::Critical,
-                    category: "failure".to_string(),
-                    title: format!("Fix: {}", result.result.scenario_id),
-                    description: fix.description.clone(),
-                    affected_tests: vec![result.result.scenario_id.clone()],
-                });
-            }
-        }
-
-        // From passed tests with warnings
-        for result in analyzed.iter().filter(|r| r.result.passed) {
-            if let Some(ref analysis) = result.analysis {
-                for warning in &analysis.warnings {
-                    recommendations.push(Recommendation {
-                        severity: Severity::Warning,
-                        category: "optimization".to_string(),
-                        title: warning.message.clone(),
-                        description: warning.evidence.clone(),
-                        affected_tests: vec![result.result.scenario_id.clone()],
-                    });
-                }
-            }
-        }
-
-        recommendations
-    }
-}
-
-impl Default for JsonReporter {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 // ============================================================================
@@ -1603,30 +1476,18 @@ impl ReportWriter {
         &self,
         results: &RunResults,
         analyzed: Option<&[AnalyzedResult]>,
-        format: crate::models::ReportFormat,
+        format: ReportFormat,
     ) -> Result<Vec<PathBuf>, ReporterError> {
         std::fs::create_dir_all(&self.output_dir)?;
 
-        let mut written_files = Vec::new();
-
-        match format {
-            crate::models::ReportFormat::Markdown => {
-                let path = self.write_markdown(results, analyzed)?;
-                written_files.push(path);
-            }
-            crate::models::ReportFormat::Json => {
-                let path = self.write_json(results, analyzed)?;
-                written_files.push(path);
-            }
-            crate::models::ReportFormat::Both => {
-                let md_path = self.write_markdown(results, analyzed)?;
-                let json_path = self.write_json(results, analyzed)?;
-                written_files.push(md_path);
-                written_files.push(json_path);
-            }
-        }
-
-        Ok(written_files)
+        Ok(match format {
+            ReportFormat::Markdown => vec![self.write_markdown(results, analyzed)?],
+            ReportFormat::Json => vec![self.write_json(results, analyzed)?],
+            ReportFormat::Both => vec![
+                self.write_markdown(results, analyzed)?,
+                self.write_json(results, analyzed)?,
+            ],
+        })
     }
 
     /// Writes a markdown report.
@@ -1798,19 +1659,6 @@ mod reporter_tests {
     // ==================== Markdown Reporter Tests ====================
 
     #[test]
-    fn test_markdown_reporter_new() {
-        let reporter = MarkdownReporter::new();
-        // Verify it can be created
-        let _ = reporter;
-    }
-
-    #[test]
-    fn test_markdown_reporter_default() {
-        let reporter = MarkdownReporter;
-        let _ = reporter;
-    }
-
-    #[test]
     fn test_markdown_generate_all_passed() {
         let reporter = MarkdownReporter::new();
         let results = mock_run_results_all_pass();
@@ -1926,18 +1774,6 @@ mod reporter_tests {
     }
 
     // ==================== JSON Reporter Tests ====================
-
-    #[test]
-    fn test_json_reporter_new() {
-        let reporter = JsonReporter::new();
-        let _ = reporter;
-    }
-
-    #[test]
-    fn test_json_reporter_default() {
-        let reporter = JsonReporter;
-        let _ = reporter;
-    }
 
     #[test]
     fn test_json_generate_all_passed() {

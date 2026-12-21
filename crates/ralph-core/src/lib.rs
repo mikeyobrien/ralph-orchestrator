@@ -77,8 +77,8 @@ pub use config::{
 pub use diagnostics::DiagnosticsCollector;
 pub use event_logger::{EventHistory, EventLogger, EventRecord};
 pub use event_loop::{
-    EventLoop, LoopState, ProcessedEvents, ProcessedEventsWithWaves, SCRIPT_STDERR_TAIL_BYTES,
-    ScriptFailure, TerminationReason, UserPrompt,
+    EventLoop, LoopState, ProcessedEvents, ProcessedEventsWithWaves, ReviewGate,
+    SCRIPT_STDERR_TAIL_BYTES, ScriptFailure, TerminationReason, UserPrompt,
 };
 pub use event_parser::EventParser;
 pub use event_reader::{Event, EventReader, MalformedLine, ParseResult};

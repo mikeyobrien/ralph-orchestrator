@@ -56,7 +56,7 @@ pub async fn execute(
     checks.extend(other_checks);
 
     let report = report_from_checks(checks);
-    print_human_report(&report, &source_label, use_colors);
+    crate::preflight::print_checks("Doctor", &report, &source_label, use_colors);
 
     if report.failures > 0 {
         std::process::exit(1);
@@ -65,47 +65,45 @@ pub async fn execute(
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum CommandCheckMode {
-    Version,
-    PathOnly,
-}
-
-fn backend_checks<F, G>(
-    _config: &RalphConfig,
-    _command_version_ok: F,
-    _command_exists: G,
-) -> Vec<CheckResult>
-where
-    F: Fn(&str) -> bool,
-    G: Fn(&str) -> bool,
-{
-    let config = _config;
-    let command_version_ok = _command_version_ok;
-    let command_exists = _command_exists;
-
+fn backend_checks(
+    config: &RalphConfig,
+    version_ok: impl Fn(&str) -> bool,
+    exists: impl Fn(&str) -> bool,
+) -> Vec<CheckResult> {
     let mut checks = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen = HashSet::new();
+    // Probe each label once. Custom commands need only exist on PATH, since
+    // running an arbitrary executable with --version may have side effects.
+    let mut check = |backend: &str, command: &str, required: bool, probe: &dyn Fn(&str) -> bool| {
+        let name = backend_check_name(backend, command);
+        if !seen.insert(name.clone()) {
+            return None;
+        }
+        if probe(command) {
+            return Some(CheckResult::pass(
+                &name,
+                format!("{backend} CLI available ({command})"),
+            ));
+        }
+        let detail = format!("Command not found or not executable: {command}");
+        Some(if required {
+            CheckResult::fail(&name, format!("{backend} CLI missing"), detail)
+        } else {
+            CheckResult::warn(
+                &name,
+                format!("{backend} CLI missing (optional for auto)"),
+                detail,
+            )
+        })
+    };
 
     match config.cli.backend.trim() {
         "auto" => {
-            for metadata in backend::iter() {
-                push_backend_check(
-                    &mut checks,
-                    &mut seen,
-                    metadata.id,
-                    metadata.command,
-                    false,
-                    CommandCheckMode::Version,
-                    &command_version_ok,
-                    &command_exists,
-                    None,
-                );
+            for entry in backend::iter() {
+                checks.extend(check(entry.id, entry.command, false, &version_ok));
             }
-
             let any_available = checks.iter().any(|check| check.status == CheckStatus::Pass);
-
-            let summary = if any_available {
+            checks.push(if any_available {
                 CheckResult::pass("backend:auto", "Auto backend available")
             } else {
                 CheckResult::fail(
@@ -113,11 +111,10 @@ where
                     "No supported backend found",
                     format!("Checked: {}", backend::default_priority().join(", ")),
                 )
-            };
-            checks.push(summary);
+            });
         }
         "custom" => {
-            let command = config.cli.command.clone().unwrap_or_default();
+            let command = config.cli.command.as_deref().unwrap_or_default();
             if command.trim().is_empty() {
                 checks.push(CheckResult::fail(
                     "backend:custom",
@@ -125,150 +122,61 @@ where
                     "Set cli.command in ralph.yml",
                 ));
             } else {
-                let backend = canonical_backend_name("custom", Some(&command));
-                push_backend_check(
-                    &mut checks,
-                    &mut seen,
-                    &backend,
-                    &command,
-                    true,
-                    CommandCheckMode::PathOnly,
-                    &command_version_ok,
-                    &command_exists,
-                    None,
-                );
+                let backend = canonical_backend_name("custom", Some(command));
+                checks.extend(check(&backend, command, true, &exists));
             }
         }
         backend => {
-            let backend = backend.trim().to_lowercase();
+            let backend = backend.to_lowercase();
             match command_for_named_backend(&backend, config.cli.command.as_deref()) {
-                Ok(command) => {
-                    push_backend_check(
-                        &mut checks,
-                        &mut seen,
-                        &backend,
-                        &command,
-                        true,
-                        CommandCheckMode::Version,
-                        &command_version_ok,
-                        &command_exists,
-                        None,
-                    );
-                }
-                Err(err) => {
-                    checks.push(CheckResult::fail(
-                        &format!("backend:{backend}"),
-                        "Unknown backend",
-                        err,
-                    ));
-                }
+                Ok(command) => checks.extend(check(&backend, &command, true, &version_ok)),
+                Err(err) => checks.push(CheckResult::fail(
+                    &format!("backend:{backend}"),
+                    "Unknown backend",
+                    err,
+                )),
             }
         }
     }
 
-    for (hat_id, hat_config) in &config.hats {
-        let Some(hat_backend) = &hat_config.backend else {
+    for (hat_id, hat) in &config.hats {
+        let Some(backend) = &hat.backend else {
             continue;
         };
-
-        let check_mode = match hat_backend {
-            HatBackend::Custom { .. } => CommandCheckMode::PathOnly,
-            _ => CommandCheckMode::Version,
-        };
-
-        match CliBackend::from_hat_backend(hat_backend) {
-            Ok(cli_backend) => {
-                let backend_name = canonical_backend_name(
-                    &hat_backend.to_cli_backend(),
-                    Some(cli_backend.command.as_str()),
-                );
-                push_backend_check(
-                    &mut checks,
-                    &mut seen,
-                    &backend_name,
-                    &cli_backend.command,
-                    true,
-                    check_mode,
-                    &command_version_ok,
-                    &command_exists,
-                    None,
-                );
+        match CliBackend::from_hat_backend(backend) {
+            Ok(cli) => {
+                let name = canonical_backend_name(&backend.to_cli_backend(), Some(&cli.command));
+                let probe: &dyn Fn(&str) -> bool = match backend {
+                    HatBackend::Custom { .. } => &exists,
+                    _ => &version_ok,
+                };
+                checks.extend(check(&name, &cli.command, true, probe));
             }
-            Err(_) => {
-                checks.push(CheckResult::fail(
-                    &format!("backend:hat:{hat_id}"),
-                    "Unknown hat backend",
-                    format!("Hat '{hat_id}' specifies an unknown backend"),
-                ));
-            }
+            Err(_) => checks.push(CheckResult::fail(
+                &format!("backend:hat:{hat_id}"),
+                "Unknown hat backend",
+                format!("Hat '{hat_id}' specifies an unknown backend"),
+            )),
         }
     }
-
     checks
 }
 
-fn push_backend_check<F, G>(
-    checks: &mut Vec<CheckResult>,
-    seen: &mut HashSet<String>,
-    backend: &str,
-    command: &str,
-    required: bool,
-    check_mode: CommandCheckMode,
-    command_version_ok: &F,
-    command_exists: &G,
-    detail: Option<String>,
-) where
-    F: Fn(&str) -> bool,
-    G: Fn(&str) -> bool,
-{
-    let name = backend_check_name(backend, command);
-    if !seen.insert(name.clone()) {
-        return;
-    }
-
-    let available = match check_mode {
-        CommandCheckMode::Version => command_version_ok(command),
-        CommandCheckMode::PathOnly => command_exists(command),
-    };
-
-    let status = if available {
-        CheckStatus::Pass
-    } else if required {
-        CheckStatus::Fail
-    } else {
-        CheckStatus::Warn
-    };
-
-    let label = match status {
-        CheckStatus::Pass => format!("{backend} CLI available ({command})"),
-        CheckStatus::Warn => format!("{backend} CLI missing (optional for auto)"),
-        CheckStatus::Fail => format!("{backend} CLI missing"),
-    };
-
-    let message = if available {
-        None
-    } else if let Some(detail) = detail {
-        Some(detail)
-    } else {
-        Some(format!("Command not found or not executable: {command}"))
-    };
-
-    checks.push(CheckResult {
-        name,
-        label,
-        status,
-        message,
-    });
+pub fn auth_hint_check(
+    backends: &[String],
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> CheckResult {
+    auth_hint_check_with_fs(backends, env_lookup, |p| p.exists())
 }
 
-fn auth_hint_check<F>(_backends: &[String], _env_lookup: F) -> CheckResult
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let env_lookup = _env_lookup;
+pub fn auth_hint_check_with_fs(
+    backends: &[String],
+    env_lookup: impl Fn(&str) -> Option<String>,
+    file_exists: impl Fn(&Path) -> bool,
+) -> CheckResult {
     let mut missing = Vec::new();
 
-    let mut backends: Vec<String> = _backends
+    let mut backends: Vec<String> = backends
         .iter()
         .map(|backend| backend.trim().to_lowercase())
         .collect();
@@ -285,6 +193,23 @@ where
             continue;
         }
 
+        // For Google backends (agy, gemini, antigravity), also check ADC file and Antigravity token
+        if matches!(backend.as_str(), "agy" | "antigravity" | "gemini")
+            && let Ok(home) = std::env::var("HOME")
+        {
+            let home_path = std::path::Path::new(&home);
+            let adc_path = home_path.join(".config/gcloud/application_default_credentials.json");
+            if file_exists(&adc_path) {
+                continue;
+            }
+            if matches!(backend.as_str(), "agy" | "antigravity") {
+                let agy_token = home_path.join(".gemini/antigravity-cli/antigravity-oauth-token");
+                if file_exists(&agy_token) {
+                    continue;
+                }
+            }
+        }
+
         missing.push(format!("{backend}: set {}", envs.join(" or ")));
     }
 
@@ -299,9 +224,7 @@ where
     }
 }
 
-fn hat_collection_check(_config: &RalphConfig) -> CheckResult {
-    let config = _config;
-
+fn hat_collection_check(config: &RalphConfig) -> CheckResult {
     match config.validate() {
         Ok(_) => {
             if config.hats.is_empty() {
@@ -333,15 +256,11 @@ fn auth_backend_names(config: &RalphConfig) -> Vec<String> {
                 names.insert((*id).to_string());
             }
         }
-        "custom" => {
-            if let Some(command) = config.cli.command.as_deref() {
-                names.insert(canonical_backend_name("custom", Some(command)));
-            } else {
-                names.insert("custom".to_string());
-            }
-        }
         backend => {
-            names.insert(backend.to_lowercase());
+            names.insert(canonical_backend_name(
+                backend,
+                config.cli.command.as_deref(),
+            ));
         }
     }
 
@@ -352,8 +271,8 @@ fn auth_backend_names(config: &RalphConfig) -> Vec<String> {
 
         let name = match backend {
             HatBackend::Named(name) => name.clone(),
-            HatBackend::NamedWithArgs { backend_type, .. } => backend_type.clone(),
-            HatBackend::KiroAgent { backend_type, .. } => backend_type.clone(),
+            HatBackend::NamedWithArgs { backend_type, .. }
+            | HatBackend::KiroAgent { backend_type, .. } => backend_type.clone(),
             HatBackend::Custom { command, .. } => canonical_backend_name("custom", Some(command)),
         };
 
@@ -363,26 +282,20 @@ fn auth_backend_names(config: &RalphConfig) -> Vec<String> {
     names.into_iter().collect()
 }
 
-fn auth_env_vars(backend: &str) -> Option<Vec<&'static str>> {
+fn auth_env_vars(backend: &str) -> Option<&'static [&'static str]> {
     match backend {
-        "claude" => Some(vec!["ANTHROPIC_API_KEY"]),
-        "gemini" => Some(vec!["GEMINI_API_KEY"]),
-        "codex" => Some(vec!["OPENAI_API_KEY", "CODEX_API_KEY"]),
-        "kiro" => Some(vec!["KIRO_API_KEY"]),
-        "kiro-acp" => Some(vec!["KIRO_API_KEY"]),
-        "opencode" => Some(vec![
+        "claude" => Some(&["ANTHROPIC_API_KEY"]),
+        "gemini" => Some(&["GEMINI_API_KEY"]),
+        "agy" | "antigravity" => Some(&["GEMINI_API_KEY", "ANTIGRAVITY_API_KEY"]),
+        "codex" => Some(&["OPENAI_API_KEY", "CODEX_API_KEY"]),
+        "kiro" | "kiro-acp" => Some(&["KIRO_API_KEY"]),
+        "opencode" => Some(&[
             "OPENCODE_API_KEY",
             "ORCAROUTER_API_KEY",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
         ]),
-        "pi" => Some(vec![
-            "ORCAROUTER_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "GEMINI_API_KEY",
-        ]),
-        "roo" => Some(vec![
+        "pi" | "roo" => Some(&[
             "ORCAROUTER_API_KEY",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
@@ -526,92 +439,6 @@ fn report_from_checks(checks: Vec<CheckResult>) -> PreflightReport {
     }
 }
 
-fn print_human_report(report: &PreflightReport, source: &str, use_colors: bool) {
-    use crate::display::colors;
-
-    println!("Doctor checks for {}", source);
-    println!();
-
-    let name_width = report
-        .checks
-        .iter()
-        .map(|check| check.name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    for check in &report.checks {
-        print_check_line(check, name_width, use_colors);
-    }
-
-    println!();
-
-    let result = if report.passed { "PASS" } else { "FAIL" };
-    let mut details = Vec::new();
-    if report.failures > 0 {
-        details.push(format!("{} failure(s)", report.failures));
-    }
-    if report.warnings > 0 {
-        details.push(format!("{} warning(s)", report.warnings));
-    }
-
-    let detail_text = if details.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", details.join(", "))
-    };
-
-    if use_colors {
-        let color = if report.passed {
-            colors::GREEN
-        } else {
-            colors::RED
-        };
-        println!(
-            "Result: {color}{result}{reset}{detail}",
-            reset = colors::RESET,
-            detail = detail_text
-        );
-    } else {
-        println!("Result: {result}{detail}", detail = detail_text);
-    }
-}
-
-fn print_check_line(check: &CheckResult, name_width: usize, use_colors: bool) {
-    use crate::display::colors;
-
-    let (status_text, color) = match check.status {
-        CheckStatus::Pass => ("OK", colors::GREEN),
-        CheckStatus::Warn => ("WARN", colors::YELLOW),
-        CheckStatus::Fail => ("FAIL", colors::RED),
-    };
-
-    let status_padded = format!("{status_text:<4}");
-    let status_display = if use_colors {
-        format!(
-            "{color}{status}{reset}",
-            status = status_padded,
-            reset = colors::RESET
-        )
-    } else {
-        status_padded
-    };
-
-    println!(
-        "  {status} {name:<width$} {label}",
-        status = status_display,
-        name = check.name,
-        width = name_width,
-        label = check.label
-    );
-
-    if let Some(message) = &check.message {
-        for line in message.lines() {
-            println!("      {line}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,10 +510,14 @@ mod tests {
     #[test]
     fn auth_hint_warns_when_env_missing() {
         let backends = vec!["codex".to_string(), "gemini".to_string()];
-        let check = auth_hint_check(&backends, |key| match key {
-            "OPENAI_API_KEY" => Some("present".to_string()),
-            _ => None,
-        });
+        let check = auth_hint_check_with_fs(
+            &backends,
+            |key| match key {
+                "OPENAI_API_KEY" => Some("present".to_string()),
+                _ => None,
+            },
+            |_| false,
+        );
 
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.message.as_deref().unwrap_or("").contains("gemini"));
@@ -695,11 +526,27 @@ mod tests {
     #[test]
     fn auth_hint_passes_when_all_env_present() {
         let backends = vec!["codex".to_string(), "gemini".to_string()];
-        let check = auth_hint_check(&backends, |key| match key {
-            "OPENAI_API_KEY" => Some("present".to_string()),
-            "GEMINI_API_KEY" => Some("present".to_string()),
-            _ => None,
-        });
+        let check = auth_hint_check_with_fs(
+            &backends,
+            |key| match key {
+                "OPENAI_API_KEY" => Some("present".to_string()),
+                "GEMINI_API_KEY" => Some("present".to_string()),
+                _ => None,
+            },
+            |_| false,
+        );
+
+        assert_eq!(check.status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn auth_hint_passes_when_agy_token_present() {
+        let backends = vec!["agy".to_string()];
+        let check = auth_hint_check_with_fs(
+            &backends,
+            |_| None,
+            |path| path.to_string_lossy().contains("antigravity-oauth-token"),
+        );
 
         assert_eq!(check.status, CheckStatus::Pass);
     }

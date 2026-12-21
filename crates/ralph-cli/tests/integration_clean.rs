@@ -4,6 +4,21 @@ use anyhow::Result;
 use std::fs;
 use tempfile::TempDir;
 
+const CLEAN_CONFIG: &str = r#"
+core:
+  scratchpad: ".ralph/agent/scratchpad.md"
+"#;
+
+fn clean_command(root: &std::path::Path, config: &str) -> std::process::Command {
+    let mut command = common::ralph_command();
+    command
+        .arg("clean")
+        .arg("--config")
+        .arg(root.join(config))
+        .current_dir(root);
+    command
+}
+
 /// Integration tests for clean command acceptance criteria.
 ///
 /// Tests the `ralph clean` command which removes Ralph-generated artifacts
@@ -15,11 +30,7 @@ fn test_clean_basic_success() -> Result<()> {
     let temp_path = temp_dir.path();
 
     // Create config file
-    let config_content = r#"
-core:
-  scratchpad: ".ralph/agent/scratchpad.md"
-"#;
-    fs::write(temp_path.join("ralph.yml"), config_content)?;
+    fs::write(temp_path.join("ralph.yml"), CLEAN_CONFIG)?;
 
     // Create .ralph/agent directory with files
     let agent_dir = temp_path.join(".ralph/agent");
@@ -33,12 +44,7 @@ core:
     assert!(agent_dir.join("scratchpad.md").exists());
 
     // Run ralph clean
-    let output = common::ralph_command()
-        .arg("clean")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let output = clean_command(temp_path, "ralph.yml").output()?;
 
     // Should succeed
     assert!(output.status.success(), "Command should succeed");
@@ -78,12 +84,7 @@ core:
     assert!(custom_dir.exists());
 
     // Run ralph clean with custom config
-    let output = common::ralph_command()
-        .arg("clean")
-        .arg("--config")
-        .arg(temp_path.join("custom.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let output = clean_command(temp_path, "custom.yml").output()?;
 
     // Should succeed
     assert!(output.status.success());
@@ -103,11 +104,7 @@ fn test_clean_dry_run() -> Result<()> {
     let temp_path = temp_dir.path();
 
     // Create config
-    let config_content = r#"
-core:
-  scratchpad: ".ralph/agent/scratchpad.md"
-"#;
-    fs::write(temp_path.join("ralph.yml"), config_content)?;
+    fs::write(temp_path.join("ralph.yml"), CLEAN_CONFIG)?;
 
     // Create .ralph/agent directory with files
     let agent_dir = temp_path.join(".ralph/agent");
@@ -116,12 +113,8 @@ core:
     fs::write(agent_dir.join("events.jsonl"), "{}")?;
 
     // Run ralph clean with --dry-run
-    let output = common::ralph_command()
-        .arg("clean")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
+    let output = clean_command(temp_path, "ralph.yml")
         .arg("--dry-run")
-        .current_dir(temp_path)
         .output()?;
 
     // Should succeed
@@ -150,23 +143,14 @@ fn test_clean_missing_directory() -> Result<()> {
     let temp_path = temp_dir.path();
 
     // Create config
-    let config_content = r#"
-core:
-  scratchpad: ".ralph/agent/scratchpad.md"
-"#;
-    fs::write(temp_path.join("ralph.yml"), config_content)?;
+    fs::write(temp_path.join("ralph.yml"), CLEAN_CONFIG)?;
 
     // Don't create .ralph/agent directory
     let agent_dir = temp_path.join(".ralph/agent");
     assert!(!agent_dir.exists());
 
     // Run ralph clean
-    let output = common::ralph_command()
-        .arg("clean")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let output = clean_command(temp_path, "ralph.yml").output()?;
 
     // Should succeed (not an error)
     assert!(
@@ -192,24 +176,16 @@ fn test_clean_color_output_never() -> Result<()> {
     let temp_path = temp_dir.path();
 
     // Create config and .ralph/agent directory
-    let config_content = r#"
-core:
-  scratchpad: ".ralph/agent/scratchpad.md"
-"#;
-    fs::write(temp_path.join("ralph.yml"), config_content)?;
+    fs::write(temp_path.join("ralph.yml"), CLEAN_CONFIG)?;
 
     let agent_dir = temp_path.join(".ralph/agent");
     fs::create_dir_all(&agent_dir)?;
     fs::write(agent_dir.join("scratchpad.md"), "test")?;
 
     // Run ralph clean with --color never
-    let output = common::ralph_command()
-        .arg("clean")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
+    let output = clean_command(temp_path, "ralph.yml")
         .arg("--color")
         .arg("never")
-        .current_dir(temp_path)
         .output()?;
 
     assert!(output.status.success());
@@ -230,25 +206,17 @@ fn test_clean_color_output_always() -> Result<()> {
     let temp_path = temp_dir.path();
 
     // Create config and .ralph/agent directory
-    let config_content = r#"
-core:
-  scratchpad: ".ralph/agent/scratchpad.md"
-"#;
-    fs::write(temp_path.join("ralph.yml"), config_content)?;
+    fs::write(temp_path.join("ralph.yml"), CLEAN_CONFIG)?;
 
     let agent_dir = temp_path.join(".ralph/agent");
     fs::create_dir_all(&agent_dir)?;
     fs::write(agent_dir.join("scratchpad.md"), "test")?;
 
     // Run ralph clean with --color always
-    let output = common::ralph_command()
-        .arg("clean")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
+    let output = clean_command(temp_path, "ralph.yml")
         .arg("--color")
         .arg("always")
         .env_remove("NO_COLOR")
-        .current_dir(temp_path)
         .output()?;
 
     assert!(output.status.success());
@@ -272,11 +240,7 @@ fn test_clean_permission_error() -> Result<()> {
     let temp_path = temp_dir.path();
 
     // Create config
-    let config_content = r#"
-core:
-  scratchpad: ".ralph/agent/scratchpad.md"
-"#;
-    fs::write(temp_path.join("ralph.yml"), config_content)?;
+    fs::write(temp_path.join("ralph.yml"), CLEAN_CONFIG)?;
 
     // Create .ralph/agent directory with files
     let agent_dir = temp_path.join(".ralph/agent");
@@ -289,12 +253,7 @@ core:
     fs::set_permissions(&agent_dir, perms)?;
 
     // Run ralph clean
-    let output = common::ralph_command()
-        .arg("clean")
-        .arg("--config")
-        .arg(temp_path.join("ralph.yml"))
-        .current_dir(temp_path)
-        .output()?;
+    let output = clean_command(temp_path, "ralph.yml").output()?;
 
     // Restore permissions for cleanup
     let mut perms = fs::metadata(&agent_dir)?.permissions();

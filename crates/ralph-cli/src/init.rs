@@ -217,23 +217,16 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn test_generate_template_claude() {
-        let template = generate_template("claude");
-        assert!(template.contains("backend: \"claude\""));
-        assert!(template.contains("prompt_file: \"PROMPT.md\""));
-        assert!(template.contains("LOOP_COMPLETE"));
-    }
-
-    #[test]
-    fn test_generate_template_kiro() {
-        let template = generate_template("kiro");
-        assert!(template.contains("backend: \"kiro\""));
-    }
-
-    #[test]
-    fn test_generate_template_forge() {
-        let template = generate_template("forge");
-        assert!(template.contains("backend: \"forge\""));
+    fn test_generate_template_for_backend() {
+        for backend in ["claude", "kiro", "forge"] {
+            let template = generate_template(backend);
+            assert!(
+                template.contains(&format!("backend: \"{backend}\"")),
+                "{backend}"
+            );
+            assert!(template.contains("prompt_file: \"PROMPT.md\""));
+            assert!(template.contains("LOOP_COMPLETE"));
+        }
     }
 
     #[test]

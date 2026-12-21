@@ -7,11 +7,13 @@
 //! These tests verify that Ralph correctly interfaces with backend
 //! extended features beyond basic text generation.
 
-use super::{Assertions, ScenarioError, TestScenario};
+use super::{
+    AssertionBuilder, Assertions, ScenarioError, SingleRunScenario, config, create_dir,
+    loop_config, truncate, write_config,
+};
 use crate::Backend;
-use crate::executor::{PromptSource, RalphExecutor, ScenarioConfig};
-use crate::models::TestResult;
-use async_trait::async_trait;
+use crate::executor::{ExecutionResult, ScenarioConfig};
+use crate::models::Assertion;
 use std::path::Path;
 
 /// Test scenario that verifies tool invocation.
@@ -30,71 +32,27 @@ use std::path::Path;
 /// let scenario = ToolUseScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 4: Capabilities");
 /// ```
-pub struct ToolUseScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct ToolUseScenario;
 
 impl ToolUseScenario {
-    /// Creates a new tool use scenario.
     pub fn new() -> Self {
-        Self {
-            id: "tool-use".to_string(),
-            description: "Verifies tool invocation and response handling".to_string(),
-            tier: "Tier 4: Capabilities".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for ToolUseScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for ToolUseScenario {
+    const ID: &'static str = "tool-use";
+    const DESCRIPTION: &'static str = "Verifies tool invocation and response handling";
+    const TIER: &'static str = "Tier 4: Capabilities";
 
-#[async_trait]
-impl TestScenario for ToolUseScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         // Create a test file that the agent should read
         let test_file = workspace.join("test-data.txt");
         std::fs::write(&test_file, "Secret content: E2E_TEST_MARKER_42\n")
             .map_err(|e| ScenarioError::SetupError(format!("failed to write test file: {}", e)))?;
-
-        // Create backend-specific ralph.yml
-        let config_content = format!(
-            r#"# Tool use test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 1
-  completion_promise: "LOOP_COMPLETE"
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
 
         // Create a prompt that requires tool use to read a file
         let prompt = format!(
@@ -109,57 +67,29 @@ You MUST use a tool to read the file. Do not guess the contents.",
             workspace.display()
         );
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt),
-            max_iterations: 1,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Tool use test config for {backend}"),
+            "",
+            config(prompt, 1, backend.default_timeout()),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.tool_was_invoked(&execution),
-            self.file_content_reported(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        Assertions::functional(
+            execution,
+            [
+                self.tool_was_invoked(execution),
+                self.file_content_reported(execution),
+            ],
+        )
     }
 }
 
 impl ToolUseScenario {
     /// Asserts that a tool was invoked during execution.
-    fn tool_was_invoked(
-        &self,
-        result: &crate::executor::ExecutionResult,
-    ) -> crate::models::Assertion {
+    fn tool_was_invoked(&self, result: &ExecutionResult) -> Assertion {
         let stdout = &result.stdout.to_lowercase();
         let has_tool_markers = stdout.contains("read")
             || stdout.contains("bash")
@@ -167,7 +97,7 @@ impl ToolUseScenario {
             || stdout.contains("test-data.txt")
             || stdout.contains("tool");
 
-        super::AssertionBuilder::new("Tool was invoked")
+        AssertionBuilder::new("Tool was invoked")
             .expected("Evidence of tool invocation in output")
             .actual(if has_tool_markers {
                 "Found tool-related content".to_string()
@@ -177,18 +107,14 @@ impl ToolUseScenario {
                     truncate(&result.stdout, 100)
                 )
             })
-            .build()
-            .with_passed(has_tool_markers)
+            .check(has_tool_markers)
     }
 
     /// Asserts that the file content was reported in the output.
-    fn file_content_reported(
-        &self,
-        result: &crate::executor::ExecutionResult,
-    ) -> crate::models::Assertion {
+    fn file_content_reported(&self, result: &ExecutionResult) -> Assertion {
         let contains_marker = result.stdout.contains("E2E_TEST_MARKER_42");
 
-        super::AssertionBuilder::new("File content reported")
+        AssertionBuilder::new("File content reported")
             .expected("Output contains 'E2E_TEST_MARKER_42' from test file")
             .actual(if contains_marker {
                 "Found marker in output".to_string()
@@ -198,8 +124,7 @@ impl ToolUseScenario {
                     truncate(&result.stdout, 100)
                 )
             })
-            .build()
-            .with_passed(contains_marker)
+            .check(contains_marker)
     }
 }
 
@@ -221,49 +146,22 @@ impl ToolUseScenario {
 /// let scenario = StreamingScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 4: Capabilities");
 /// ```
-pub struct StreamingScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct StreamingScenario;
 
 impl StreamingScenario {
-    /// Creates a new streaming scenario.
     pub fn new() -> Self {
-        Self {
-            id: "streaming".to_string(),
-            description: "Verifies NDJSON streaming output parsing".to_string(),
-            tier: "Tier 4: Capabilities".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for StreamingScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for StreamingScenario {
+    const ID: &'static str = "streaming";
+    const DESCRIPTION: &'static str = "Verifies NDJSON streaming output parsing";
+    const TIER: &'static str = "Tier 4: Capabilities";
 
-#[async_trait]
-impl TestScenario for StreamingScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         // Create backend-specific ralph.yml with streaming enabled
         let config_content = format!(
@@ -281,9 +179,7 @@ event_loop:
             backend,
             backend.as_config_str()
         );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+        write_config(workspace, &config_content)?;
 
         let prompt = r#"You are testing streaming output.
 
@@ -291,192 +187,84 @@ Say "Hello from streaming test!" and then output LOOP_COMPLETE.
 
 Keep your response short."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 1,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        Ok(config(prompt, 1, backend.default_timeout()))
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            self.streaming_output_received(&execution),
-            self.content_extracted(&execution),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+    fn assertions(&self, execution: &ExecutionResult, _workspace: &Path) -> Vec<Assertion> {
+        Assertions::functional(
+            execution,
+            [
+                self.streaming_output_received(execution),
+                self.content_extracted(execution),
+            ],
+        )
     }
 }
 
 impl StreamingScenario {
     /// Asserts that streaming output was received.
-    fn streaming_output_received(
-        &self,
-        result: &crate::executor::ExecutionResult,
-    ) -> crate::models::Assertion {
+    fn streaming_output_received(&self, result: &ExecutionResult) -> Assertion {
         let is_streaming = result.stdout.contains("{\"")
             || result.stdout.contains("\"type\"")
             || !result.stdout.is_empty();
 
-        super::AssertionBuilder::new("Streaming output received")
+        AssertionBuilder::new("Streaming output received")
             .expected("Non-empty output (JSON or text)")
             .actual(if is_streaming {
                 format!("Received {} bytes", result.stdout.len())
             } else {
                 "Empty output".to_string()
             })
-            .build()
-            .with_passed(is_streaming)
+            .check(is_streaming)
     }
 
     /// Asserts that meaningful content was extracted from the stream.
-    fn content_extracted(
-        &self,
-        result: &crate::executor::ExecutionResult,
-    ) -> crate::models::Assertion {
+    fn content_extracted(&self, result: &ExecutionResult) -> Assertion {
         let has_content = result.stdout.to_lowercase().contains("hello")
             || result.stdout.to_lowercase().contains("streaming")
             || result.stdout.contains("LOOP_COMPLETE")
             || result.stdout.len() > 50;
 
-        super::AssertionBuilder::new("Content extracted from stream")
+        AssertionBuilder::new("Content extracted from stream")
             .expected("Meaningful content in output")
             .actual(if has_content {
                 "Found expected content".to_string()
             } else {
                 format!("Limited content. Output: {}", truncate(&result.stdout, 100))
             })
-            .build()
-            .with_passed(has_content)
-    }
-}
-
-/// Extension trait for with_passed
-trait AssertionExt {
-    fn with_passed(self, passed: bool) -> Self;
-}
-
-impl AssertionExt for crate::models::Assertion {
-    fn with_passed(mut self, passed: bool) -> Self {
-        self.passed = passed;
-        self
-    }
-}
-
-/// Truncates a string to the given length, adding "..." if truncated.
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        // Note: `max_len` is a byte-count upper bound.
-        // We must back off to a valid UTF-8 character boundary; otherwise slicing `&s[..N]` can
-        // panic when the output contains multi-byte characters (e.g. CJK, emoji).
-        let mut boundary = max_len.min(s.len());
-        while boundary > 0 && !s.is_char_boundary(boundary) {
-            boundary -= 1;
-        }
-        format!("{}...", &s[..boundary])
+            .check(has_content)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
+    use crate::scenarios::TestScenario;
+    use crate::scenarios::support::{cleanup_workspace, completed, run_live, test_workspace};
     use std::fs;
-    use std::time::Duration;
 
     #[test]
-    fn test_truncate_does_not_panic_on_multibyte_chars() {
+    fn test_truncate_respects_utf8_boundaries() {
         let s = format!("{}✅{}", "x".repeat(99), "y".repeat(10));
         let out = truncate(&s, 100);
-        for _ in out.chars() {}
-    }
-
-    fn test_workspace(test_name: &str) -> std::path::PathBuf {
-        env::temp_dir().join(format!(
-            "ralph-e2e-caps-{}-{}",
-            test_name,
-            std::process::id()
-        ))
-    }
-
-    fn cleanup_workspace(path: &std::path::PathBuf) {
-        if path.exists() {
-            fs::remove_dir_all(path).ok();
-        }
+        assert_eq!(out, format!("{}...", "x".repeat(99)));
     }
 
     fn mock_tool_use_result() -> crate::executor::ExecutionResult {
-        crate::executor::ExecutionResult {
-            exit_code: Some(0),
-            stdout: "I'll read the file using the Read tool.\n\nThe file contains: E2E_TEST_MARKER_42\n\nLOOP_COMPLETE".to_string(),
-            stderr: String::new(),
-            duration: Duration::from_secs(10),
-            scratchpad: None,
-            events: vec![],
-            iterations: 1,
-            termination_reason: Some("LOOP_COMPLETE".to_string()),
-            timed_out: false,
-        }
+        completed(
+            "I'll read the file using the Read tool.\n\nThe file contains: E2E_TEST_MARKER_42\n\nLOOP_COMPLETE",
+            10,
+        )
     }
 
     fn mock_streaming_result() -> crate::executor::ExecutionResult {
-        crate::executor::ExecutionResult {
-            exit_code: Some(0),
-            stdout: "{\"type\":\"text\",\"content\":\"Hello from streaming test!\"}\n{\"type\":\"result\",\"content\":\"LOOP_COMPLETE\"}".to_string(),
-            stderr: String::new(),
-            duration: Duration::from_secs(5),
-            scratchpad: None,
-            events: vec![],
-            iterations: 1,
-            termination_reason: Some("LOOP_COMPLETE".to_string()),
-            timed_out: false,
-        }
+        completed(
+            "{\"type\":\"text\",\"content\":\"Hello from streaming test!\"}\n{\"type\":\"result\",\"content\":\"LOOP_COMPLETE\"}",
+            5,
+        )
     }
 
     // ========== ToolUseScenario Tests ==========
-
-    #[test]
-    fn test_tool_use_scenario_new() {
-        let scenario = ToolUseScenario::new();
-        assert_eq!(scenario.id(), "tool-use");
-        assert_eq!(scenario.tier(), "Tier 4: Capabilities");
-    }
-
-    #[test]
-    fn test_tool_use_scenario_default() {
-        let scenario = ToolUseScenario::default();
-        assert_eq!(scenario.id(), "tool-use");
-    }
 
     #[test]
     fn test_tool_use_supports_all_backends() {
@@ -489,7 +277,7 @@ mod tests {
 
     #[test]
     fn test_tool_use_setup_creates_config() {
-        let workspace = test_workspace("tool-use-setup");
+        let workspace = test_workspace("caps", "tool-use-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = ToolUseScenario::new();
@@ -550,19 +338,6 @@ mod tests {
     // ========== StreamingScenario Tests ==========
 
     #[test]
-    fn test_streaming_scenario_new() {
-        let scenario = StreamingScenario::new();
-        assert_eq!(scenario.id(), "streaming");
-        assert_eq!(scenario.tier(), "Tier 4: Capabilities");
-    }
-
-    #[test]
-    fn test_streaming_scenario_default() {
-        let scenario = StreamingScenario::default();
-        assert_eq!(scenario.id(), "streaming");
-    }
-
-    #[test]
     fn test_streaming_supports_all_backends() {
         let scenario = StreamingScenario::new();
         let supported = scenario.supported_backends();
@@ -573,7 +348,7 @@ mod tests {
 
     #[test]
     fn test_streaming_setup_creates_config() {
-        let workspace = test_workspace("streaming-setup");
+        let workspace = test_workspace("caps", "streaming-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = StreamingScenario::new();
@@ -643,54 +418,22 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_tool_use_full_run() {
-        let workspace = test_workspace("tool-use-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = ToolUseScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            ToolUseScenario::new(),
+            test_workspace("caps", "tool-use-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_streaming_full_run() {
-        let workspace = test_workspace("streaming-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = StreamingScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "✅" } else { "❌" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            StreamingScenario::new(),
+            test_workspace("caps", "streaming-full"),
+            ("✅", "❌"),
+        )
+        .await;
     }
 }

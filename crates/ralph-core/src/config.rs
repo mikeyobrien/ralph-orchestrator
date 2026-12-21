@@ -26,27 +26,18 @@ use tracing::debug;
 ///     path: .ralph/agent/scratchpad.md
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScratchpadConfig {
-    #[serde(default = "scratchpad_enabled_default")]
     pub enabled: bool,
 
-    #[serde(default = "default_scratchpad_path")]
     pub path: String,
-}
-
-fn scratchpad_enabled_default() -> bool {
-    true
-}
-
-fn default_scratchpad_path() -> String {
-    ".ralph/agent/scratchpad.md".to_string()
 }
 
 impl Default for ScratchpadConfig {
     fn default() -> Self {
         Self {
-            enabled: scratchpad_enabled_default(),
-            path: default_scratchpad_path(),
+            enabled: true,
+            path: ".ralph/agent/scratchpad.md".to_string(),
         }
     }
 }
@@ -59,10 +50,7 @@ impl ScratchpadConfig {
         hat_config: Option<&ScratchpadConfig>,
         global: &ScratchpadConfig,
     ) -> ScratchpadConfig {
-        match hat_config {
-            Some(override_config) => override_config.clone(),
-            None => global.clone(),
-        }
+        hat_config.unwrap_or(global).clone()
     }
 }
 
@@ -155,32 +143,27 @@ where
 /// - v2: `cli: { backend: claude }`, `event_loop: { max_iterations: 100 }`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)] // Configuration struct with multiple feature flags
+#[serde(default)]
 pub struct RalphConfig {
     /// Event loop configuration (v2 nested style).
-    #[serde(default)]
     pub event_loop: EventLoopConfig,
 
     /// CLI backend configuration (v2 nested style).
-    #[serde(default)]
     pub cli: CliConfig,
 
     /// Core paths and settings shared across all hats.
-    #[serde(default)]
     pub core: CoreConfig,
 
     /// Custom hat definitions (optional).
     /// If empty, default planner and builder hats are used.
-    #[serde(default)]
     pub hats: HashMap<String, HatConfig>,
 
     /// Event metadata definitions (optional).
     /// Defines what each event topic means, enabling auto-derived instructions.
     /// If a hat uses custom events, define them here for proper behavior injection.
-    #[serde(default)]
     pub events: HashMap<String, EventMetadata>,
 
     /// Event gates: evidence an event must carry before it is routed.
-    #[serde(default)]
     pub gates: Vec<GateConfig>,
 
     /// Model-specific instruction fragments, appended to the instructions of
@@ -205,101 +188,78 @@ pub struct RalphConfig {
     /// V1 field: Backend CLI (maps to cli.backend).
     /// Values include "auto", "claude", "kiro", "kiro-acp", "gemini",
     /// "codex", "forge", "amp", "copilot", "opencode", "pi", "roo", or "custom".
-    #[serde(default)]
     pub agent: Option<String>,
 
     /// V1 field: Fallback order for auto-detection.
-    #[serde(default)]
     pub agent_priority: Vec<String>,
 
     /// V1 field: Path to prompt file (maps to `event_loop.prompt_file`).
-    #[serde(default)]
     pub prompt_file: Option<String>,
 
     /// V1 field: Completion detection string (maps to event_loop.completion_promise).
-    #[serde(default)]
     pub completion_promise: Option<String>,
 
     /// V1 field: Maximum loop iterations (maps to event_loop.max_iterations).
-    #[serde(default)]
     pub max_iterations: Option<u32>,
 
     /// V1 field: Maximum runtime in seconds (maps to event_loop.max_runtime_seconds).
-    #[serde(default)]
     pub max_runtime: Option<u64>,
 
     /// V1 field: Maximum cost in USD (maps to event_loop.max_cost_usd).
-    #[serde(default)]
     pub max_cost: Option<f64>,
 
     // ─────────────────────────────────────────────────────────────────────────
     // FEATURE FLAGS
     // ─────────────────────────────────────────────────────────────────────────
     /// Enable verbose output.
-    #[serde(default)]
     pub verbose: bool,
 
     /// Archive prompts after completion (DEFERRED: warn if enabled).
-    #[serde(default)]
     pub archive_prompts: bool,
 
     /// Enable metrics collection (DEFERRED: warn if enabled).
-    #[serde(default)]
     pub enable_metrics: bool,
 
     // ─────────────────────────────────────────────────────────────────────────
     // DROPPED FIELDS (accepted but ignored with warning)
     // ─────────────────────────────────────────────────────────────────────────
     /// V1 field: Token limits (DROPPED: controlled by CLI tool).
-    #[serde(default)]
     pub max_tokens: Option<u32>,
 
     /// V1 field: Retry delay (DROPPED: handled differently in v2).
-    #[serde(default)]
     pub retry_delay: Option<u32>,
 
     /// V1 adapter settings (partially supported).
-    #[serde(default)]
     pub adapters: AdaptersConfig,
 
     // ─────────────────────────────────────────────────────────────────────────
     // WARNING CONTROL
     // ─────────────────────────────────────────────────────────────────────────
     /// Suppress all warnings (for CI environments).
-    #[serde(default, rename = "_suppress_warnings")]
+    #[serde(rename = "_suppress_warnings")]
     pub suppress_warnings: bool,
 
     /// TUI configuration.
-    #[serde(default)]
     pub tui: TuiConfig,
 
     /// Memories configuration for persistent learning across sessions.
-    #[serde(default)]
     pub memories: MemoriesConfig,
 
     /// Tasks configuration for runtime work tracking.
-    #[serde(default)]
     pub tasks: TasksConfig,
 
     /// Lifecycle hooks configuration.
-    #[serde(default)]
     pub hooks: HooksConfig,
 
     /// Skills configuration for the skill discovery and injection system.
-    #[serde(default)]
     pub skills: SkillsConfig,
 
     /// Feature flags for optional capabilities.
-    #[serde(default)]
     pub features: FeaturesConfig,
 
     /// RObot (Ralph-Orchestrator bot) configuration for Telegram-based interaction.
-    #[serde(default, rename = "RObot")]
+    #[serde(rename = "RObot")]
     pub robot: RobotConfig,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[allow(clippy::derivable_impls)] // Cannot derive due to serde default functions
@@ -372,28 +332,22 @@ pub struct AdaptersConfig {
 
 /// Per-adapter settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AdapterSettings {
     /// CLI execution inactivity timeout in seconds.
-    #[serde(default = "default_timeout")]
     pub timeout: u64,
 
     /// Include in auto-detection.
-    #[serde(default = "default_true")]
     pub enabled: bool,
 
     /// Tool permissions (DROPPED: CLI tool manages its own permissions).
-    #[serde(default)]
     pub tool_permissions: Option<Vec<String>>,
-}
-
-fn default_timeout() -> u64 {
-    300 // 5 minutes
 }
 
 impl Default for AdapterSettings {
     fn default() -> Self {
         Self {
-            timeout: default_timeout(),
+            timeout: 300, // 5 minutes
             enabled: true,
             tool_permissions: None,
         }
@@ -1094,73 +1048,56 @@ impl RalphConfig {
     fn validate_hooks(&self) -> Result<(), ConfigError> {
         Self::validate_non_v1_hook_fields("hooks", &self.hooks.extra)?;
 
-        if self.hooks.defaults.timeout_seconds == 0 {
-            return Err(ConfigError::HookValidation {
-                field: "hooks.defaults.timeout_seconds".to_string(),
-                message: "must be greater than 0".to_string(),
-            });
-        }
-
-        if self.hooks.defaults.max_output_bytes == 0 {
-            return Err(ConfigError::HookValidation {
-                field: "hooks.defaults.max_output_bytes".to_string(),
-                message: "must be greater than 0".to_string(),
-            });
+        let defaults = &self.hooks.defaults;
+        for (name, value) in [
+            ("timeout_seconds", defaults.timeout_seconds),
+            ("max_output_bytes", defaults.max_output_bytes),
+        ] {
+            if value == 0 {
+                return Err(ConfigError::HookValidation {
+                    field: format!("hooks.defaults.{name}"),
+                    message: "must be greater than 0".to_string(),
+                });
+            }
         }
 
         for (phase_event, hook_specs) in &self.hooks.events {
             for (index, hook) in hook_specs.iter().enumerate() {
                 let hook_field_base = format!("hooks.events.{phase_event}[{index}]");
+                let invalid = |field: &str, message: &str| ConfigError::HookValidation {
+                    field: format!("{hook_field_base}.{field}"),
+                    message: message.to_string(),
+                };
 
                 if hook.name.trim().is_empty() {
-                    return Err(ConfigError::HookValidation {
-                        field: format!("{hook_field_base}.name"),
-                        message: "is required and must be non-empty".to_string(),
-                    });
+                    return Err(invalid("name", "is required and must be non-empty"));
                 }
-
                 if hook
                     .command
                     .first()
                     .is_none_or(|command| command.trim().is_empty())
                 {
-                    return Err(ConfigError::HookValidation {
-                        field: format!("{hook_field_base}.command"),
-                        message: "is required and must include an executable at command[0]"
-                            .to_string(),
-                    });
+                    return Err(invalid(
+                        "command",
+                        "is required and must include an executable at command[0]",
+                    ));
                 }
-
                 if hook.on_error.is_none() {
-                    return Err(ConfigError::HookValidation {
-                        field: format!("{hook_field_base}.on_error"),
-                        message: "is required in v1 (warn | block | suspend)".to_string(),
-                    });
+                    return Err(invalid(
+                        "on_error",
+                        "is required in v1 (warn | block | suspend)",
+                    ));
                 }
-
-                if let Some(timeout_seconds) = hook.timeout_seconds
-                    && timeout_seconds == 0
-                {
-                    return Err(ConfigError::HookValidation {
-                        field: format!("{hook_field_base}.timeout_seconds"),
-                        message: "must be greater than 0 when specified".to_string(),
-                    });
+                for (name, value) in [
+                    ("timeout_seconds", hook.timeout_seconds),
+                    ("max_output_bytes", hook.max_output_bytes),
+                ] {
+                    if value == Some(0) {
+                        return Err(invalid(name, "must be greater than 0 when specified"));
+                    }
                 }
-
-                if let Some(max_output_bytes) = hook.max_output_bytes
-                    && max_output_bytes == 0
-                {
-                    return Err(ConfigError::HookValidation {
-                        field: format!("{hook_field_base}.max_output_bytes"),
-                        message: "must be greater than 0 when specified".to_string(),
-                    });
-                }
-
                 if hook.suspend_mode.is_some() && hook.on_error != Some(HookOnError::Suspend) {
-                    return Err(ConfigError::HookValidation {
-                        field: format!("{hook_field_base}.suspend_mode"),
-                        message: "requires on_error: suspend".to_string(),
-                    });
+                    return Err(invalid("suspend_mode", "requires on_error: suspend"));
                 }
 
                 Self::validate_non_v1_hook_fields(&hook_field_base, &hook.extra)?;
@@ -1468,6 +1405,7 @@ pub fn resolve_context_window_for_backend(cfg: &RalphConfig, backend: &str) -> u
     }
     match backend {
         "claude" | "pi" => 200_000,
+        "agy" | "antigravity" => 1_000_000,
         _ => 0,
     }
 }
@@ -1713,9 +1651,9 @@ impl Default for CliConfig {
 
 /// TUI configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TuiConfig {
     /// Prefix key combination (e.g., "ctrl-a", "ctrl-b").
-    #[serde(default = "default_prefix_key")]
     pub prefix_key: String,
 }
 
@@ -1797,17 +1735,15 @@ impl Default for MemoriesConfig {
 ///
 /// Controls which memories are included when priming context.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MemoriesFilter {
     /// Filter by memory types (empty = all types).
-    #[serde(default)]
     pub types: Vec<String>,
 
     /// Filter by tags (empty = all tags).
-    #[serde(default)]
     pub tags: Vec<String>,
 
     /// Only include memories from the last N days (0 = no time limit).
-    #[serde(default)]
     pub recent: u32,
 }
 
@@ -1824,11 +1760,11 @@ pub struct MemoriesFilter {
 ///   enabled: true
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TasksConfig {
     /// Whether the tasks feature is enabled.
     ///
     /// When true, tasks are used for loop completion verification.
-    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
@@ -1880,33 +1816,23 @@ pub struct HooksConfig {
 
 /// Hook defaults applied when a hook spec omits optional limits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HookDefaults {
     /// Maximum execution time per hook in seconds.
-    #[serde(default = "default_hook_timeout_seconds")]
     pub timeout_seconds: u64,
 
     /// Maximum stdout/stderr bytes stored per stream.
-    #[serde(default = "default_hook_max_output_bytes")]
     pub max_output_bytes: u64,
 
     /// Suspend strategy used when `on_error: suspend` and no per-hook mode is set.
-    #[serde(default)]
     pub suspend_mode: HookSuspendMode,
-}
-
-fn default_hook_timeout_seconds() -> u64 {
-    30
-}
-
-fn default_hook_max_output_bytes() -> u64 {
-    8192
 }
 
 impl Default for HookDefaults {
     fn default() -> Self {
         Self {
-            timeout_seconds: default_hook_timeout_seconds(),
-            max_output_bytes: default_hook_max_output_bytes(),
+            timeout_seconds: 30,
+            max_output_bytes: 8192,
             suspend_mode: HookSuspendMode::default(),
         }
     }
@@ -1987,23 +1913,11 @@ impl std::fmt::Display for HookPhaseEvent {
 }
 
 fn validate_hooks_phase_event_keys(value: &serde_yaml::Value) -> Result<(), ConfigError> {
-    let Some(root) = value.as_mapping() else {
-        return Ok(());
-    };
-
-    let Some(hooks) = root.get(serde_yaml::Value::String("hooks".to_string())) else {
-        return Ok(());
-    };
-
-    let Some(hooks_map) = hooks.as_mapping() else {
-        return Ok(());
-    };
-
-    let Some(events) = hooks_map.get(serde_yaml::Value::String("events".to_string())) else {
-        return Ok(());
-    };
-
-    let Some(events_map) = events.as_mapping() else {
+    let Some(events_map) = value
+        .get("hooks")
+        .and_then(|hooks| hooks.get("events"))
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
         return Ok(());
     };
 
@@ -2128,18 +2042,16 @@ pub struct HookSpec {
 ///       hats: ["ralph"]
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SkillsConfig {
     /// Whether the skills system is enabled.
-    #[serde(default = "default_true")]
     pub enabled: bool,
 
     /// Directories to scan for skill files.
     /// Relative paths resolved against workspace root.
-    #[serde(default)]
     pub dirs: Vec<PathBuf>,
 
     /// Per-skill overrides keyed by skill name.
-    #[serde(default)]
     pub overrides: HashMap<String, SkillOverride>,
 }
 
@@ -2158,41 +2070,35 @@ impl Default for SkillsConfig {
 /// Allows enabling/disabling individual skills and overriding their
 /// frontmatter fields (hats, backends, tags, auto_inject).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SkillOverride {
     /// Disable a discovered skill.
-    #[serde(default)]
     pub enabled: Option<bool>,
 
     /// Restrict skill to specific hats.
-    #[serde(default)]
     pub hats: Vec<String>,
 
     /// Restrict skill to specific backends.
-    #[serde(default)]
     pub backends: Vec<String>,
 
     /// Tags for categorization.
-    #[serde(default)]
     pub tags: Vec<String>,
 
     /// Inject full content into prompt (not just index entry).
-    #[serde(default)]
     pub auto_inject: Option<bool>,
 }
 
 /// Preflight check configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PreflightConfig {
     /// Whether to run preflight checks before `ralph run`.
-    #[serde(default)]
     pub enabled: bool,
 
     /// Whether to treat warnings as failures.
-    #[serde(default)]
     pub strict: bool,
 
     /// Specific checks to skip (by name). Empty = run all checks.
-    #[serde(default)]
     pub skip: Vec<String>,
 }
 
@@ -2212,12 +2118,12 @@ pub struct PreflightConfig {
 ///     max_length: 50
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FeaturesConfig {
     /// Whether parallel loops are enabled.
     ///
     /// When true (default), if another loop holds the lock, Ralph spawns
     /// a parallel loop in a git worktree. When false, Ralph errors instead.
-    #[serde(default = "default_true")]
     pub parallel: bool,
 
     /// Whether to automatically merge worktree branches on completion.
@@ -2225,7 +2131,6 @@ pub struct FeaturesConfig {
     /// When false (default), completed worktree loops queue for manual merge.
     /// When true, Ralph automatically merges the worktree branch into the
     /// main branch after a parallel loop completes.
-    #[serde(default)]
     pub auto_merge: bool,
 
     /// Loop naming configuration for worktree branches.
@@ -2233,11 +2138,9 @@ pub struct FeaturesConfig {
     /// Controls how loop IDs are generated for parallel loops.
     /// Default uses human-readable format: `fix-header-swift-peacock`
     /// Legacy timestamp format: `ralph-YYYYMMDD-HHMMSS-XXXX`
-    #[serde(default)]
     pub loop_naming: crate::loop_name::LoopNamingConfig,
 
     /// Preflight check configuration.
-    #[serde(default)]
     pub preflight: PreflightConfig,
 }
 
@@ -2252,14 +2155,10 @@ impl Default for FeaturesConfig {
     }
 }
 
-fn default_prefix_key() -> String {
-    "ctrl-a".to_string()
-}
-
 impl Default for TuiConfig {
     fn default() -> Self {
         Self {
-            prefix_key: default_prefix_key(),
+            prefix_key: "ctrl-a".to_string(),
         }
     }
 }
@@ -2320,19 +2219,17 @@ impl TuiConfig {
 ///     on_publish: "Signal that deployment should begin"
 /// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EventMetadata {
     /// Brief description of what this event represents.
-    #[serde(default)]
     pub description: String,
 
     /// Instructions for a hat that triggers on (receives) this event.
     /// Describes what the hat should do when it receives this event.
-    #[serde(default)]
     pub on_trigger: String,
 
     /// Instructions for a hat that publishes (emits) this event.
     /// Describes when/how the hat should emit this event.
-    #[serde(default)]
     pub on_publish: String,
 }
 
@@ -2863,28 +2760,22 @@ pub enum VerifyKeyword {
 
 /// Options for commit verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct CommitVerify {
     /// Ref the commit must be reachable from.
-    #[serde(default = "default_reachable_from")]
     pub reachable_from: String,
 
     /// Require the commit to be new: not reachable from the HEAD recorded at iteration start.
-    #[serde(default = "default_true")]
     pub new: bool,
 }
 
 impl Default for CommitVerify {
     fn default() -> Self {
         Self {
-            reachable_from: default_reachable_from(),
+            reachable_from: "HEAD".to_string(),
             new: true,
         }
     }
-}
-
-fn default_reachable_from() -> String {
-    "HEAD".to_string()
 }
 
 /// Command requirement: Ralph runs the argv and it must exit 0.
@@ -3076,12 +2967,26 @@ pub enum ConfigError {
 mod tests {
     use super::*;
 
+    fn validate_yaml(yaml: &str) -> Result<Vec<ConfigWarning>, ConfigError> {
+        serde_yaml::from_str::<RalphConfig>(yaml)
+            .unwrap()
+            .validate()
+    }
+
+    fn validate_parsed_yaml(yaml: &str) -> Result<Vec<ConfigWarning>, ConfigError> {
+        RalphConfig::parse_yaml(yaml).unwrap().validate()
+    }
+
     #[test]
     fn test_default_config() {
         let config = RalphConfig::default();
         // Default config has no custom hats (uses default planner+builder)
         assert!(config.hats.is_empty());
         assert_eq!(config.event_loop.max_iterations, 100);
+        assert_eq!(config.event_loop.prompt_file, "PROMPT.md");
+        assert_eq!(config.event_loop.prompt, None);
+        assert_eq!(config.tui.prefix_key, "ctrl-a");
+        assert!(!config.features.auto_merge);
         assert!(!config.verbose);
         assert!(!config.features.preflight.enabled);
         assert!(!config.features.preflight.strict);
@@ -3140,6 +3045,14 @@ mod tests {
         assert_eq!(
             resolve_context_window_for_backend(&config, "claude"),
             200_000
+        );
+        assert_eq!(
+            resolve_context_window_for_backend(&config, "agy"),
+            1_000_000
+        );
+        assert_eq!(
+            resolve_context_window_for_backend(&config, "antigravity"),
+            1_000_000
         );
         assert_eq!(resolve_context_window_for_backend(&config, "gemini"), 0);
 
@@ -3244,8 +3157,20 @@ agent_priority: [gemini, claude, codex]
         assert_eq!(
             priority,
             vec![
-                "claude", "kiro", "kiro-acp", "gemini", "codex", "forge", "amp", "copilot",
-                "opencode", "pi", "roo", "omp"
+                "claude",
+                "kiro",
+                "kiro-acp",
+                "gemini",
+                "agy",
+                "antigravity",
+                "codex",
+                "forge",
+                "amp",
+                "copilot",
+                "opencode",
+                "pi",
+                "roo",
+                "omp",
             ]
         );
     }
@@ -3299,14 +3224,15 @@ adapters:
         );
     }
 
-    #[test]
-    fn test_suppress_warnings() {
-        let yaml = r"
+    const SUPPRESSED_FEATURES: &str = r"
 _suppress_warnings: true
 archive_prompts: true
 max_tokens: 4096
 ";
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+
+    #[test]
+    fn test_suppress_warnings() {
+        let config: RalphConfig = serde_yaml::from_str(SUPPRESSED_FEATURES).unwrap();
         let warnings = config.validate().unwrap();
 
         // All warnings should be suppressed
@@ -3337,15 +3263,16 @@ adapters:
 
     // ---- Step 1 TR3: generic AdaptersConfig (default + flattened overrides) ----
 
-    #[test]
-    fn test_adapter_settings_default_for_unconfigured_backend() {
-        // Pi has no override and must NOT inherit Claude — it resolves to default (300s).
-        let yaml = r"
+    const CLAUDE_TIMEOUT_OVERRIDE: &str = r"
 adapters:
   claude:
     timeout: 999
 ";
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+
+    #[test]
+    fn test_adapter_settings_default_for_unconfigured_backend() {
+        // Pi has no override and must NOT inherit Claude — it resolves to default (300s).
+        let config: RalphConfig = serde_yaml::from_str(CLAUDE_TIMEOUT_OVERRIDE).unwrap();
         let pi = config.adapter_settings("pi");
         assert_eq!(
             pi.timeout, 300,
@@ -3421,36 +3348,21 @@ adapters:
     fn test_per_worker_timeout_hat_timeout_wins() {
         // Active hat.timeout overrides the backend's own override (999s) and the
         // default (300s).
-        let yaml = r"
-adapters:
-  claude:
-    timeout: 999
-";
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let config: RalphConfig = serde_yaml::from_str(CLAUDE_TIMEOUT_OVERRIDE).unwrap();
         assert_eq!(config.per_worker_timeout_secs(Some(50), "claude"), 50);
     }
 
     #[test]
     fn test_per_worker_timeout_uses_backend_override_when_hat_timeout_absent() {
         // No hat.timeout → the backend's own override (claude=999), not default.
-        let yaml = r"
-adapters:
-  claude:
-    timeout: 999
-";
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let config: RalphConfig = serde_yaml::from_str(CLAUDE_TIMEOUT_OVERRIDE).unwrap();
         assert_eq!(config.per_worker_timeout_secs(None, "claude"), 999);
     }
 
     #[test]
     fn test_per_worker_timeout_uses_default_then_builtin_300() {
         // pi has no override → adapters.default, which itself defaults to 300s.
-        let yaml = r"
-adapters:
-  claude:
-    timeout: 999
-";
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let config: RalphConfig = serde_yaml::from_str(CLAUDE_TIMEOUT_OVERRIDE).unwrap();
         assert_eq!(config.per_worker_timeout_secs(None, "pi"), 300);
 
         // A non-default `adapters.default.timeout` is honored for unconfigured backends.
@@ -3696,8 +3608,7 @@ hats:
   d: { name: "D", description: "x", backend: { type: kiro-acp, agent: bar } }
   e: { name: "E", description: "x", backend: { command: my-tool, args: [] } }
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
         assert!(result.is_ok(), "valid hat backends should pass: {result:?}");
     }
 
@@ -3719,12 +3630,7 @@ cli:
     #[test]
     fn test_suppress_warnings_still_suppresses_pure_warnings() {
         // A config with only warning conditions and suppression returns no warnings.
-        let yaml = r"
-_suppress_warnings: true
-archive_prompts: true
-max_tokens: 4096
-";
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let config: RalphConfig = serde_yaml::from_str(SUPPRESSED_FEATURES).unwrap();
         assert!(config.validate().unwrap().is_empty());
     }
 
@@ -3872,8 +3778,7 @@ hats:
     description: "Builds code"
     triggers: ["build.task", "build.done"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -3899,8 +3804,7 @@ hats:
     description: "Builds code"
     triggers: ["build.task"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(
             result.is_ok(),
@@ -3919,8 +3823,7 @@ hats:
     description: "Test hat"
     triggers: ["task.start"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -3942,8 +3845,7 @@ hats:
     description: "Test hat"
     triggers: ["task.resume", "other.event"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -3964,8 +3866,7 @@ hats:
     name: "My Hat"
     triggers: ["build.task"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -3986,8 +3887,7 @@ hats:
     description: "   "
     triggers: ["build.task"]
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -4054,8 +3954,7 @@ event_loop:
   prompt: "inline text"
   prompt_file: "custom.md"
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -4092,8 +3991,7 @@ event_loop:
 cli:
   backend: "custom"
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -4110,8 +4008,7 @@ cli:
 event_loop:
   completion_promise: "   "
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -4130,8 +4027,7 @@ cli:
   backend: "custom"
   command: ""
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -4150,8 +4046,7 @@ cli:
   backend: "custom"
   command: "my-agent"
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(
             result.is_ok(),
@@ -4196,19 +4091,6 @@ event_loop:
         );
         assert_eq!(config.event_loop.prompt, None);
         assert_eq!(config.event_loop.prompt_file, "custom.md");
-    }
-
-    #[test]
-    fn test_default_prompt_file_value() {
-        let config = RalphConfig::default();
-        assert_eq!(config.event_loop.prompt_file, "PROMPT.md");
-        assert_eq!(config.event_loop.prompt, None);
-    }
-
-    #[test]
-    fn test_tui_config_default() {
-        let config = RalphConfig::default();
-        assert_eq!(config.tui.prefix_key, "ctrl-a");
     }
 
     #[test]
@@ -4477,17 +4359,6 @@ hats:
     }
 
     #[test]
-    fn test_features_config_auto_merge_defaults_to_false() {
-        // Per spec: auto_merge should default to false for safety
-        // This prevents automatic merging of parallel loop branches
-        let config = RalphConfig::default();
-        assert!(
-            !config.features.auto_merge,
-            "auto_merge should default to false"
-        );
-    }
-
-    #[test]
     fn test_features_config_auto_merge_from_yaml() {
         // Users can opt into auto_merge via config
         let yaml = r"
@@ -4723,9 +4594,7 @@ hooks:
       - command: ["./scripts/hooks/no-name.sh"]
         on_error: block
 "#;
-        let config = RalphConfig::parse_yaml(yaml).unwrap();
-
-        let result = config.validate();
+        let result = validate_parsed_yaml(yaml);
         assert!(result.is_err());
 
         let err = result.unwrap_err();
@@ -4746,9 +4615,7 @@ hooks:
       - name: missing-command
         on_error: block
 ";
-        let config = RalphConfig::parse_yaml(yaml).unwrap();
-
-        let result = config.validate();
+        let result = validate_parsed_yaml(yaml);
         assert!(result.is_err());
 
         let err = result.unwrap_err();
@@ -4769,9 +4636,7 @@ hooks:
       - name: missing-on-error
         command: ["./scripts/hooks/no-on-error.sh"]
 "#;
-        let config = RalphConfig::parse_yaml(yaml).unwrap();
-
-        let result = config.validate();
+        let result = validate_parsed_yaml(yaml);
         assert!(result.is_err());
 
         let err = result.unwrap_err();
@@ -4790,9 +4655,7 @@ hooks:
   defaults:
     timeout_seconds: 0
 ";
-        let config = RalphConfig::parse_yaml(yaml).unwrap();
-
-        let result = config.validate();
+        let result = validate_parsed_yaml(yaml);
         assert!(result.is_err());
 
         let err = result.unwrap_err();
@@ -4811,9 +4674,7 @@ hooks:
   defaults:
     max_output_bytes: 0
 ";
-        let config = RalphConfig::parse_yaml(yaml).unwrap();
-
-        let result = config.validate();
+        let result = validate_parsed_yaml(yaml);
         assert!(result.is_err());
 
         let err = result.unwrap_err();
@@ -4831,9 +4692,7 @@ hooks:
   enabled: true
   parallel: true
 ";
-        let config = RalphConfig::parse_yaml(yaml).unwrap();
-
-        let result = config.validate();
+        let result = validate_parsed_yaml(yaml);
         assert!(result.is_err());
 
         let err = result.unwrap_err();
@@ -4856,9 +4715,7 @@ hooks:
         on_error: warn
         scope: global
 "#;
-        let config = RalphConfig::parse_yaml(yaml).unwrap();
-
-        let result = config.validate();
+        let result = validate_parsed_yaml(yaml);
         assert!(result.is_err());
 
         let err = result.unwrap_err();
@@ -4950,8 +4807,7 @@ RObot:
   telegram:
     bot_token: "123456:ABC-DEF"
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(
@@ -5195,19 +5051,6 @@ core:
         let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
         assert!(!config.core.scratchpad.enabled);
         assert_eq!(config.core.scratchpad.path, ".ralph/agent/scratchpad.md");
-    }
-
-    /// AC5/AC7: Default config unchanged
-    #[test]
-    fn test_scratchpad_default_config() {
-        let config = RalphConfig::default();
-        assert_eq!(
-            config.core.scratchpad,
-            ScratchpadConfig {
-                enabled: true,
-                path: ".ralph/agent/scratchpad.md".to_string()
-            }
-        );
     }
 
     /// AC8: Hat with plain-string scratchpad shorthand
@@ -5477,8 +5320,7 @@ hats:
     instructions: "Do work."
     concurrency: 0
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -5505,8 +5347,7 @@ hats:
       mode: wait_for_all
       timeout: 300
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -5532,8 +5373,7 @@ hats:
       mode: wait_for_all
       timeout: 300
 "#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let result = config.validate();
+        let result = validate_yaml(yaml);
 
         assert!(
             result.is_ok(),

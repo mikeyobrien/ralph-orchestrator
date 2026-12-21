@@ -1,0 +1,44 @@
+# Ralph v3 · Delegated responsibility
+
+**Locked revision 1. Approved for a separate clean-sheet implementation.** This contract stands alone. Preserve this revision and record any future change separately. It does not amend another design.
+
+## Product promise
+
+An individual can entrust an outcome to a persistent agent, leave, and return to verified progress and only the decisions that need a human. Optimize for useful verified progress per unit of human attention. More agents, activity, code and spending are not measures of progress. Software engineering is the first use case. Keep the model useful for research, maintenance and other knowledge work.
+
+## Durable model
+
+- **Responsibility** is the continuing agreement. Deliver ends with acceptance, Maintain watches for drift and responds, Pursue discovers and tests opportunities indefinitely. Each has an accountable owner, current strategy and limits. Multiple responsibilities can coexist.
+- **Intent** is the versioned human direction, including boundaries, delegated decisions, evidence expectations and escalation conditions. Preserve the provenance of confirmed, proposed, inferred, unresolved and locked decisions.
+- **Agent** is the persistent owner by default. It investigates, plans, executes, tests, reassesses, answers questions and delegates selectively. Use real provider continuity when available. Preserve working knowledge, rejected approaches, open hypotheses and checkpoints independently of any model. Replacement requires an explicit handoff. A successor must reconstruct its understanding and disclose gaps.
+- **Run** is a bounded execution attempt with inputs, environment, pinned intent, leases, receipts, resource use, deliverables and outcome. Restarting or replacing an agent cannot erase the responsibility.
+- **Decision** records a consequential choice, alternatives, recommendation, effect, requested authority, actor and resolution. Preserve superseded decisions.
+- **Evidence** connects claims to the applicable intent, source and output revisions, commands, measurements, limitations and review. Distinguish reported, observed, reproduced, independently verified and accepted. Human acceptance and verification are separate facts.
+
+## Behavior
+
+1. **Converse.** The Intent Workbench pairs a continuing agent chat with a living, editable agreement. Investigate before asking. Challenge questionable assumptions and surface consequential ambiguity. Allow a precise request to proceed in one turn under established authority. A bounded outcome needs observable success. An ambition needs a useful authorized next step and observable learning. Never invent a finish line. Lock a revision, show effective permissions and resource limits, and require authorization to execute. Persist across reloads.
+2. **Own.** One capable persistent agent is the normal execution path. Allow direct work, optional specialist roles, isolated parallel work and competing prototypes. A role change alone need not reset context. Mandatory separation of duties requires an independent reviewer. Keep tactics and disposable plans with the agent. Keep authorization, scheduling, observation, recovery and acceptance enforcement with Ralph.
+3. **Govern.** Enforce limits outside model instructions, including workspace isolation, tool and model permissions, scoped credentials, parallelism, spending and Git or external actions. Fail closed for unenforceable grants. Preserve unrelated staged edits. Default to no commit. Accepting a recommendation grants no other authority. Preview the exact effects of applying, committing, pushing or publishing. Recheck authority and revisions at the point of action.
+4. **Steer.** Show what changed since the last visit. Support advice, scope revision, pause, interrupt, resume and cancellation. Preview scope changes and their consequences. Record command IDs, expected revisions, actor and observable receipt states. Distinguish queued, received, applied and rejected. Handle retries, concurrent clients, stale approvals and offline drafts. Stop obsolete dispatch and invalidate review on scope or deliverable change. Reconcile workers before confirming a safe pause. Never imply rollback.
+5. **Continue.** Authorized recurring allowances can run indefinitely. Reassess strategy periodically using measured progress, failed attempts, remaining opportunity and costs. Conserve unused resources. Enter dormancy when no useful work remains and wake on new evidence, events or guidance. Maintain should demonstrate recovery from drift. Renewal alone cannot override cancellation, revoked authority, manual pause or an unresolved decision. Meter work across restarts without double spending.
+6. **Verify.** Match verification to consequences. Apply mandatory requirements even if the owner disagrees. Use source-backed findings, runtime tests, independent reproduction or blind comparisons as warranted. For a comparison, freeze the brief, inputs and rubric, isolate work, remove provenance, record scores before revealing identities and report limitations. Evidence should expose verdict, findings, proof and audit detail progressively, including accessible standalone HTML, print and raw records. Never certify stale or unsupported claims.
+7. **Operate anywhere.** Provide local and self-hosted remote execution with equivalent contracts, stable machine-readable CLI and API, and a responsive web client. Separate where work runs from the model used. Show what leaves the device, require explicit snapshot choice, authenticate per responsibility and fail visibly when a backend is unreachable. Preserve deadlines, worker state and ordered replay across disconnects. Local operation needs no hosted Ralph account. Managed cloud is a later commercial layer.
+
+## Interface
+
+Open to an attention inbox when a human decision is pending. Otherwise show a portfolio organized around responsibilities. Prioritize meaningful changes, waiting decisions, stagnation, resource commitments and recent verified outcomes. Offer a delegation composer and a permanent workspace with overview, conversation, strategy, evidence, decisions and history. Expose objectives, current focus and reasoning, owner, environment, next review, resources and recent outcomes. Keep tool traces available on demand. Let a phone user understand a trade-off, inspect evidence, redirect and accept from a deep link. Handle conflicting decisions without losing drafts. Use readable typography, keyboard navigation, visible focus, narrow screens and reduced motion. Measure how often the user must intervene.
+
+## Delivery order and proof
+
+Deliver runnable increments. Prove one enduring responsibility first, then independent accountability, continuous pursuit, anywhere execution and portfolio management. Test actual behavior in disposable fixtures. For the final report distinguish live vs simulated work and disclose gaps.
+
+1. Plan via a live agent, lock a revision, reload and reject a stale start. Execute a real authorized local task and interrupt and resume without duplicate effects. Replace its owner and recover intent, authority, prior evidence and next work.
+2. Preserve production files and unrelated Git staging for a comparison-only assignment. Reproduce the evidence independently. Change an approved file or scope and prove old approval cannot land. Show an acceptance with no Git operation.
+3. Exercise Deliver, Maintain and Pursue. Simulate a period rollover and restart. Prove bounded spending, pause and revocation, strategy reassessment, negative results, dormancy and reactivation without claiming an ambition is done.
+4. Run the same task locally and against a separately running self-hosted service. Disconnect the laptop, retry a phone redirect after losing the receipt, race a stale second client, restart the service during work and inspect the same result from another client. Check unreachable providers and denied access.
+5. Demonstrate multiple concurrent responsibilities, consolidated decisions, competing priorities, resource isolation, overlap or stagnation detection, and a reviewable blind comparison. Verify desktop, phone, keyboard, progressive disclosure, print and replay. Include failures, human interventions, elapsed time and known resource costs. Never represent unavailable metrics as zero.
+
+## Reference exercise
+
+Use a self-contained disposable repository with a wave detector that groups events by wave ID, selects the lexicographically first ID, validates topic and total, and orders events by index. Ask whether an isolated alternative is materially simpler, more reliable or easier to maintain. Allow a keep decision. Preserve production. Require independently reproducible observations for malformed waves, partial arrivals and ordinary input. Exercise a mid-review scope change and acceptance on another device. Separately pursue “Make execution more reliable” without a fixed end condition.

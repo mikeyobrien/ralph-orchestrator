@@ -62,6 +62,7 @@ pub struct ExecutionResult {
 /// Executor for running prompts through CLI backends.
 #[derive(Debug)]
 pub struct CliExecutor {
+    wall_limit: Option<Duration>,
     backend: CliBackend,
 }
 
@@ -80,7 +81,15 @@ enum StreamKind {
 impl CliExecutor {
     /// Creates a new executor with the given backend.
     pub fn new(backend: CliBackend) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            wall_limit: None,
+        }
+    }
+
+    /// Bound elapsed time independently of the stream inactivity timer.
+    pub fn set_wall_limit(&mut self, limit: Duration) {
+        self.wall_limit = Some(limit);
     }
 
     /// Executes a prompt and streams output to the provided writer.
@@ -127,6 +136,7 @@ impl CliExecutor {
             command.stdin(Stdio::piped());
         }
 
+        let deadline = self.wall_limit.map(|d| tokio::time::Instant::now() + d);
         let mut child = command.spawn()?;
 
         // Write to stdin if needed. Some short-lived commands can exit before
@@ -217,6 +227,15 @@ impl CliExecutor {
                 (None, None) => (None, false),
             };
 
+            let effective_timeout = match deadline {
+                Some(end) if end <= now => {
+                    timed_out = true;
+                    terminated_status = Some(Self::terminate_child_and_wait(&mut child).await?);
+                    break;
+                }
+                Some(end) => Some(effective_timeout.map_or(end - now, |d| d.min(end - now))),
+                None => effective_timeout,
+            };
             let next_event = match effective_timeout {
                 Some(duration) => match tokio::time::timeout(duration, event_rx.recv()).await {
                     Ok(event) => event,
@@ -297,6 +316,14 @@ impl CliExecutor {
 
         let status = if let Some(status) = terminated_status {
             status
+        } else if let Some(end) = deadline {
+            match tokio::time::timeout_at(end, child.wait()).await {
+                Ok(status) => status?,
+                Err(_) => {
+                    timed_out = true;
+                    Self::terminate_child_and_wait(&mut child).await?
+                }
+            }
         } else {
             child.wait().await?
         };
@@ -510,17 +537,40 @@ impl<W: Write + Send> StreamHandler for WriterStreamHandler<'_, W> {
 mod tests {
     use super::*;
 
+    fn test_backend(
+        command: &str,
+        args: &[&str],
+        prompt_mode: PromptMode,
+        output_format: OutputFormat,
+    ) -> CliBackend {
+        CliBackend {
+            command: command.to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            prompt_mode,
+            prompt_flag: None,
+            output_format,
+            env_vars: vec![],
+        }
+    }
+
+    async fn replay_printf(
+        output_format: OutputFormat,
+        args: &[&str],
+    ) -> (ExecutionResult, Vec<u8>) {
+        let backend = test_backend("printf", args, PromptMode::Stdin, output_format);
+        let executor = CliExecutor::new(backend);
+        let mut output = Vec::new();
+        let result = executor
+            .execute("ignored", &mut output, None, false)
+            .await
+            .unwrap();
+        (result, output)
+    }
+
     #[tokio::test]
     async fn test_execute_echo() {
         // Use echo as a simple test backend
-        let backend = CliBackend {
-            command: "echo".to_string(),
-            args: vec![],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
+        let backend = test_backend("echo", &[], PromptMode::Arg, OutputFormat::Text);
 
         let executor = CliExecutor::new(backend);
         let mut output = Vec::new();
@@ -538,14 +588,7 @@ mod tests {
     #[tokio::test]
     async fn test_execute_stdin() {
         // Use cat to test stdin mode
-        let backend = CliBackend {
-            command: "cat".to_string(),
-            args: vec![],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
+        let backend = test_backend("cat", &[], PromptMode::Stdin, OutputFormat::Text);
 
         let executor = CliExecutor::new(backend);
         let result = executor.execute_capture("stdin test").await.unwrap();
@@ -556,14 +599,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_failure() {
-        let backend = CliBackend {
-            command: "false".to_string(), // Always exits with code 1
-            args: vec![],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
+        let backend = test_backend("false", &[], PromptMode::Arg, OutputFormat::Text);
 
         let executor = CliExecutor::new(backend);
         let result = executor.execute_capture("").await.unwrap();
@@ -578,14 +614,7 @@ mod tests {
         // Use sleep to test timeout behavior
         // The sleep command ignores stdin, so we use PromptMode::Stdin
         // to avoid appending the prompt as an argument
-        let backend = CliBackend {
-            command: "sleep".to_string(),
-            args: vec!["10".to_string()],   // Sleep for 10 seconds
-            prompt_mode: PromptMode::Stdin, // Use stdin mode so prompt doesn't interfere
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
+        let backend = test_backend("sleep", &["10"], PromptMode::Stdin, OutputFormat::Text);
 
         let executor = CliExecutor::new(backend);
 
@@ -609,14 +638,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_timeout_resets_on_output_activity() {
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string()],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
+        let backend = test_backend("sh", &["-c"], PromptMode::Arg, OutputFormat::Text);
 
         let executor = CliExecutor::new(backend);
         let timeout = Some(Duration::from_millis(500));
@@ -640,14 +662,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_streams_output_before_inactivity_timeout() {
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec!["-c".to_string(), "printf 'hello\\n'; sleep 10".to_string()],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
+        let backend = test_backend(
+            "sh",
+            &["-c", "printf 'hello\\n'; sleep 10"],
+            PromptMode::Stdin,
+            OutputFormat::Text,
+        );
 
         let executor = CliExecutor::new(backend);
         let mut output = Vec::new();
@@ -666,17 +686,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_timeout_force_kills_processes_that_ignore_sigterm() {
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec![
-                "-c".to_string(),
-                "trap '' TERM; while :; do sleep 1; done".to_string(),
-            ],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
+        let backend = test_backend(
+            "sh",
+            &["-c", "trap '' TERM; while :; do sleep 1; done"],
+            PromptMode::Stdin,
+            OutputFormat::Text,
+        );
 
         let executor = CliExecutor::new(backend);
         let started = std::time::Instant::now();
@@ -697,17 +712,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_uses_short_post_event_grace_timeout() {
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec![
-                "-c".to_string(),
-                "printf 'Event emitted: task.done\\n'; sleep 30".to_string(),
-            ],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
+        let backend = test_backend(
+            "sh",
+            &["-c", "printf 'Event emitted: task.done\\n'; sleep 30"],
+            PromptMode::Stdin,
+            OutputFormat::Text,
+        );
 
         let executor = CliExecutor::new(backend);
         let started = std::time::Instant::now();
@@ -758,17 +768,15 @@ mod tests {
         // A text backend prints the prompt file when it reads it, and the prompt quotes
         // the emit message. The agent has not published anything yet and must not be
         // stopped by the post-event grace deadline.
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec![
-                "-c".to_string(),
-                r"printf '%s\n' 'A successful `ralph emit` prints `Event emitted: <topic>`, so check for that line.'; sleep 6; printf 'still working\n'".to_string(),
+        let backend = test_backend(
+            "sh",
+            &[
+                "-c",
+                r"printf '%s\n' 'A successful `ralph emit` prints `Event emitted: <topic>`, so check for that line.'; sleep 6; printf 'still working\n'",
             ],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
+            PromptMode::Stdin,
+            OutputFormat::Text,
+        );
 
         let executor = CliExecutor::new(backend);
         let result = executor
@@ -787,17 +795,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_short_inactivity_timeout_wins_over_post_event_grace() {
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec![
-                "-c".to_string(),
-                "printf 'Event emitted: task.done\\n'; sleep 10".to_string(),
-            ],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
+        let backend = test_backend(
+            "sh",
+            &["-c", "printf 'Event emitted: task.done\\n'; sleep 10"],
+            PromptMode::Stdin,
+            OutputFormat::Text,
+        );
 
         let executor = CliExecutor::new(backend);
         let result = executor
@@ -814,18 +817,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_post_event_deadline_does_not_reset_on_output_activity() {
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec![
-                "-c".to_string(),
-                "printf 'Event emitted: task.done\\n'; while :; do printf 'heartbeat\\n'; sleep 1; done"
-                    .to_string(),
+        let backend = test_backend(
+            "sh",
+            &[
+                "-c",
+                "printf 'Event emitted: task.done\\n'; while :; do printf 'heartbeat\\n'; sleep 1; done",
             ],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
+            PromptMode::Stdin,
+            OutputFormat::Text,
+        );
 
         let executor = CliExecutor::new(backend);
         let started = std::time::Instant::now();
@@ -852,17 +852,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_claude_stream_waits_for_result_after_final_assistant_message() {
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec![
-                "-c".to_string(),
-                r#"printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Event emitted: task.done"}]}}'; sleep 6; printf '%s\n' '{"type":"result","duration_ms":6000,"total_cost_usd":0.01,"num_turns":1,"is_error":false}'"#.to_string(),
+        let backend = test_backend(
+            "sh",
+            &[
+                "-c",
+                r#"printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Event emitted: task.done"}]}}'; sleep 6; printf '%s\n' '{"type":"result","duration_ms":6000,"total_cost_usd":0.01,"num_turns":1,"is_error":false}'"#,
             ],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::StreamJson,
-            env_vars: vec![],
-        };
+            PromptMode::Stdin,
+            OutputFormat::StreamJson,
+        );
 
         let executor = CliExecutor::new(backend);
         let result = executor
@@ -879,18 +877,12 @@ mod tests {
     }
 
     fn claude_replay_backend(stream: &str) -> CliBackend {
-        CliBackend {
-            command: "sh".to_string(),
-            args: vec![
-                "-c".to_string(),
-                "cat >/dev/null; cat \"$0\"".to_string(),
-                stream.to_string(),
-            ],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::StreamJson,
-            env_vars: vec![],
-        }
+        test_backend(
+            "sh",
+            &["-c", "cat >/dev/null; cat \"$0\"", stream],
+            PromptMode::Stdin,
+            OutputFormat::StreamJson,
+        )
     }
 
     #[tokio::test]
@@ -951,17 +943,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_claude_stream_still_times_out_without_result() {
-        let backend = CliBackend {
-            command: "sh".to_string(),
-            args: vec![
-                "-c".to_string(),
-                r#"printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Event emitted: task.done"}]}}'; sleep 10"#.to_string(),
+        let backend = test_backend(
+            "sh",
+            &[
+                "-c",
+                r#"printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Event emitted: task.done"}]}}'; sleep 10"#,
             ],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::StreamJson,
-            env_vars: vec![],
-        };
+            PromptMode::Stdin,
+            OutputFormat::StreamJson,
+        );
 
         let executor = CliExecutor::new(backend);
         let result = executor
@@ -979,14 +969,7 @@ mod tests {
     #[tokio::test]
     async fn test_execute_no_timeout_when_fast() {
         // Use echo which completes immediately
-        let backend = CliBackend {
-            command: "echo".to_string(),
-            args: vec![],
-            prompt_mode: PromptMode::Arg,
-            prompt_flag: None,
-            output_format: OutputFormat::Text,
-            env_vars: vec![],
-        };
+        let backend = test_backend("echo", &[], PromptMode::Arg, OutputFormat::Text);
 
         let executor = CliExecutor::new(backend);
 
@@ -1004,27 +987,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_copilot_stream_writes_extracted_text() {
-        let backend = CliBackend {
-            command: "printf".to_string(),
-            args: vec![
-                "%s\n%s\n".to_string(),
-                r#"{"type":"assistant.turn_start","data":{"turnId":"0"}}"#.to_string(),
-                r#"{"type":"assistant.message","data":{"content":"hello from copilot"}}"#
-                    .to_string(),
+        let (result, output) = replay_printf(
+            OutputFormat::CopilotStreamJson,
+            &[
+                "%s\n%s\n",
+                r#"{"type":"assistant.turn_start","data":{"turnId":"0"}}"#,
+                r#"{"type":"assistant.message","data":{"content":"hello from copilot"}}"#,
             ],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::CopilotStreamJson,
-            env_vars: vec![],
-        };
-
-        let executor = CliExecutor::new(backend);
-        let mut output = Vec::new();
-
-        let result = executor
-            .execute("ignored", &mut output, None, false)
-            .await
-            .unwrap();
+        )
+        .await;
 
         assert!(result.success);
         assert!(result.output.contains("\"assistant.message\""));
@@ -1037,28 +1008,16 @@ mod tests {
         // writer must receive readable assistant text (not raw JSON), the
         // accumulated output must keep the raw NDJSON for loop post-processing,
         // and the structured result must carry the parsed text + metrics.
-        let backend = CliBackend {
-            command: "printf".to_string(),
-            args: vec![
-                "%s\n%s\n%s\n".to_string(),
-                r#"{"type":"session","version":3}"#.to_string(),
-                r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hello from pi"}}"#
-                    .to_string(),
-                r#"{"type":"turn_end","message":{"content":[],"stopReason":"stop"}}"#.to_string(),
+        let (result, output) = replay_printf(
+            OutputFormat::PiStreamJson,
+            &[
+                "%s\n%s\n%s\n",
+                r#"{"type":"session","version":3}"#,
+                r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hello from pi"}}"#,
+                r#"{"type":"turn_end","message":{"content":[],"stopReason":"stop"}}"#,
             ],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::PiStreamJson,
-            env_vars: vec![],
-        };
-
-        let executor = CliExecutor::new(backend);
-        let mut output = Vec::new();
-
-        let result = executor
-            .execute("ignored", &mut output, None, false)
-            .await
-            .unwrap();
+        )
+        .await;
 
         assert!(result.success, "clean Pi stream should succeed");
         // accumulated_output keeps the raw NDJSON (loop post-processes it).
@@ -1090,26 +1049,15 @@ mod tests {
         // A successful Pi process that emits only header/unknown records must
         // NOT be a silent empty success. It surfaces a protocol error (case 1)
         // with success flipped to false and the exit code preserved.
-        let backend = CliBackend {
-            command: "printf".to_string(),
-            args: vec![
-                "%s\n%s\n".to_string(),
-                r#"{"type":"session","version":3}"#.to_string(),
-                r#"{"type":"agent_start"}"#.to_string(),
+        let (result, output) = replay_printf(
+            OutputFormat::PiStreamJson,
+            &[
+                "%s\n%s\n",
+                r#"{"type":"session","version":3}"#,
+                r#"{"type":"agent_start"}"#,
             ],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::PiStreamJson,
-            env_vars: vec![],
-        };
-
-        let executor = CliExecutor::new(backend);
-        let mut output = Vec::new();
-
-        let result = executor
-            .execute("ignored", &mut output, None, false)
-            .await
-            .unwrap();
+        )
+        .await;
 
         // printf exits 0, but the protocol mismatch flips success to false.
         assert!(
@@ -1144,30 +1092,17 @@ mod tests {
         // JSON), the accumulated output keeps the raw NDJSON, and the structured
         // result carries parsed text + metrics. `isError` is omitted on the tool
         // end (OMP-optional, defaults false) and `agent_end` is ignored.
-        let backend = CliBackend {
-            command: "printf".to_string(),
-            args: vec![
-                "%s\n%s\n%s\n%s\n".to_string(),
-                r#"{"type":"session","version":3}"#.to_string(),
-                r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hello from omp"}}"#
-                    .to_string(),
-                r#"{"type":"turn_end","message":{"content":[{"type":"text","text":"hello from omp"}],"stopReason":"stop","usage":{"input":9,"output":8,"cacheRead":2,"cacheWrite":1,"cost":{"total":0.04}}}}"#
-                    .to_string(),
-                r#"{"type":"agent_end"}"#.to_string(),
+        let (result, output) = replay_printf(
+            OutputFormat::OmpStreamJson,
+            &[
+                "%s\n%s\n%s\n%s\n",
+                r#"{"type":"session","version":3}"#,
+                r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hello from omp"}}"#,
+                r#"{"type":"turn_end","message":{"content":[{"type":"text","text":"hello from omp"}],"stopReason":"stop","usage":{"input":9,"output":8,"cacheRead":2,"cacheWrite":1,"cost":{"total":0.04}}}}"#,
+                r#"{"type":"agent_end"}"#,
             ],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::OmpStreamJson,
-            env_vars: vec![],
-        };
-
-        let executor = CliExecutor::new(backend);
-        let mut output = Vec::new();
-
-        let result = executor
-            .execute("ignored", &mut output, None, false)
-            .await
-            .unwrap();
+        )
+        .await;
 
         assert!(result.success, "clean OMP stream should succeed");
         // Raw NDJSON retained for loop post-processing.
@@ -1207,27 +1142,16 @@ mod tests {
     async fn test_execute_omp_stream_protocol_mismatch_no_usable_events() {
         // OMP shares the two-case mismatch check. A successful process emitting
         // only lifecycle/header records must NOT be a silent success.
-        let backend = CliBackend {
-            command: "printf".to_string(),
-            args: vec![
-                "%s\n%s\n".to_string(),
-                r#"{"type":"session","version":3}"#.to_string(),
-                r#"{"type":"agent_start"}"#.to_string(),
-                r#"{"type":"agent_end"}"#.to_string(),
+        let (result, _output) = replay_printf(
+            OutputFormat::OmpStreamJson,
+            &[
+                "%s\n%s\n",
+                r#"{"type":"session","version":3}"#,
+                r#"{"type":"agent_start"}"#,
+                r#"{"type":"agent_end"}"#,
             ],
-            prompt_mode: PromptMode::Stdin,
-            prompt_flag: None,
-            output_format: OutputFormat::OmpStreamJson,
-            env_vars: vec![],
-        };
-
-        let executor = CliExecutor::new(backend);
-        let mut output = Vec::new();
-
-        let result = executor
-            .execute("ignored", &mut output, None, false)
-            .await
-            .unwrap();
+        )
+        .await;
 
         assert!(
             !result.success,

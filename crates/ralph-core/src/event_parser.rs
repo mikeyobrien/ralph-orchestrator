@@ -8,61 +8,14 @@
 
 use ralph_proto::{Event, HatId};
 
-/// Strips ANSI escape sequences from a string.
-///
-/// Handles CSI sequences (\x1b[...m), OSC sequences (\x1b]...\x07),
-/// and simple escape sequences (\x1b followed by a single char).
-fn strip_ansi(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut result = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] == 0x1b {
-            // ESC character - start of escape sequence
-            i += 1;
-            if i >= bytes.len() {
-                break;
-            }
-
-            match bytes[i] {
-                b'[' => {
-                    // CSI sequence: ESC [ ... (final byte in 0x40-0x7E range)
-                    i += 1;
-                    while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
-                        i += 1;
-                    }
-                    if i < bytes.len() {
-                        i += 1; // Skip final byte
-                    }
-                }
-                b']' => {
-                    // OSC sequence: ESC ] ... (terminated by BEL or ST)
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-                _ => {
-                    // Simple escape sequence: ESC + single char
-                    i += 1;
-                }
-            }
-        } else {
-            result.push(bytes[i]);
-            i += 1;
-        }
+/// Plain evidence is common, so only allocate for colorized payloads.
+fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\x1b') {
+        return s.into();
     }
-
-    String::from_utf8_lossy(&result).into_owned()
+    String::from_utf8_lossy(&crate::text::strip_ansi(s.as_bytes()))
+        .into_owned()
+        .into()
 }
 
 /// Evidence of backpressure checks for build.done events.
@@ -241,64 +194,35 @@ impl EventParser {
     pub fn parse(&self, output: &str) -> Vec<Event> {
         let mut events = Vec::new();
         let mut remaining = output;
-
-        while let Some(start_idx) = remaining.find("<event ") {
-            let after_start = &remaining[start_idx..];
-
-            // Find the end of the opening tag
-            let Some(tag_end) = after_start.find('>') else {
-                remaining = &remaining[start_idx + 7..];
+        while let Some((tag, body)) = Self::opening_tag(remaining) {
+            let Some(topic) = Self::extract_attr(tag, "topic") else {
+                remaining = body;
                 continue;
             };
-
-            let opening_tag = &after_start[..tag_end + 1];
-
-            // Parse attributes from opening tag
-            let topic = Self::extract_attr(opening_tag, "topic");
-            let target = Self::extract_attr(opening_tag, "target");
-
-            let Some(topic) = topic else {
-                remaining = &remaining[start_idx + tag_end + 1..];
-                continue;
+            let Some((payload, rest)) = body.split_once("</event>") else {
+                break;
             };
-
-            // Find the closing tag
-            let content_start = &after_start[tag_end + 1..];
-            let Some(close_idx) = content_start.find("</event>") else {
-                remaining = &remaining[start_idx + tag_end + 1..];
-                continue;
-            };
-
-            let payload = content_start[..close_idx].trim().to_string();
-
-            let mut event = Event::new(topic, payload);
-
+            let mut event = Event::new(topic, payload.trim());
             if let Some(source) = &self.source {
                 event = event.with_source(source.clone());
             }
-
-            if let Some(target) = target {
+            if let Some(target) = Self::extract_attr(tag, "target") {
                 event = event.with_target(target);
             }
-
             events.push(event);
-
-            // Move past this event
-            let total_consumed = start_idx + tag_end + 1 + close_idx + 8; // 8 = "</event>".len()
-            remaining = &remaining[total_consumed..];
+            remaining = rest;
         }
-
         events
     }
 
-    /// Extracts an attribute value from an XML-like tag.
-    fn extract_attr(tag: &str, attr: &str) -> Option<String> {
-        let pattern = format!("{attr}=\"");
-        let start = tag.find(&pattern)?;
-        let value_start = start + pattern.len();
-        let rest = &tag[value_start..];
-        let end = rest.find('"')?;
-        Some(rest[..end].to_string())
+    fn opening_tag(output: &str) -> Option<(&str, &str)> {
+        let (_, event) = output.split_once("<event ")?;
+        event.split_once('>')
+    }
+
+    fn extract_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+        let (_, value) = tag.split_once(&format!("{attr}=\""))?;
+        Some(value.split_once('"')?.0)
     }
 
     /// Parses backpressure evidence from build.done event payload.
@@ -320,55 +244,43 @@ impl EventParser {
     /// Note: ANSI escape codes are stripped before parsing to handle
     /// colorized CLI output.
     pub fn parse_backpressure_evidence(payload: &str) -> Option<BackpressureEvidence> {
-        // Strip ANSI codes before checking for evidence strings
-        let clean_payload = strip_ansi(payload);
-
-        let tests_passed = clean_payload.contains("tests: pass");
-        let lint_passed = clean_payload.contains("lint: pass");
-        let typecheck_passed = clean_payload.contains("typecheck: pass");
-        let audit_passed = clean_payload.contains("audit: pass");
-        let coverage_passed = clean_payload.contains("coverage: pass");
-        let complexity_score = Self::parse_complexity_evidence(&clean_payload);
-        let duplication_passed = Self::parse_duplication_evidence(&clean_payload).unwrap_or(false);
-        let performance_regression = Self::parse_performance_regression(&clean_payload);
-        let mutants = Self::parse_mutation_evidence(&clean_payload);
-        let specs_verified = Self::parse_specs_evidence(&clean_payload);
-
-        // Only return evidence if at least one check is mentioned
-        if clean_payload.contains("tests:")
-            || clean_payload.contains("lint:")
-            || clean_payload.contains("typecheck:")
-            || clean_payload.contains("audit:")
-            || clean_payload.contains("coverage:")
-            || clean_payload.contains("complexity:")
-            || clean_payload.contains("duplication:")
-            || clean_payload.contains("performance:")
-            || clean_payload.contains("perf:")
-            || clean_payload.contains("mutants:")
-            || clean_payload.contains("specs:")
-        {
-            Some(BackpressureEvidence {
-                tests_passed,
-                lint_passed,
-                typecheck_passed,
-                audit_passed,
-                coverage_passed,
-                complexity_score,
-                duplication_passed,
-                performance_regression,
-                mutants,
-                specs_verified,
-            })
-        } else {
-            None
+        let clean = strip_ansi(payload);
+        const CHECKS: &[&str] = &[
+            "tests:",
+            "lint:",
+            "typecheck:",
+            "audit:",
+            "coverage:",
+            "complexity:",
+            "duplication:",
+            "performance:",
+            "perf:",
+            "mutants:",
+            "specs:",
+        ];
+        if !CHECKS.iter().any(|key| clean.contains(*key)) {
+            return None;
         }
+        Some(BackpressureEvidence {
+            tests_passed: clean.contains("tests: pass"),
+            lint_passed: clean.contains("lint: pass"),
+            typecheck_passed: clean.contains("typecheck: pass"),
+            audit_passed: clean.contains("audit: pass"),
+            coverage_passed: clean.contains("coverage: pass"),
+            complexity_score: Self::parse_complexity_evidence(&clean),
+            duplication_passed: Self::check_status(&clean, "duplication:").unwrap_or(false),
+            performance_regression: Self::parse_performance_regression(&clean),
+            mutants: Self::parse_mutation_evidence(&clean),
+            specs_verified: Self::check_status(&clean, "specs:"),
+        })
+    }
+
+    fn segments(payload: &str) -> impl Iterator<Item = &str> {
+        payload.split(['\n', ',']).map(str::trim)
     }
 
     fn parse_mutation_evidence(clean_payload: &str) -> Option<MutationEvidence> {
-        let segment = clean_payload
-            .split(|c| c == '\n' || c == ',')
-            .map(str::trim)
-            .find(|segment| segment.contains("mutants:"))?;
+        let segment = Self::segments(clean_payload).find(|segment| segment.contains("mutants:"))?;
 
         let normalized = segment.to_lowercase();
         let status = if normalized.contains("mutants: pass") {
@@ -390,24 +302,19 @@ impl EventParser {
     }
 
     fn parse_complexity_evidence(clean_payload: &str) -> Option<f64> {
-        let segment = clean_payload
-            .split(|c| c == '\n' || c == ',')
-            .map(str::trim)
+        let segment = Self::segments(clean_payload)
             .find(|segment| segment.to_lowercase().starts_with("complexity:"))?;
 
         Self::extract_first_number(segment)
     }
 
-    fn parse_duplication_evidence(clean_payload: &str) -> Option<bool> {
-        let segment = clean_payload
-            .split(|c| c == '\n' || c == ',')
-            .map(str::trim)
-            .find(|segment| segment.to_lowercase().starts_with("duplication:"))?;
-
-        let normalized = segment.to_lowercase();
-        if normalized.contains("duplication: pass") {
+    fn check_status(payload: &str, key: &str) -> Option<bool> {
+        let segment = Self::segments(payload)
+            .map(str::to_lowercase)
+            .find(|segment| segment.starts_with(key))?;
+        if segment.contains(&format!("{key} pass")) {
             Some(true)
-        } else if normalized.contains("duplication: fail") {
+        } else if segment.contains(&format!("{key} fail")) {
             Some(false)
         } else {
             None
@@ -415,13 +322,10 @@ impl EventParser {
     }
 
     fn parse_performance_regression(clean_payload: &str) -> Option<bool> {
-        let segment = clean_payload
-            .split(|c| c == '\n' || c == ',')
-            .map(str::trim)
-            .find(|segment| {
-                let normalized = segment.to_lowercase();
-                normalized.starts_with("performance:") || normalized.starts_with("perf:")
-            })?;
+        let segment = Self::segments(clean_payload).find(|segment| {
+            let normalized = segment.to_lowercase();
+            normalized.starts_with("performance:") || normalized.starts_with("perf:")
+        })?;
 
         let normalized = segment.to_lowercase();
         if normalized.contains("regression") || normalized.contains("fail") {
@@ -436,68 +340,22 @@ impl EventParser {
         }
     }
 
-    /// Parses spec acceptance criteria verification evidence.
-    ///
-    /// Returns `Some(true)` for `specs: pass`, `Some(false)` for `specs: fail`,
-    /// and `None` if no specs evidence is present.
-    fn parse_specs_evidence(clean_payload: &str) -> Option<bool> {
-        let segment = clean_payload
-            .split(|c| c == '\n' || c == ',')
-            .map(str::trim)
-            .find(|segment| segment.to_lowercase().starts_with("specs:"))?;
-
-        let normalized = segment.to_lowercase();
-        if normalized.contains("specs: pass") {
-            Some(true)
-        } else if normalized.contains("specs: fail") {
-            Some(false)
-        } else {
-            None
-        }
-    }
-
     fn extract_percentage(segment: &str) -> Option<f64> {
-        let percent_idx = segment.find('%')?;
-        let bytes = segment.as_bytes();
-        let mut start = percent_idx;
-
-        while start > 0 {
-            let prev = bytes[start - 1];
-            if prev.is_ascii_digit() || prev == b'.' {
-                start -= 1;
-            } else {
-                break;
-            }
-        }
-
-        if start == percent_idx {
-            return None;
-        }
-
-        segment[start..percent_idx].trim().parse::<f64>().ok()
+        let (before_percent, _) = segment.split_once('%')?;
+        before_percent
+            .rsplit(|c: char| !c.is_ascii_digit() && c != '.')
+            .next()?
+            .parse()
+            .ok()
     }
 
     fn extract_first_number(segment: &str) -> Option<f64> {
-        let bytes = segment.as_bytes();
-        let mut start = None;
-        let mut end = None;
-
-        for (idx, &byte) in bytes.iter().enumerate() {
-            if byte.is_ascii_digit() {
-                if start.is_none() {
-                    start = Some(idx);
-                }
-                end = Some(idx + 1);
-            } else if byte == b'.' && start.is_some() {
-                end = Some(idx + 1);
-            } else if start.is_some() {
-                break;
-            }
-        }
-
-        let start = start?;
-        let end = end?;
-        segment[start..end].trim().parse::<f64>().ok()
+        let start = segment.find(|c: char| c.is_ascii_digit())?;
+        segment[start..]
+            .split(|c: char| !c.is_ascii_digit() && c != '.')
+            .next()?
+            .parse()
+            .ok()
     }
 
     fn parse_quality_pass_fail(segment: &str) -> Option<bool> {
@@ -522,18 +380,12 @@ impl EventParser {
     pub fn parse_review_evidence(payload: &str) -> Option<ReviewEvidence> {
         let clean_payload = strip_ansi(payload);
 
-        let tests_passed = clean_payload.contains("tests: pass");
-        let build_passed = clean_payload.contains("build: pass");
-
-        // Only return evidence if at least one check is mentioned
-        if clean_payload.contains("tests:") || clean_payload.contains("build:") {
-            Some(ReviewEvidence {
-                tests_passed,
-                build_passed,
-            })
-        } else {
-            None
-        }
+        (clean_payload.contains("tests:") || clean_payload.contains("build:")).then(|| {
+            ReviewEvidence {
+                tests_passed: clean_payload.contains("tests: pass"),
+                build_passed: clean_payload.contains("build: pass"),
+            }
+        })
     }
 
     /// Parses quality report evidence from verify.* event payloads.
@@ -563,42 +415,30 @@ impl EventParser {
         };
         let mut seen = false;
 
-        for segment in clean_payload
-            .split(|c| c == '\n' || c == ',')
-            .map(str::trim)
-        {
-            if segment.is_empty() {
-                continue;
-            }
+        for segment in Self::segments(&clean_payload) {
             let normalized = segment.to_lowercase();
-
-            if normalized.starts_with("quality.tests:") {
-                report.tests_passed = Self::parse_quality_pass_fail(&normalized);
-                seen = true;
-            } else if normalized.starts_with("quality.lint:") {
-                report.lint_passed = Self::parse_quality_pass_fail(&normalized);
-                seen = true;
-            } else if normalized.starts_with("quality.audit:") {
-                report.audit_passed = Self::parse_quality_pass_fail(&normalized);
-                seen = true;
-            } else if normalized.starts_with("quality.coverage:") {
-                report.coverage_percent = Self::extract_percentage(segment)
-                    .or_else(|| Self::extract_first_number(segment));
-                seen = true;
-            } else if normalized.starts_with("quality.mutation:") {
-                report.mutation_percent = Self::extract_percentage(segment)
-                    .or_else(|| Self::extract_first_number(segment));
-                seen = true;
-            } else if normalized.starts_with("quality.complexity:") {
-                report.complexity_score = Self::extract_first_number(segment);
-                seen = true;
-            } else if normalized.starts_with("quality.specs:") {
-                report.specs_verified = Self::parse_quality_pass_fail(&normalized);
-                seen = true;
+            let Some((key, _)) = normalized.split_once(':') else {
+                continue;
+            };
+            let status = || Self::parse_quality_pass_fail(&normalized);
+            let percent = || {
+                Self::extract_percentage(segment).or_else(|| Self::extract_first_number(segment))
+            };
+            match key {
+                "quality.tests" => report.tests_passed = status(),
+                "quality.lint" => report.lint_passed = status(),
+                "quality.audit" => report.audit_passed = status(),
+                "quality.coverage" => report.coverage_percent = percent(),
+                "quality.mutation" => report.mutation_percent = percent(),
+                "quality.complexity" => {
+                    report.complexity_score = Self::extract_first_number(segment)
+                }
+                "quality.specs" => report.specs_verified = status(),
+                _ => continue,
             }
+            seen = true;
         }
-
-        if seen { Some(report) } else { None }
+        seen.then_some(report)
     }
 
     /// Checks if output contains the completion promise.
@@ -621,47 +461,26 @@ impl EventParser {
         }
         let stripped = Self::strip_event_tags(output);
 
-        for line in stripped.lines().rev() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            return trimmed == promise;
-        }
-
-        false
+        stripped
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            == Some(promise)
     }
 
-    /// Checks if the promise appears inside any event tag payload.
+    /// Check payloads even when an event has no topic and cannot be routed.
     pub fn promise_in_event_tags(output: &str, promise: &str) -> bool {
         let mut remaining = output;
-
-        while let Some(start_idx) = remaining.find("<event ") {
-            let after_start = &remaining[start_idx..];
-
-            // Find the end of the opening tag
-            let Some(tag_end) = after_start.find('>') else {
-                remaining = &remaining[start_idx + 7..];
-                continue;
+        while let Some((_, body)) = Self::opening_tag(remaining) {
+            let Some((payload, rest)) = body.split_once("</event>") else {
+                break;
             };
-
-            // Find the closing tag
-            let content_start = &after_start[tag_end + 1..];
-            let Some(close_idx) = content_start.find("</event>") else {
-                remaining = &remaining[start_idx + tag_end + 1..];
-                continue;
-            };
-
-            let payload = &content_start[..close_idx];
             if payload.contains(promise) {
                 return true;
             }
-
-            // Move past this event
-            let total_consumed = start_idx + tag_end + 1 + close_idx + 8;
-            remaining = &remaining[total_consumed..];
+            remaining = rest;
         }
-
         false
     }
 
@@ -673,25 +492,13 @@ impl EventParser {
         let mut result = String::with_capacity(output.len());
         let mut remaining = output;
 
-        while let Some(start_idx) = remaining.find("<event ") {
-            // Add everything before this event tag
-            result.push_str(&remaining[..start_idx]);
-
-            let after_start = &remaining[start_idx..];
-
-            // Find the closing tag
-            if let Some(close_idx) = after_start.find("</event>") {
-                // Skip past the entire event block
-                remaining = &after_start[close_idx + 8..]; // 8 = "</event>".len()
-            } else {
-                // Malformed: no closing tag, keep the rest and stop
-                result.push_str(after_start);
-                remaining = "";
-                break;
-            }
+        while let Some((prefix, body)) = remaining.split_once("<event ") {
+            let Some((_, rest)) = body.split_once("</event>") else {
+                break; // Preserve an unterminated tag as ordinary output.
+            };
+            result.push_str(prefix);
+            remaining = rest;
         }
-
-        // Add any remaining content after the last event
         result.push_str(remaining);
         result
     }
@@ -741,6 +548,17 @@ Working on implementation...
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].topic.as_str(), "impl.started");
         assert_eq!(events[1].topic.as_str(), "impl.done");
+    }
+
+    #[test]
+    fn parse_skips_missing_topics_and_preserves_events_before_a_truncated_tag() {
+        let output = r#"<event target="orphan">skip</event>
+<event topic="build.done"> ready </event>
+<event topic="unfinished""#;
+        let events = EventParser::new().parse(output);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].topic.as_str(), "build.done");
+        assert_eq!(events[0].payload, "ready");
     }
 
     #[test]
@@ -886,7 +704,11 @@ Still working..."#;
         assert_eq!(evidence.complexity_score, Some(7.0));
         assert!(evidence.duplication_passed);
         assert_eq!(evidence.performance_regression, Some(false));
-        assert!(evidence.all_passed());
+        assert_eq!(evidence.specs_verified, None);
+        assert!(
+            evidence.all_passed(),
+            "missing specs should not block build.done"
+        );
     }
 
     #[test]
@@ -1078,18 +900,6 @@ Still working..."#;
         assert!(
             !evidence.all_passed(),
             "specs: fail should block build.done"
-        );
-    }
-
-    #[test]
-    fn test_parse_backpressure_evidence_specs_omitted_does_not_block() {
-        // When specs evidence is not included, it should not block
-        let payload = "tests: pass\nlint: pass\ntypecheck: pass\naudit: pass\ncoverage: pass\ncomplexity: 7\nduplication: pass\nperformance: pass";
-        let evidence = EventParser::parse_backpressure_evidence(payload).unwrap();
-        assert_eq!(evidence.specs_verified, None);
-        assert!(
-            evidence.all_passed(),
-            "missing specs should not block build.done"
         );
     }
 

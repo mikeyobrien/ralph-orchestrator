@@ -9,6 +9,7 @@
 //! - `prime`: Output memories for context injection
 //! - `init`: Initialize memories file
 
+use crate::display::{Styled, colors};
 use crate::resolve_workspace_root;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -16,15 +17,6 @@ use ralph_core::{
     MarkdownMemoryStore, Memory, MemoryType, truncate_to_budget, truncate_with_ellipsis,
 };
 use std::path::PathBuf;
-
-/// ANSI color codes for terminal output.
-mod colors {
-    pub const RESET: &str = "\x1b[0m";
-    pub const BOLD: &str = "\x1b[1m";
-    pub const DIM: &str = "\x1b[2m";
-    pub const GREEN: &str = "\x1b[32m";
-    pub const CYAN: &str = "\x1b[36m";
-}
 
 /// Format a date string as a human-readable relative time.
 fn format_relative_date(date_str: &str) -> String {
@@ -240,37 +232,20 @@ fn add_command(store: &MarkdownMemoryStore, args: AddArgs, use_colors: bool) -> 
 
     // Create and store the memory
     let memory = Memory::new(args.r#type, args.content, tags);
-    let id = memory.id.clone();
-
     store.append(&memory).context("Failed to store memory")?;
 
-    // Output based on format
     match args.format {
-        OutputFormat::Quiet => {
-            println!("{}", id);
-        }
-        OutputFormat::Json => {
-            let json = serde_json::to_string_pretty(&memory)?;
-            println!("{}", json);
-        }
-        OutputFormat::Markdown => {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&memory)?),
+        OutputFormat::Table if use_colors => {
             println!(
-                "### {}\n> {}\n<!-- tags: {} | created: {} -->",
-                memory.id,
-                memory.content.replace('\n', "\n> "),
-                memory.tags.join(", "),
-                memory.created
+                "{} {}",
+                Styled(true, colors::GREEN, "📝 Memory stored:"),
+                memory.id
             );
         }
-        OutputFormat::Table => {
-            if use_colors {
-                println!("{}📝 Memory stored:{} {}", colors::GREEN, colors::RESET, id);
-            } else {
-                println!("Memory stored: {}", id);
-            }
-        }
+        OutputFormat::Table => println!("Memory stored: {}", memory.id),
+        format => output_memory(&memory, format, use_colors),
     }
-
     Ok(())
 }
 
@@ -282,31 +257,19 @@ fn list_command(store: &MarkdownMemoryStore, args: ListArgs, use_colors: bool) -
         memories.retain(|m| m.memory_type == memory_type);
     }
 
-    // Apply last N filter
-    if let Some(n) = args.last
-        && memories.len() > n
-    {
-        memories = memories.into_iter().rev().take(n).rev().collect();
+    if let Some(n) = args.last {
+        memories.drain(..memories.len().saturating_sub(n));
     }
 
     if memories.is_empty() {
-        if use_colors {
-            println!("\n{}No memories yet.{}\n", colors::DIM, colors::RESET);
-            println!("Create your first memory:");
-            println!(
-                "  {}ralph tools memory add \"<content>\" -t pattern --tags tag1,tag2{}\n",
-                colors::CYAN,
-                colors::RESET
-            );
-            println!("Memory types: pattern, decision, fix, context");
-            println!();
-        } else {
-            println!("\nNo memories yet.\n");
-            println!("Create your first memory:");
-            println!("  ralph tools memory add \"<content>\" -t pattern --tags tag1,tag2\n");
-            println!("Memory types: pattern, decision, fix, context");
-            println!();
-        }
+        let example = r#"ralph tools memory add "<content>" -t pattern --tags tag1,tag2"#;
+        println!(
+            "\n{}\n",
+            Styled(use_colors, colors::DIM, "No memories yet.")
+        );
+        println!("Create your first memory:");
+        println!("  {}\n", Styled(use_colors, colors::CYAN, example));
+        println!("Memory types: pattern, decision, fix, context\n");
         return Ok(());
     }
 
@@ -345,9 +308,8 @@ fn delete_command(store: &MarkdownMemoryStore, args: DeleteArgs, use_colors: boo
 }
 
 fn search_command(store: &MarkdownMemoryStore, args: SearchArgs, use_colors: bool) -> Result<()> {
-    let all_memories = store.load().context("Failed to load memories")?;
-    let total_count = all_memories.len();
-    let mut memories = all_memories;
+    let mut memories = store.load().context("Failed to load memories")?;
+    let total_count = memories.len();
 
     // Filter by query if provided
     if let Some(ref query) = args.query {
@@ -368,74 +330,33 @@ fn search_command(store: &MarkdownMemoryStore, args: SearchArgs, use_colors: boo
     let match_count = memories.len();
     let truncated = !args.all && match_count > 10;
 
-    // Limit results unless --all is specified
     if truncated {
         memories.truncate(10);
     }
 
     if memories.is_empty() {
-        if use_colors {
-            println!(
-                "\n{}No matching memories found in {} total memories.{}",
-                colors::DIM,
-                total_count,
-                colors::RESET
-            );
-            println!(
-                "{}Try a different search term or use `ralph tools memory list` to see all.{}\n",
-                colors::DIM,
-                colors::RESET
-            );
-        } else {
-            println!(
-                "\nNo matching memories found in {} total memories.",
-                total_count
-            );
-            println!("Try a different search term or use `ralph tools memory list` to see all.\n");
-        }
+        let summary = format!("No matching memories found in {total_count} total memories.");
+        let hint = "Try a different search term or use `ralph tools memory list` to see all.";
+        println!("\n{}", Styled(use_colors, colors::DIM, summary));
+        println!("{}\n", Styled(use_colors, colors::DIM, hint));
         return Ok(());
     }
 
-    // Print search header (only for table format)
-    if args.format == OutputFormat::Table {
-        if use_colors {
-            if let Some(ref query) = args.query {
-                println!(
-                    "\n{}Search results for \"{}\"{} ({} of {} memories)",
-                    colors::DIM,
-                    query,
-                    colors::RESET,
-                    match_count,
-                    total_count
-                );
-            }
-        } else if let Some(ref query) = args.query {
-            println!(
-                "\nSearch results for \"{}\" ({} of {} memories)",
-                query, match_count, total_count
-            );
-        }
+    if args.format == OutputFormat::Table
+        && let Some(query) = args.query
+    {
+        let title = format!("Search results for \"{query}\"");
+        println!(
+            "\n{} ({match_count} of {total_count} memories)",
+            Styled(use_colors, colors::DIM, title)
+        );
     }
 
     output_memories(&memories, args.format, use_colors);
-
-    // Show truncation hint (only for table format)
     if truncated && args.format == OutputFormat::Table {
-        if use_colors {
-            println!(
-                "{}Showing 10 of {} matches • Use --all to see all results{}\n",
-                colors::DIM,
-                match_count,
-                colors::RESET
-            );
-        } else {
-            println!(
-                "Showing 10 of {} matches • Use --all to see all results\n",
-                match_count
-            );
-        }
+        let hint = format!("Showing 10 of {match_count} matches • Use --all to see all results");
+        println!("{}\n", Styled(use_colors, colors::DIM, hint));
     }
-
     Ok(())
 }
 
@@ -512,17 +433,10 @@ fn init_command(store: &MarkdownMemoryStore, args: InitArgs, use_colors: bool) -
         }
     })?;
 
-    if use_colors {
-        println!(
-            "{}✓{} Initialized memories file at {}",
-            colors::GREEN,
-            colors::RESET,
-            store.path().display()
-        );
-    } else {
-        println!("Initialized memories file at {}", store.path().display());
-    }
-
+    ralph_cli::print_success(
+        use_colors,
+        format_args!("Initialized memories file at {}", store.path().display()),
+    );
     Ok(())
 }
 
@@ -552,25 +466,31 @@ fn output_memories(memories: &[Memory], format: OutputFormat, use_colors: bool) 
 
 fn output_memory(memory: &Memory, format: OutputFormat, use_colors: bool) {
     match format {
-        OutputFormat::Json => {
-            let json = serde_json::to_string_pretty(memory).unwrap_or_default();
-            println!("{}", json);
-        }
-        OutputFormat::Markdown => {
-            println!(
-                "### {}\n> {}\n<!-- tags: {} | created: {} -->",
-                memory.id,
-                memory.content.replace('\n', "\n> "),
-                memory.tags.join(", "),
-                memory.created
-            );
-        }
-        OutputFormat::Quiet => {
-            println!("{}", memory.id);
-        }
-        OutputFormat::Table => {
-            print_memory_detail(memory, use_colors);
-        }
+        OutputFormat::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(memory).unwrap_or_default()
+        ),
+        OutputFormat::Markdown => println!("{}", memory_markdown(memory)),
+        OutputFormat::Quiet => println!("{}", memory.id),
+        OutputFormat::Table => print_memory_detail(memory, use_colors),
+    }
+}
+
+fn memory_markdown(memory: &Memory) -> String {
+    format!(
+        "### {}\n> {}\n<!-- tags: {} | created: {} -->",
+        memory.id,
+        memory.content.replace('\n', "\n> "),
+        memory.tags.join(", "),
+        memory.created
+    )
+}
+
+fn display_tags(memory: &Memory) -> String {
+    if memory.tags.is_empty() {
+        "-".to_string()
+    } else {
+        memory.tags.join(", ")
     }
 }
 
@@ -590,109 +510,74 @@ fn print_memories_table(memories: &[Memory], use_colors: bool) {
         );
     }
 
+    let sep = if use_colors { '│' } else { '|' };
     for (i, memory) in memories.iter().enumerate() {
-        let emoji = memory.memory_type.emoji();
-        let type_name = memory.memory_type.to_string();
         let age = format_relative_date(&memory.created);
-        let tags = if memory.tags.is_empty() {
-            "-".to_string()
-        } else {
-            memory.tags.join(", ")
-        };
-        // Longer content preview (50 chars) for better readability
-        let content_preview = truncate_with_ellipsis(&memory.content.replace('\n', " "), 50);
-
-        if use_colors {
-            println!(
-                "{DIM}{:>3}{RESET} │ {} {:<7} │ {:<12} │ {CYAN}{:<16}{RESET} │ {}",
-                i + 1,
-                emoji,
-                type_name,
-                age,
-                truncate_with_ellipsis(&tags, 16),
-                content_preview
-            );
-        } else {
-            println!(
-                "{:>3} | {} {:<7} | {:<12} | {:<16} | {}",
-                i + 1,
-                emoji,
-                type_name,
-                age,
-                truncate_with_ellipsis(&tags, 16),
-                content_preview
-            );
-        }
-    }
-
-    // Footer with hint
-    if use_colors {
+        let tags = truncate_with_ellipsis(&display_tags(memory), 16);
+        let preview = truncate_with_ellipsis(&memory.content.replace('\n', " "), 50);
         println!(
-            "\n{DIM}Showing {} memories • Use `ralph tools memory show <id>` for details{RESET}",
-            memories.len()
-        );
-    } else {
-        println!(
-            "\nShowing {} memories • Use `ralph tools memory show <id>` for details",
-            memories.len()
+            "{:>3} {sep} {} {:<7} {sep} {age:<12} {sep} {:<16} {sep} {preview}",
+            Styled(use_colors, DIM, i + 1),
+            memory.memory_type.emoji(),
+            memory.memory_type.to_string(),
+            Styled(use_colors, CYAN, tags)
         );
     }
+
+    let hint = format!(
+        "Showing {} memories • Use `ralph tools memory show <id>` for details",
+        memories.len()
+    );
+    println!("\n{}", Styled(use_colors, DIM, hint));
 }
 
 fn print_memory_detail(memory: &Memory, use_colors: bool) {
     use colors::*;
 
-    let relative_date = format_relative_date(&memory.created);
-    let tags_display = if memory.tags.is_empty() {
-        "-".to_string()
+    let (top, bottom) = if use_colors {
+        (
+            "╭────────────────────────────────────────────────────────────────╮",
+            "╰────────────────────────────────────────────────────────────────╯",
+        )
     } else {
-        memory.tags.join(", ")
+        (
+            "┌────────────────────────────────────────────────────────────────┐",
+            "└────────────────────────────────────────────────────────────────┘",
+        )
     };
-
-    if use_colors {
-        println!();
-        println!("{DIM}╭────────────────────────────────────────────────────────────────╮{RESET}");
-        println!(
-            "{DIM}│{RESET} {} {BOLD}{}{RESET}",
-            memory.memory_type.emoji(),
-            memory.memory_type.to_string().to_uppercase()
-        );
-        println!("{DIM}╰────────────────────────────────────────────────────────────────╯{RESET}");
-        println!();
-        println!("  {BOLD}ID:{RESET}      {DIM}{}{RESET}", memory.id);
-        println!(
-            "  {BOLD}Created:{RESET} {} {DIM}({}){RESET}",
-            relative_date, memory.created
-        );
-        println!("  {BOLD}Tags:{RESET}    {CYAN}{}{RESET}", tags_display);
-        println!();
-        println!("  {BOLD}Content:{RESET}");
-        println!("{DIM}  ─────────────────────────────────────────────────────────────{RESET}");
-        for line in memory.content.lines() {
-            println!("  {}", line);
-        }
-        println!();
-    } else {
-        println!();
-        println!("┌────────────────────────────────────────────────────────────────┐");
-        println!(
-            "│ {} {}",
-            memory.memory_type.emoji(),
-            memory.memory_type.to_string().to_uppercase()
-        );
-        println!("└────────────────────────────────────────────────────────────────┘");
-        println!();
-        println!("  ID:      {}", memory.id);
-        println!("  Created: {} ({})", relative_date, memory.created);
-        println!("  Tags:    {}", tags_display);
-        println!();
-        println!("  Content:");
-        println!("  ─────────────────────────────────────────────────────────────");
-        for line in memory.content.lines() {
-            println!("  {}", line);
-        }
-        println!();
+    let bold = |label| Styled(use_colors, BOLD, label);
+    let kind = memory.memory_type.to_string().to_uppercase();
+    println!("\n{}", Styled(use_colors, DIM, top));
+    println!(
+        "{} {} {}",
+        Styled(use_colors, DIM, "│"),
+        memory.memory_type.emoji(),
+        Styled(use_colors, BOLD, kind)
+    );
+    println!("{}\n", Styled(use_colors, DIM, bottom));
+    println!(
+        "  {}      {}",
+        bold("ID:"),
+        Styled(use_colors, DIM, &memory.id)
+    );
+    println!(
+        "  {} {} {}",
+        bold("Created:"),
+        format_relative_date(&memory.created),
+        Styled(use_colors, DIM, format_args!("({})", memory.created))
+    );
+    println!(
+        "  {}    {}\n",
+        bold("Tags:"),
+        Styled(use_colors, CYAN, display_tags(memory))
+    );
+    println!("  {}", bold("Content:"));
+    let line = "  ─────────────────────────────────────────────────────────────";
+    println!("{}", Styled(use_colors, DIM, line));
+    for line in memory.content.lines() {
+        println!("  {line}");
     }
+    println!();
 }
 
 fn format_memories_as_markdown(memories: &[Memory]) -> String {
@@ -712,13 +597,7 @@ fn format_memories_as_markdown(memories: &[Memory]) -> String {
         output.push_str(&format!("\n## {}\n", memory_type.section_name()));
 
         for memory in type_memories {
-            output.push_str(&format!(
-                "\n### {}\n> {}\n<!-- tags: {} | created: {} -->\n",
-                memory.id,
-                memory.content.replace('\n', "\n> "),
-                memory.tags.join(", "),
-                memory.created
-            ));
+            output.push_str(&format!("\n{}\n", memory_markdown(memory)));
         }
     }
 

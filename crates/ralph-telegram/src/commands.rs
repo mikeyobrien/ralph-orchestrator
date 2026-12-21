@@ -33,13 +33,9 @@ pub fn handle_command(text: &str, workspace_root: &Path) -> Option<String> {
 /// Split a command string into the command name and optional arguments.
 fn parse_command(text: &str) -> (&str, &str) {
     // Handle @bot suffix: /status@ralph_bot -> /status
-    if let Some((first, rest)) = text.split_once(char::is_whitespace) {
-        let cmd = first.split('@').next().unwrap_or(first);
-        (cmd, rest.trim())
-    } else {
-        let cmd = text.split('@').next().unwrap_or(text);
-        (cmd, "")
-    }
+    let (first, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let command = first.split_once('@').map_or(first, |(cmd, _)| cmd);
+    (command, args.trim())
 }
 
 fn truncate_with_ellipsis(input: &str, max_chars: usize) -> String {
@@ -410,54 +406,52 @@ fn cmd_status(workspace_root: &Path) -> String {
     lines.join("\n")
 }
 
-/// Count iterations from the current events file.
-fn count_iterations(workspace_root: &Path) -> usize {
-    // Read current-events pointer
-    let pointer_path = workspace_root.join(".ralph/current-events");
-    let events_path = if pointer_path.exists() {
-        match std::fs::read_to_string(&pointer_path) {
-            Ok(p) => workspace_root.join(p.trim()),
-            Err(_) => return 0,
-        }
+fn read_data_file(path: &Path, kind: &str) -> Result<String, String> {
+    if !path.exists() {
+        return Err(format!("No {kind} file found."));
+    }
+    std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read {kind}: {}", escape_html(&e.to_string())))
+}
+
+/// Both /status and /tail read the current run. An unreadable marker must
+/// not silently redirect the user to a different run's default events file.
+fn read_current_events(root: &Path) -> Result<String, String> {
+    let marker = root.join(".ralph/current-events");
+    let path = if marker.exists() {
+        let target = std::fs::read_to_string(marker).map_err(|e| {
+            format!(
+                "Failed to read current-events pointer: {}",
+                escape_html(&e.to_string())
+            )
+        })?;
+        root.join(target.trim())
     } else {
-        workspace_root.join(".ralph/events.jsonl")
+        root.join(".ralph/events.jsonl")
     };
+    read_data_file(&path, "events")
+}
 
-    if !events_path.exists() {
+/// Estimate the current iteration from the largest event iteration number.
+fn count_iterations(workspace_root: &Path) -> usize {
+    let Ok(content) = read_current_events(workspace_root) else {
         return 0;
-    }
-
-    let content = match std::fs::read_to_string(&events_path) {
-        Ok(c) => c,
-        Err(_) => return 0,
     };
-
-    // Count events with "iteration" field to estimate iteration count
-    let mut max_iteration: usize = 0;
-    for line in content.lines() {
-        if let Ok(event) = serde_json::from_str::<serde_json::Value>(line)
-            && let Some(iter) = event.get("iteration").and_then(|v| v.as_u64())
-        {
-            let iter = iter as usize;
-            if iter > max_iteration {
-                max_iteration = iter;
-            }
-        }
-    }
-    max_iteration
+    content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|event| event.get("iteration")?.as_u64())
+        .map(|iteration| iteration as usize)
+        .max()
+        .unwrap_or(0)
 }
 
 /// `/tasks` — List open tasks from `.ralph/agent/tasks.jsonl`.
 fn cmd_tasks(workspace_root: &Path) -> String {
     let tasks_path = workspace_root.join(".ralph/agent/tasks.jsonl");
-
-    if !tasks_path.exists() {
-        return "No tasks file found.".to_string();
-    }
-
-    let content = match std::fs::read_to_string(&tasks_path) {
-        Ok(c) => c,
-        Err(e) => return format!("Failed to read tasks: {}", escape_html(&e.to_string())),
+    let content = match read_data_file(&tasks_path, "tasks") {
+        Ok(content) => content,
+        Err(message) => return message,
     };
 
     let mut open_tasks: Vec<(String, String, u64)> = Vec::new(); // (id, title, priority)
@@ -523,13 +517,9 @@ fn cmd_tasks(workspace_root: &Path) -> String {
 fn cmd_memories(workspace_root: &Path) -> String {
     let memories_path = workspace_root.join(".ralph/agent/memories.md");
 
-    if !memories_path.exists() {
-        return "No memories file found.".to_string();
-    }
-
-    let content = match std::fs::read_to_string(&memories_path) {
-        Ok(c) => c,
-        Err(e) => return format!("Failed to read memories: {}", escape_html(&e.to_string())),
+    let content = match read_data_file(&memories_path, "memories") {
+        Ok(content) => content,
+        Err(message) => return message,
     };
 
     // Extract memory blocks (### mem-... sections)
@@ -597,95 +587,49 @@ fn cmd_memories(workspace_root: &Path) -> String {
     lines.join("\n")
 }
 
-/// `/restart` — Request a restart of the orchestration loop.
-///
-/// Writes a signal file (`.ralph/restart-requested`) that the event loop
-/// checks at each iteration boundary. When detected, the loop terminates
-/// and the process exec-replaces itself with the same CLI arguments.
-fn cmd_restart(workspace_root: &Path) -> String {
-    let restart_path = workspace_root.join(".ralph/restart-requested");
-
-    // Check if a loop is actually running
-    let state = match lock_state(workspace_root) {
-        Ok(state) => state,
+/// Write the signal checked by the active loop at the next iteration boundary.
+fn request_signal(workspace_root: &Path, action: &str, confirmation: &str) -> String {
+    match lock_state(workspace_root) {
+        Ok(LockState::Active) => {}
+        Ok(_) => return format!("No active loop to {action}."),
         Err(e) => {
             return format!(
                 "Failed to check lock state: {}",
                 escape_html(&e.to_string())
             );
         }
-    };
-    if state != LockState::Active {
-        return "No active loop to restart.".to_string();
     }
-
-    match std::fs::write(&restart_path, "") {
-        Ok(()) => {
-            "Restart requested. The loop will restart at the next iteration boundary.".to_string()
-        }
+    let path = workspace_root.join(format!(".ralph/{action}-requested"));
+    match std::fs::write(path, "") {
+        Ok(()) => confirmation.to_string(),
         Err(e) => format!(
-            "Failed to write restart signal: {}",
+            "Failed to write {action} signal: {}",
             escape_html(&e.to_string())
         ),
     }
 }
 
-/// `/stop` — Request a stop of the orchestration loop.
-///
-/// Writes a signal file (`.ralph/stop-requested`) that the event loop
-/// checks at each iteration boundary. When detected, the loop terminates
-/// gracefully with `TerminationReason::Stopped`.
+fn cmd_restart(workspace_root: &Path) -> String {
+    request_signal(
+        workspace_root,
+        "restart",
+        "Restart requested. The loop will restart at the next iteration boundary.",
+    )
+}
+
 fn cmd_stop(workspace_root: &Path) -> String {
-    let stop_path = workspace_root.join(".ralph/stop-requested");
-
-    // Check if a loop is actually running
-    let state = match lock_state(workspace_root) {
-        Ok(state) => state,
-        Err(e) => {
-            return format!(
-                "Failed to check lock state: {}",
-                escape_html(&e.to_string())
-            );
-        }
-    };
-    if state != LockState::Active {
-        return "No active loop to stop.".to_string();
-    }
-
-    match std::fs::write(&stop_path, "") {
-        Ok(()) => "Stop requested. The loop will stop at the next iteration boundary.".to_string(),
-        Err(e) => format!(
-            "Failed to write stop signal: {}",
-            escape_html(&e.to_string())
-        ),
-    }
+    request_signal(
+        workspace_root,
+        "stop",
+        "Stop requested. The loop will stop at the next iteration boundary.",
+    )
 }
 
 /// `/tail` — Last 20 lines of the current events file.
 fn cmd_tail(workspace_root: &Path) -> String {
-    // Find current events file
-    let pointer_path = workspace_root.join(".ralph/current-events");
-    let events_path = if pointer_path.exists() {
-        match std::fs::read_to_string(&pointer_path) {
-            Ok(p) => workspace_root.join(p.trim()),
-            Err(e) => {
-                return format!(
-                    "Failed to read current-events pointer: {}",
-                    escape_html(&e.to_string())
-                );
-            }
-        }
-    } else {
-        workspace_root.join(".ralph/events.jsonl")
-    };
-
-    if !events_path.exists() {
-        return "No events file found.".to_string();
-    }
-
-    let content = match std::fs::read_to_string(&events_path) {
-        Ok(c) => c,
-        Err(e) => return format!("Failed to read events: {}", escape_html(&e.to_string())),
+    let content = match read_current_events(workspace_root) {
+        Ok(content) => content,
+        Err(message) => return message,
     };
 
     let all_lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();

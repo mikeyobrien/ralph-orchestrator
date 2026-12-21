@@ -15,24 +15,15 @@
 //! - Cross-loop context accumulation
 //! - Memory injection informing subsequent work
 
-use super::{AssertionBuilder, Assertions, ScenarioError, TestScenario};
+use super::{
+    AUTO_MEMORIES, AssertionBuilder, Assertions, ScenarioError, SingleRunScenario, TestScenario,
+    config, create_dir, loop_config, read_artifact,
+};
 use crate::Backend;
-use crate::executor::{PromptSource, RalphExecutor, ScenarioConfig};
-use crate::models::TestResult;
+use crate::executor::{ExecutionResult, RalphExecutor, ScenarioConfig};
+use crate::models::{Assertion, TestResult};
 use async_trait::async_trait;
 use std::path::Path;
-
-/// Extension trait for Assertion to allow chained modification.
-trait AssertionExt {
-    fn with_passed(self, passed: bool) -> Self;
-}
-
-impl AssertionExt for crate::models::Assertion {
-    fn with_passed(mut self, passed: bool) -> Self {
-        self.passed = passed;
-        self
-    }
-}
 
 // =============================================================================
 // IncrementalFeatureScenario - Multi-loop incremental development
@@ -59,81 +50,28 @@ impl AssertionExt for crate::models::Assertion {
 /// let scenario = IncrementalFeatureScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 7: Incremental Development");
 /// ```
-pub struct IncrementalFeatureScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct IncrementalFeatureScenario;
 
 impl IncrementalFeatureScenario {
-    /// Creates a new incremental feature scenario.
     pub fn new() -> Self {
-        Self {
-            id: "incremental-feature".to_string(),
-            description: "Validates memory + tasks across multiple Ralph loops".to_string(),
-            tier: "Tier 7: Incremental Development".to_string(),
-        }
+        Self
     }
 }
 
-impl Default for IncrementalFeatureScenario {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl SingleRunScenario for IncrementalFeatureScenario {
+    const ID: &'static str = "incremental-feature";
+    const DESCRIPTION: &'static str = "Validates memory + tasks across multiple Ralph loops";
+    const TIER: &'static str = "Tier 7: Incremental Development";
 
-#[async_trait]
-impl TestScenario for IncrementalFeatureScenario {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
-    }
-
-    fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
+    fn prepare(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
+        create_dir(workspace, ".agent")?;
 
         // Create src directory for the "project"
         let src_dir = workspace.join("src");
         std::fs::create_dir_all(&src_dir).map_err(|e| {
             ScenarioError::SetupError(format!("failed to create src directory: {}", e))
         })?;
-
-        // Create ralph.yml with memories + tasks enabled
-        let config_content = format!(
-            r#"# Incremental feature development test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 10
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: auto
-  budget: 2000
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
 
         // This is a multi-phase scenario. The prompt guides the agent through all phases.
         // Each phase builds on the previous, testing memory persistence and task management.
@@ -173,88 +111,46 @@ IMPORTANT RULES:
 
 Begin with Phase 1."#;
 
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(prompt.to_string()),
-            max_iterations: 10,
-            timeout: backend.default_timeout() * 3, // Longer timeout for multi-phase
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Incremental feature development test config for {backend}"),
+            format_args!("{AUTO_MEMORIES}  budget: 2000\n"),
+            config(prompt, 10, backend.default_timeout() * 3),
+        )
     }
 
-    async fn run(
-        &self,
-        executor: &RalphExecutor,
-        config: &ScenarioConfig,
-    ) -> Result<TestResult, ScenarioError> {
-        let start = std::time::Instant::now();
-
-        let execution = executor
-            .run(config)
-            .await
-            .map_err(|e| ScenarioError::ExecutionError(format!("ralph execution failed: {}", e)))?;
-
-        let duration = start.elapsed();
-
+    fn assertions(&self, execution: &ExecutionResult, workspace: &Path) -> Vec<Assertion> {
         // Read files to check state after execution
-        let memories_path = executor.workspace().join(".ralph/agent/memories.md");
-        let memories_exist = memories_path.exists();
-        let memories_content = if memories_exist {
-            std::fs::read_to_string(&memories_path).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let (memories_exist, memories_content) =
+            read_artifact(workspace, ".ralph/agent/memories.md");
 
-        let tasks_path = executor.workspace().join(".ralph/agent/tasks.jsonl");
-        let tasks_exist = tasks_path.exists();
-        let tasks_content = if tasks_exist {
-            std::fs::read_to_string(&tasks_path).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let (tasks_exist, tasks_content) = read_artifact(workspace, ".ralph/agent/tasks.jsonl");
 
-        let greet_path = executor.workspace().join("src/greet.py");
-        let greet_exists = greet_path.exists();
-        let greet_content = if greet_exists {
-            std::fs::read_to_string(&greet_path).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let (greet_exists, greet_content) = read_artifact(workspace, "src/greet.py");
 
-        let assertions = vec![
-            Assertions::response_received(&execution),
-            Assertions::exit_code_success_or_limit(&execution),
-            Assertions::no_timeout(&execution),
-            // Memory assertions
-            self.memories_created(memories_exist, &memories_content),
-            self.pattern_memories_stored(&memories_content),
-            // Task assertions
-            self.tasks_created(tasks_exist, &tasks_content),
-            self.tasks_closed(&tasks_content),
-            // Code assertions
-            self.code_file_created(greet_exists),
-            self.code_has_function(&greet_content),
-            self.code_has_error_handling(&greet_content),
-            self.code_has_docstring(&greet_content),
-        ];
-
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(), // Will be set by runner
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+        Assertions::functional(
+            execution,
+            [
+                // Memory assertions
+                self.memories_created(memories_exist, &memories_content),
+                self.pattern_memories_stored(&memories_content),
+                // Task assertions
+                self.tasks_created(tasks_exist, &tasks_content),
+                self.tasks_closed(&tasks_content),
+                // Code assertions
+                self.code_file_created(greet_exists),
+                self.code_has_function(&greet_content),
+                self.code_has_error_handling(&greet_content),
+                self.code_has_docstring(&greet_content),
+            ],
+        )
     }
 }
 
 impl IncrementalFeatureScenario {
     /// Asserts that memories.md was created.
-    fn memories_created(&self, exists: bool, content: &str) -> crate::models::Assertion {
+    fn memories_created(&self, exists: bool, content: &str) -> Assertion {
         let has_content = !content.trim().is_empty();
         AssertionBuilder::new("Memories file created")
             .expected(".ralph/agent/memories.md exists with content")
@@ -265,12 +161,11 @@ impl IncrementalFeatureScenario {
             } else {
                 "File does not exist".to_string()
             })
-            .build()
-            .with_passed(exists && has_content)
+            .check(exists && has_content)
     }
 
     /// Asserts that pattern memories were stored from both phases.
-    fn pattern_memories_stored(&self, content: &str) -> crate::models::Assertion {
+    fn pattern_memories_stored(&self, content: &str) -> Assertion {
         // Look for evidence of patterns from both phases
         let has_greet_pattern =
             content.contains("greet") || content.contains("f-string") || content.contains("Hello");
@@ -289,12 +184,11 @@ impl IncrementalFeatureScenario {
                 "{}/2 patterns found: greet={}, validation={}",
                 count, has_greet_pattern, has_validation_pattern
             ))
-            .build()
-            .with_passed(count >= 1)
+            .check(count >= 1)
     }
 
     /// Asserts that tasks.jsonl was created.
-    fn tasks_created(&self, exists: bool, content: &str) -> crate::models::Assertion {
+    fn tasks_created(&self, exists: bool, content: &str) -> Assertion {
         let has_content = !content.trim().is_empty();
         let task_count = content.matches("task-").count();
 
@@ -307,12 +201,11 @@ impl IncrementalFeatureScenario {
             } else {
                 "File does not exist".to_string()
             })
-            .build()
-            .with_passed(exists && has_content)
+            .check(exists && has_content)
     }
 
     /// Asserts that tasks were closed.
-    fn tasks_closed(&self, content: &str) -> crate::models::Assertion {
+    fn tasks_closed(&self, content: &str) -> Assertion {
         let closed_count = content.matches("\"status\":\"closed\"").count();
         // We expect at least 2 tasks to be closed (foundation + error handling)
         // Documentation task may or may not be closed depending on agent behavior
@@ -321,25 +214,18 @@ impl IncrementalFeatureScenario {
         AssertionBuilder::new("Tasks closed")
             .expected("At least 1 task marked as closed")
             .actual(format!("{} tasks closed", closed_count))
-            .build()
-            .with_passed(enough_closed)
+            .check(enough_closed)
     }
 
     /// Asserts that the code file was created.
-    fn code_file_created(&self, exists: bool) -> crate::models::Assertion {
+    fn code_file_created(&self, exists: bool) -> Assertion {
         AssertionBuilder::new("Code file created")
             .expected("src/greet.py exists")
-            .actual(if exists {
-                "File exists".to_string()
-            } else {
-                "File not found".to_string()
-            })
-            .build()
-            .with_passed(exists)
+            .outcome(exists, "File exists", "File not found")
     }
 
     /// Asserts that the code has a greet function.
-    fn code_has_function(&self, content: &str) -> crate::models::Assertion {
+    fn code_has_function(&self, content: &str) -> Assertion {
         let has_def = content.contains("def greet");
         let has_return = content.contains("return") || content.contains("Hello");
 
@@ -351,12 +237,11 @@ impl IncrementalFeatureScenario {
                 "def greet={}, return/Hello={}",
                 has_def, has_return
             ))
-            .build()
-            .with_passed(valid)
+            .check(valid)
     }
 
     /// Asserts that the code has error handling.
-    fn code_has_error_handling(&self, content: &str) -> crate::models::Assertion {
+    fn code_has_error_handling(&self, content: &str) -> Assertion {
         let has_raise = content.contains("raise");
         let has_error = content.contains("Error") || content.contains("error");
         let has_validation =
@@ -371,12 +256,11 @@ impl IncrementalFeatureScenario {
                 "raise={}, error={}, validation={}",
                 has_raise, has_error, has_validation
             ))
-            .build()
-            .with_passed(valid)
+            .check(valid)
     }
 
     /// Asserts that the code has a docstring.
-    fn code_has_docstring(&self, content: &str) -> crate::models::Assertion {
+    fn code_has_docstring(&self, content: &str) -> Assertion {
         let has_triple_quote = content.contains("\"\"\"") || content.contains("'''");
         let has_description = content.to_lowercase().contains("param")
             || content.to_lowercase().contains("return")
@@ -391,8 +275,7 @@ impl IncrementalFeatureScenario {
                 "triple_quote={}, description={}",
                 has_triple_quote, has_description
             ))
-            .build()
-            .with_passed(valid)
+            .check(valid)
     }
 }
 
@@ -415,91 +298,40 @@ impl IncrementalFeatureScenario {
 /// let scenario = ChainedLoopScenario::new();
 /// assert_eq!(scenario.tier(), "Tier 7: Incremental Development");
 /// ```
-pub struct ChainedLoopScenario {
-    id: String,
-    description: String,
-    tier: String,
-}
+#[derive(Default)]
+pub struct ChainedLoopScenario;
 
 impl ChainedLoopScenario {
-    /// Creates a new chained loop scenario.
     pub fn new() -> Self {
-        Self {
-            id: "chained-loops".to_string(),
-            description: "Tests memory + task persistence across 3 separate Ralph invocations"
-                .to_string(),
-            tier: "Tier 7: Incremental Development".to_string(),
-        }
-    }
-}
-
-impl Default for ChainedLoopScenario {
-    fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
 #[async_trait]
 impl TestScenario for ChainedLoopScenario {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> &'static str {
+        "chained-loops"
     }
-
-    fn description(&self) -> &str {
-        &self.description
+    fn description(&self) -> &'static str {
+        "Tests memory + task persistence across 3 separate Ralph invocations"
     }
-
-    fn tier(&self) -> &str {
-        &self.tier
-    }
-
-    fn supported_backends(&self) -> Vec<Backend> {
-        vec![Backend::Claude, Backend::Kiro, Backend::OpenCode]
+    fn tier(&self) -> &'static str {
+        "Tier 7: Incremental Development"
     }
 
     fn setup(&self, workspace: &Path, backend: Backend) -> Result<ScenarioConfig, ScenarioError> {
-        // Create the .agent directory
-        let agent_dir = workspace.join(".agent");
-        std::fs::create_dir_all(&agent_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create .agent directory: {}", e))
-        })?;
+        create_dir(workspace, ".agent")?;
 
-        // Create src directory
-        let src_dir = workspace.join("src");
-        std::fs::create_dir_all(&src_dir).map_err(|e| {
-            ScenarioError::SetupError(format!("failed to create src directory: {}", e))
-        })?;
-
-        // Create ralph.yml
-        let config_content = format!(
-            r#"# Chained loops test config for {}
-cli:
-  backend: {}
-
-event_loop:
-  max_iterations: 3
-  completion_promise: "LOOP_COMPLETE"
-
-memories:
-  enabled: true
-  inject: auto
-  budget: 2000
-"#,
-            backend,
-            backend.as_config_str()
-        );
-        let config_path = workspace.join("ralph.yml");
-        std::fs::write(&config_path, config_content)
-            .map_err(|e| ScenarioError::SetupError(format!("failed to write ralph.yml: {}", e)))?;
+        create_dir(workspace, "src")?;
 
         // We return a dummy config; the actual run() method will handle multi-invocation
-        Ok(ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(String::new()), // Will be set per-phase
-            max_iterations: 3,
-            timeout: backend.default_timeout(),
-            extra_args: vec![],
-        })
+        loop_config(
+            workspace,
+            backend,
+            format_args!("Chained loops test config for {backend}"),
+            format_args!("{AUTO_MEMORIES}  budget: 2000\n"),
+            config("", 3, backend.default_timeout()),
+        )
     }
 
     async fn run(
@@ -521,13 +353,7 @@ Your tasks:
 Output LOOP_COMPLETE when done.
 IMPORTANT: Use Bash for ralph commands and Write/Edit for files."#;
 
-        let phase1_config = ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(phase1_prompt.to_string()),
-            max_iterations: 3,
-            timeout: std::time::Duration::from_mins(2),
-            extra_args: vec![],
-        };
+        let phase1_config = config(phase1_prompt, 3, std::time::Duration::from_mins(2));
 
         let _phase1_result = executor
             .run(&phase1_config)
@@ -547,13 +373,7 @@ Your tasks:
 Output LOOP_COMPLETE when done.
 IMPORTANT: Use Bash for ralph commands and Write/Edit for files."#;
 
-        let phase2_config = ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(phase2_prompt.to_string()),
-            max_iterations: 3,
-            timeout: std::time::Duration::from_mins(2),
-            extra_args: vec![],
-        };
+        let phase2_config = config(phase2_prompt, 3, std::time::Duration::from_mins(2));
 
         let _phase2_result = executor
             .run(&phase2_config)
@@ -574,13 +394,7 @@ Your tasks:
 Output LOOP_COMPLETE when done.
 IMPORTANT: Use Bash for ralph commands and Write/Edit for files."#;
 
-        let phase3_config = ScenarioConfig {
-            config_file: "ralph.yml".into(),
-            prompt: PromptSource::Inline(phase3_prompt.to_string()),
-            max_iterations: 3,
-            timeout: std::time::Duration::from_mins(2),
-            extra_args: vec![],
-        };
+        let phase3_config = config(phase3_prompt, 3, std::time::Duration::from_mins(2));
 
         let phase3_result = executor
             .run(&phase3_config)
@@ -607,23 +421,13 @@ IMPORTANT: Use Bash for ralph commands and Write/Edit for files."#;
             self.code_evolved(&calc_content),
         ];
 
-        let all_passed = assertions.iter().all(|a| a.passed);
-
-        Ok(TestResult {
-            scenario_id: self.id.clone(),
-            scenario_description: self.description.clone(),
-            backend: String::new(),
-            tier: self.tier.clone(),
-            passed: all_passed,
-            assertions,
-            duration,
-        })
+        Ok(super::scenario_result(self, duration, assertions))
     }
 }
 
 impl ChainedLoopScenario {
     /// Asserts that memories accumulated across phases.
-    fn memories_accumulated(&self, content: &str) -> crate::models::Assertion {
+    fn memories_accumulated(&self, content: &str) -> Assertion {
         let memory_count = content.matches("mem-").count();
         // We expect at least 2 memories from different phases
         let accumulated = memory_count >= 2;
@@ -631,12 +435,11 @@ impl ChainedLoopScenario {
         AssertionBuilder::new("Memories accumulated across phases")
             .expected("At least 2 memories from different phases")
             .actual(format!("{} memory entries found", memory_count))
-            .build()
-            .with_passed(accumulated)
+            .check(accumulated)
     }
 
     /// Asserts that tasks were tracked across phases.
-    fn tasks_tracked(&self, content: &str) -> crate::models::Assertion {
+    fn tasks_tracked(&self, content: &str) -> Assertion {
         let task_count = content.lines().filter(|l| l.contains("task-")).count();
         let closed_count = content.matches("\"status\":\"closed\"").count();
 
@@ -649,12 +452,11 @@ impl ChainedLoopScenario {
                 "{} tasks total, {} closed",
                 task_count, closed_count
             ))
-            .build()
-            .with_passed(tracked)
+            .check(tracked)
     }
 
     /// Asserts that code evolved across phases.
-    fn code_evolved(&self, content: &str) -> crate::models::Assertion {
+    fn code_evolved(&self, content: &str) -> Assertion {
         let has_add = content.contains("def add");
         let has_subtract = content.contains("def subtract");
         let has_multiply = content.contains("def multiply");
@@ -673,8 +475,7 @@ impl ChainedLoopScenario {
                 "{}/3 functions: add={}, subtract={}, multiply={}",
                 function_count, has_add, has_subtract, has_multiply
             ))
-            .build()
-            .with_passed(evolved)
+            .check(evolved)
     }
 }
 
@@ -685,38 +486,10 @@ impl ChainedLoopScenario {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
+    use crate::scenarios::support::{cleanup_workspace, run_live, test_workspace};
     use std::fs;
 
-    fn test_workspace(test_name: &str) -> std::path::PathBuf {
-        env::temp_dir().join(format!(
-            "ralph-e2e-incr-{}-{}",
-            test_name,
-            std::process::id()
-        ))
-    }
-
-    fn cleanup_workspace(path: &std::path::PathBuf) {
-        if path.exists() {
-            fs::remove_dir_all(path).ok();
-        }
-    }
-
     // ========== IncrementalFeatureScenario Tests ==========
-
-    #[test]
-    fn test_incremental_feature_scenario_new() {
-        let scenario = IncrementalFeatureScenario::new();
-        assert_eq!(scenario.id(), "incremental-feature");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 7: Incremental Development");
-    }
-
-    #[test]
-    fn test_incremental_feature_scenario_default() {
-        let scenario = IncrementalFeatureScenario::default();
-        assert_eq!(scenario.id(), "incremental-feature");
-    }
 
     #[test]
     fn test_incremental_feature_supports_all_backends() {
@@ -729,7 +502,7 @@ mod tests {
 
     #[test]
     fn test_incremental_feature_setup_creates_structure() {
-        let workspace = test_workspace("incr-setup");
+        let workspace = test_workspace("incr", "incr-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = IncrementalFeatureScenario::new();
@@ -870,20 +643,6 @@ mod tests {
     // ========== ChainedLoopScenario Tests ==========
 
     #[test]
-    fn test_chained_loop_scenario_new() {
-        let scenario = ChainedLoopScenario::new();
-        assert_eq!(scenario.id(), "chained-loops");
-        assert!(scenario.supported_backends().contains(&Backend::Claude));
-        assert_eq!(scenario.tier(), "Tier 7: Incremental Development");
-    }
-
-    #[test]
-    fn test_chained_loop_scenario_default() {
-        let scenario = ChainedLoopScenario::default();
-        assert_eq!(scenario.id(), "chained-loops");
-    }
-
-    #[test]
     fn test_chained_loop_supports_all_backends() {
         let scenario = ChainedLoopScenario::new();
         let supported = scenario.supported_backends();
@@ -894,7 +653,7 @@ mod tests {
 
     #[test]
     fn test_chained_loop_setup_creates_structure() {
-        let workspace = test_workspace("chained-setup");
+        let workspace = test_workspace("incr", "chained-setup");
         fs::create_dir_all(&workspace).unwrap();
 
         let scenario = ChainedLoopScenario::new();
@@ -963,54 +722,22 @@ def multiply(a, b):
     #[tokio::test]
     #[ignore = "requires live backend"]
     async fn test_incremental_feature_full_run() {
-        let workspace = test_workspace("incr-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = IncrementalFeatureScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "OK" } else { "FAIL" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            IncrementalFeatureScenario::new(),
+            test_workspace("incr", "incr-full"),
+            ("OK", "FAIL"),
+        )
+        .await;
     }
 
     #[tokio::test]
     #[ignore = "requires live backend - long running"]
     async fn test_chained_loops_full_run() {
-        let workspace = test_workspace("chained-full");
-        fs::create_dir_all(&workspace).unwrap();
-
-        let scenario = ChainedLoopScenario::new();
-        let config = scenario.setup(&workspace, Backend::Claude).unwrap();
-
-        let executor = RalphExecutor::new(workspace.clone());
-        let result = scenario.run(&executor, &config).await;
-
-        cleanup_workspace(&workspace);
-
-        let result = result.expect("run should succeed");
-        println!("Assertions:");
-        for a in &result.assertions {
-            println!(
-                "  {} - {}: {} (expected: {})",
-                if a.passed { "OK" } else { "FAIL" },
-                a.name,
-                a.actual,
-                a.expected
-            );
-        }
+        run_live(
+            ChainedLoopScenario::new(),
+            test_workspace("incr", "chained-full"),
+            ("OK", "FAIL"),
+        )
+        .await;
     }
 }

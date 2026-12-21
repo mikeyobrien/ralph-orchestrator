@@ -93,6 +93,18 @@ pub enum MergeEventType {
     },
 }
 
+impl MergeEventType {
+    fn state(&self) -> MergeState {
+        match self {
+            Self::Queued { .. } => MergeState::Queued,
+            Self::Merging { .. } => MergeState::Merging,
+            Self::Merged { .. } => MergeState::Merged,
+            Self::NeedsReview { .. } => MergeState::NeedsReview,
+            Self::Discarded { .. } => MergeState::Discarded,
+        }
+    }
+}
+
 /// State of the merge button for a loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeButtonState {
@@ -224,14 +236,12 @@ impl MergeQueue {
     /// * `loop_id` - The loop identifier
     /// * `prompt` - The prompt that was executed
     pub fn enqueue(&self, loop_id: &str, prompt: &str) -> Result<(), MergeQueueError> {
-        let event = MergeEvent {
-            ts: Utc::now(),
-            loop_id: loop_id.to_string(),
-            event: MergeEventType::Queued {
+        self.record(
+            loop_id,
+            MergeEventType::Queued {
                 prompt: prompt.to_string(),
             },
-        };
-        self.append_event(&event)
+        )
     }
 
     /// Marks a loop as being merged.
@@ -241,26 +251,7 @@ impl MergeQueue {
     /// * `loop_id` - The loop identifier
     /// * `pid` - PID of the merge-ralph process
     pub fn mark_merging(&self, loop_id: &str, pid: u32) -> Result<(), MergeQueueError> {
-        // Verify loop is in queued or needs_review state
-        let entry = self.get_entry(loop_id)?;
-        match entry {
-            Some(e) if e.state == MergeState::Queued || e.state == MergeState::NeedsReview => {}
-            Some(e) => {
-                return Err(MergeQueueError::InvalidTransition(
-                    loop_id.to_string(),
-                    e.state,
-                    MergeState::Merging,
-                ));
-            }
-            None => return Err(MergeQueueError::NotFound(loop_id.to_string())),
-        }
-
-        let event = MergeEvent {
-            ts: Utc::now(),
-            loop_id: loop_id.to_string(),
-            event: MergeEventType::Merging { pid },
-        };
-        self.append_event(&event)
+        self.record(loop_id, MergeEventType::Merging { pid })
     }
 
     /// Marks a loop as successfully merged.
@@ -270,28 +261,12 @@ impl MergeQueue {
     /// * `loop_id` - The loop identifier
     /// * `commit` - The merge commit SHA
     pub fn mark_merged(&self, loop_id: &str, commit: &str) -> Result<(), MergeQueueError> {
-        // Verify loop is in merging state
-        let entry = self.get_entry(loop_id)?;
-        match entry {
-            Some(e) if e.state == MergeState::Merging => {}
-            Some(e) => {
-                return Err(MergeQueueError::InvalidTransition(
-                    loop_id.to_string(),
-                    e.state,
-                    MergeState::Merged,
-                ));
-            }
-            None => return Err(MergeQueueError::NotFound(loop_id.to_string())),
-        }
-
-        let event = MergeEvent {
-            ts: Utc::now(),
-            loop_id: loop_id.to_string(),
-            event: MergeEventType::Merged {
+        self.record(
+            loop_id,
+            MergeEventType::Merged {
                 commit: commit.to_string(),
             },
-        };
-        self.append_event(&event)
+        )
     }
 
     /// Marks a loop as needing manual review.
@@ -301,28 +276,12 @@ impl MergeQueue {
     /// * `loop_id` - The loop identifier
     /// * `reason` - Reason for the failure
     pub fn mark_needs_review(&self, loop_id: &str, reason: &str) -> Result<(), MergeQueueError> {
-        // Verify loop is in merging state
-        let entry = self.get_entry(loop_id)?;
-        match entry {
-            Some(e) if e.state == MergeState::Merging => {}
-            Some(e) => {
-                return Err(MergeQueueError::InvalidTransition(
-                    loop_id.to_string(),
-                    e.state,
-                    MergeState::NeedsReview,
-                ));
-            }
-            None => return Err(MergeQueueError::NotFound(loop_id.to_string())),
-        }
-
-        let event = MergeEvent {
-            ts: Utc::now(),
-            loop_id: loop_id.to_string(),
-            event: MergeEventType::NeedsReview {
+        self.record(
+            loop_id,
+            MergeEventType::NeedsReview {
                 reason: reason.to_string(),
             },
-        };
-        self.append_event(&event)
+        )
     }
 
     /// Marks a loop as discarded.
@@ -332,28 +291,40 @@ impl MergeQueue {
     /// * `loop_id` - The loop identifier
     /// * `reason` - Optional reason for discarding
     pub fn discard(&self, loop_id: &str, reason: Option<&str>) -> Result<(), MergeQueueError> {
-        // Can discard from queued or needs_review states
-        let entry = self.get_entry(loop_id)?;
-        match entry {
-            Some(e) if e.state == MergeState::Queued || e.state == MergeState::NeedsReview => {}
-            Some(e) => {
-                return Err(MergeQueueError::InvalidTransition(
-                    loop_id.to_string(),
-                    e.state,
-                    MergeState::Discarded,
-                ));
-            }
-            None => return Err(MergeQueueError::NotFound(loop_id.to_string())),
-        }
-
-        let event = MergeEvent {
-            ts: Utc::now(),
-            loop_id: loop_id.to_string(),
-            event: MergeEventType::Discarded {
+        self.record(
+            loop_id,
+            MergeEventType::Discarded {
                 reason: reason.map(String::from),
             },
-        };
-        self.append_event(&event)
+        )
+    }
+
+    /// Enqueue is unconditional. Every other event requires a matching prior state.
+    fn record(&self, loop_id: &str, event: MergeEventType) -> Result<(), MergeQueueError> {
+        use MergeState::{Discarded, Merged, Merging, NeedsReview, Queued};
+
+        let next = event.state();
+        if next != Queued {
+            let current = self
+                .get_entry(loop_id)?
+                .ok_or_else(|| MergeQueueError::NotFound(loop_id.to_string()))?
+                .state;
+            if !matches!(
+                (current, next),
+                (Queued | NeedsReview, Merging | Discarded) | (Merging, Merged | NeedsReview)
+            ) {
+                return Err(MergeQueueError::InvalidTransition(
+                    loop_id.to_string(),
+                    current,
+                    next,
+                ));
+            }
+        }
+        self.append_event(&MergeEvent {
+            ts: Utc::now(),
+            loop_id: loop_id.to_string(),
+            event,
+        })
     }
 
     /// Gets the next pending loop ready for merge (FIFO order).
@@ -431,28 +402,18 @@ impl MergeQueue {
                     discard_reason: None,
                 });
 
+            entry.state = event.event.state();
             match &event.event {
                 MergeEventType::Queued { prompt } => {
                     entry.prompt = prompt.clone();
-                    entry.state = MergeState::Queued;
                     entry.queued_at = event.ts;
                 }
-                MergeEventType::Merging { pid } => {
-                    entry.state = MergeState::Merging;
-                    entry.merge_pid = Some(*pid);
-                }
-                MergeEventType::Merged { commit } => {
-                    entry.state = MergeState::Merged;
-                    entry.merge_commit = Some(commit.clone());
-                }
+                MergeEventType::Merging { pid } => entry.merge_pid = Some(*pid),
+                MergeEventType::Merged { commit } => entry.merge_commit = Some(commit.clone()),
                 MergeEventType::NeedsReview { reason } => {
-                    entry.state = MergeState::NeedsReview;
-                    entry.failure_reason = Some(reason.clone());
+                    entry.failure_reason = Some(reason.clone())
                 }
-                MergeEventType::Discarded { reason } => {
-                    entry.state = MergeState::Discarded;
-                    entry.discard_reason = reason.clone();
-                }
+                MergeEventType::Discarded { reason } => entry.discard_reason = reason.clone(),
             }
         }
 

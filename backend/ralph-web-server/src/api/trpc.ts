@@ -9,7 +9,7 @@ import { initTRPC, TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { TaskRepository, SettingsRepository, TaskLogRepository, CollectionRepository } from "../repositories";
 import { SettingsService } from "../services/SettingsService";
-import { TaskBridge } from "../services/TaskBridge";
+import { TaskBridge, type EnqueueResult } from "../services/TaskBridge";
 import { LoopsManager } from "../services/LoopsManager";
 import { PlanningService } from "../services/PlanningService";
 import { CollectionService } from "../services/CollectionService";
@@ -62,6 +62,36 @@ const t = initTRPC.context<Context>().create();
 
 export const router = t.router;
 export const publicProcedure = t.procedure;
+const byId = publicProcedure.input(z.object({ id: z.string() }));
+
+function requireService<T>(service: T | undefined, name: string): T {
+  if (!service) {
+    throw new TRPCError({
+      code: "INTERNAL_SERVER_ERROR",
+      message: `${name} is not configured`,
+    });
+  }
+  return service;
+}
+
+function requireRecord<T>(kind: "Task" | "Collection", id: string, value: T): NonNullable<T> {
+  if (!value) {
+    throw new TRPCError({
+      code: "NOT_FOUND",
+      message: `${kind} with id '${id}' not found`,
+    });
+  }
+  return value;
+}
+
+function checkTaskResult(result: EnqueueResult, action: "enqueue" | "retry" | "cancel") {
+  if (!result.success) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: result.error || `Failed to ${action} task`,
+    });
+  }
+}
 
 /**
  * Task router - CRUD operations for tasks
@@ -86,15 +116,8 @@ export const taskRouter = router({
   /**
    * Get a single task by ID
    */
-  get: publicProcedure.input(z.object({ id: z.string() })).query(({ ctx, input }) => {
-    const task = ctx.taskRepository.findById(input.id);
-    if (!task) {
-      throw new TRPCError({
-        code: "NOT_FOUND",
-        message: `Task with id '${input.id}' not found`,
-      });
-    }
-    return task;
+  get: byId.query(({ ctx, input }) => {
+    return requireRecord("Task", input.id, ctx.taskRepository.findById(input.id));
   }),
 
   /**
@@ -136,29 +159,12 @@ export const taskRouter = router({
   /**
    * Run a specific task (enqueue for execution)
    */
-  run: publicProcedure.input(z.object({ id: z.string() })).mutation(({ ctx, input }) => {
-    if (!ctx.taskBridge) {
-      throw new TRPCError({
-        code: "INTERNAL_SERVER_ERROR",
-        message: "Task execution is not configured",
-      });
-    }
+  run: byId.mutation(({ ctx, input }) => {
+    const bridge = requireService(ctx.taskBridge, "Task execution");
+    const task = requireRecord("Task", input.id, ctx.taskRepository.findById(input.id));
 
-    const task = ctx.taskRepository.findById(input.id);
-    if (!task) {
-      throw new TRPCError({
-        code: "NOT_FOUND",
-        message: `Task with id '${input.id}' not found`,
-      });
-    }
-
-    const result = ctx.taskBridge.enqueueTask(task);
-    if (!result.success) {
-      throw new TRPCError({
-        code: "BAD_REQUEST",
-        message: result.error || "Failed to enqueue task",
-      });
-    }
+    const result = bridge.enqueueTask(task);
+    checkTaskResult(result, "enqueue");
 
     return {
       success: true,
@@ -171,38 +177,18 @@ export const taskRouter = router({
    * Run all pending tasks
    */
   runAll: publicProcedure.mutation(({ ctx }) => {
-    if (!ctx.taskBridge) {
-      throw new TRPCError({
-        code: "INTERNAL_SERVER_ERROR",
-        message: "Task execution is not configured",
-      });
-    }
-
-    const result = ctx.taskBridge.enqueueAllPending();
-    return {
-      enqueued: result.enqueued,
-      errors: result.errors,
-    };
+    const bridge = requireService(ctx.taskBridge, "Task execution");
+    const { enqueued, errors } = bridge.enqueueAllPending();
+    return { enqueued, errors };
   }),
 
   /**
    * Retry a failed task
    */
-  retry: publicProcedure.input(z.object({ id: z.string() })).mutation(({ ctx, input }) => {
-    if (!ctx.taskBridge) {
-      throw new TRPCError({
-        code: "INTERNAL_SERVER_ERROR",
-        message: "Task execution is not configured",
-      });
-    }
-
-    const result = ctx.taskBridge.retryTask(input.id);
-    if (!result.success) {
-      throw new TRPCError({
-        code: "BAD_REQUEST",
-        message: result.error || "Failed to retry task",
-      });
-    }
+  retry: byId.mutation(({ ctx, input }) => {
+    const bridge = requireService(ctx.taskBridge, "Task execution");
+    const result = bridge.retryTask(input.id);
+    checkTaskResult(result, "retry");
 
     return {
       success: true,
@@ -214,7 +200,7 @@ export const taskRouter = router({
   /**
    * Get execution status for a task
    */
-  executionStatus: publicProcedure.input(z.object({ id: z.string() })).query(({ ctx, input }) => {
+  executionStatus: byId.query(({ ctx, input }) => {
     if (!ctx.taskBridge) {
       return { isQueued: false };
     }
@@ -225,21 +211,10 @@ export const taskRouter = router({
   /**
    * Cancel a running task
    */
-  cancel: publicProcedure.input(z.object({ id: z.string() })).mutation(({ ctx, input }) => {
-    if (!ctx.taskBridge) {
-      throw new TRPCError({
-        code: "INTERNAL_SERVER_ERROR",
-        message: "Task execution is not configured",
-      });
-    }
-
-    const result = ctx.taskBridge.cancelTask(input.id);
-    if (!result.success) {
-      throw new TRPCError({
-        code: "BAD_REQUEST",
-        message: result.error || "Failed to cancel task",
-      });
-    }
+  cancel: byId.mutation(({ ctx, input }) => {
+    const bridge = requireService(ctx.taskBridge, "Task execution");
+    const result = bridge.cancelTask(input.id);
+    checkTaskResult(result, "cancel");
 
     return {
       success: true,
@@ -262,56 +237,28 @@ export const taskRouter = router({
     )
     .mutation(({ ctx, input }) => {
       const { id, ...updates } = input;
-      const task = ctx.taskRepository.update(id, updates);
-      if (!task) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: `Task with id '${id}' not found`,
-        });
-      }
-      return task;
+      return requireRecord("Task", id, ctx.taskRepository.update(id, updates));
     }),
 
   /**
    * Close a task
    */
-  close: publicProcedure.input(z.object({ id: z.string() })).mutation(({ ctx, input }) => {
-    const task = ctx.taskRepository.close(input.id);
-    if (!task) {
-      throw new TRPCError({
-        code: "NOT_FOUND",
-        message: `Task with id '${input.id}' not found`,
-      });
-    }
-    return task;
+  close: byId.mutation(({ ctx, input }) => {
+    return requireRecord("Task", input.id, ctx.taskRepository.close(input.id));
   }),
 
   /**
    * Archive a task
    */
-  archive: publicProcedure.input(z.object({ id: z.string() })).mutation(({ ctx, input }) => {
-    const task = ctx.taskRepository.archive(input.id);
-    if (!task) {
-      throw new TRPCError({
-        code: "NOT_FOUND",
-        message: `Task with id '${input.id}' not found`,
-      });
-    }
-    return task;
+  archive: byId.mutation(({ ctx, input }) => {
+    return requireRecord("Task", input.id, ctx.taskRepository.archive(input.id));
   }),
 
   /**
    * Unarchive a task
    */
-  unarchive: publicProcedure.input(z.object({ id: z.string() })).mutation(({ ctx, input }) => {
-    const task = ctx.taskRepository.unarchive(input.id);
-    if (!task) {
-      throw new TRPCError({
-        code: "NOT_FOUND",
-        message: `Task with id '${input.id}' not found`,
-      });
-    }
-    return task;
+  unarchive: byId.mutation(({ ctx, input }) => {
+    return requireRecord("Task", input.id, ctx.taskRepository.unarchive(input.id));
   }),
 
   /**
@@ -320,15 +267,9 @@ export const taskRouter = router({
    * Security: Only allows deletion of tasks in terminal states (failed, closed)
    * to prevent accidental data loss from running or pending tasks.
    */
-  delete: publicProcedure.input(z.object({ id: z.string() })).mutation(({ ctx, input }) => {
+  delete: byId.mutation(({ ctx, input }) => {
     // First verify the task exists and check its state
-    const task = ctx.taskRepository.findById(input.id);
-    if (!task) {
-      throw new TRPCError({
-        code: "NOT_FOUND",
-        message: `Task with id '${input.id}' not found`,
-      });
-    }
+    const task = requireRecord("Task", input.id, ctx.taskRepository.findById(input.id));
 
     // Only allow deletion of tasks in terminal states
     const deletableStates = ["failed", "closed"];
@@ -476,14 +417,8 @@ export const loopsRouter = router({
         .optional()
     )
     .query(async ({ ctx, input }) => {
-      if (!ctx.loopsManager) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "LoopsManager is not configured",
-        });
-      }
-
-      const loops = await ctx.loopsManager.listLoops();
+      const manager = requireService(ctx.loopsManager, "LoopsManager");
+      const loops = await manager.listLoops();
 
       // Filter out terminal states unless requested
       const filteredLoops = !input?.includeTerminal
@@ -491,18 +426,16 @@ export const loopsRouter = router({
         : loops;
 
       // Enrich worktree loops with merge button state
-      const enrichedLoops = await Promise.all(
+      return await Promise.all(
         filteredLoops.map(async (loop) => {
           // Only worktree loops (not in-place) need merge button state
           if (loop.location === "(in-place)") {
             return loop;
           }
-          const mergeButtonState = await ctx.loopsManager!.getMergeButtonState(loop.id);
+          const mergeButtonState = await manager.getMergeButtonState(loop.id);
           return { ...loop, mergeButtonState };
         })
       );
-
-      return enrichedLoops;
     }),
 
   /**
@@ -519,14 +452,8 @@ export const loopsRouter = router({
    * Process the merge queue
    */
   process: publicProcedure.mutation(async ({ ctx }) => {
-    if (!ctx.loopsManager) {
-      throw new TRPCError({
-        code: "INTERNAL_SERVER_ERROR",
-        message: "LoopsManager is not configured",
-      });
-    }
-
-    await ctx.loopsManager.processMergeQueue();
+    const manager = requireService(ctx.loopsManager, "LoopsManager");
+    await manager.processMergeQueue();
     return { success: true };
   }),
 
@@ -534,14 +461,8 @@ export const loopsRouter = router({
    * Prune stale loops from crashed processes
    */
   prune: publicProcedure.mutation(async ({ ctx }) => {
-    if (!ctx.loopsManager) {
-      throw new TRPCError({
-        code: "INTERNAL_SERVER_ERROR",
-        message: "LoopsManager is not configured",
-      });
-    }
-
-    await ctx.loopsManager.pruneStale();
+    const manager = requireService(ctx.loopsManager, "LoopsManager");
+    await manager.pruneStale();
     return { success: true };
   }),
 
@@ -553,33 +474,19 @@ export const loopsRouter = router({
   retry: publicProcedure
     .input(z.object({ id: z.string(), steeringInput: z.string().optional() }))
     .mutation(async ({ ctx, input }) => {
-      if (!ctx.loopsManager) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "LoopsManager is not configured",
-        });
-      }
-
-      await ctx.loopsManager.retryMerge(input.id, input.steeringInput);
+      const manager = requireService(ctx.loopsManager, "LoopsManager");
+      await manager.retryMerge(input.id, input.steeringInput);
       return { success: true };
     }),
 
   /**
    * Discard a stuck loop
    */
-  discard: publicProcedure
-    .input(z.object({ id: z.string() }))
-    .mutation(async ({ ctx, input }) => {
-      if (!ctx.loopsManager) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "LoopsManager is not configured",
-        });
-      }
-
-      await ctx.loopsManager.discardLoop(input.id);
-      return { success: true };
-    }),
+  discard: byId.mutation(async ({ ctx, input }) => {
+    const manager = requireService(ctx.loopsManager, "LoopsManager");
+    await manager.discardLoop(input.id);
+    return { success: true };
+  }),
 
   /**
    * Stop a running loop
@@ -587,14 +494,8 @@ export const loopsRouter = router({
   stop: publicProcedure
     .input(z.object({ id: z.string(), force: z.boolean().optional() }))
     .mutation(async ({ ctx, input }) => {
-      if (!ctx.loopsManager) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "LoopsManager is not configured",
-        });
-      }
-
-      await ctx.loopsManager.stopLoop(input.id, input.force);
+      const manager = requireService(ctx.loopsManager, "LoopsManager");
+      await manager.stopLoop(input.id, input.force);
       return { success: true };
     }),
 
@@ -604,14 +505,8 @@ export const loopsRouter = router({
   merge: publicProcedure
     .input(z.object({ id: z.string(), force: z.boolean().optional() }))
     .mutation(async ({ ctx, input }) => {
-      if (!ctx.loopsManager) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "LoopsManager is not configured",
-        });
-      }
-
-      await ctx.loopsManager.mergeLoop(input.id, input.force);
+      const manager = requireService(ctx.loopsManager, "LoopsManager");
+      await manager.mergeLoop(input.id, input.force);
       return { success: true };
     }),
 
@@ -624,22 +519,11 @@ export const loopsRouter = router({
   triggerMergeTask: publicProcedure
     .input(z.object({ loopId: z.string() }))
     .mutation(async ({ ctx, input }) => {
-      if (!ctx.loopsManager) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "LoopsManager is not configured",
-        });
-      }
-
-      if (!ctx.taskBridge) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "TaskBridge is not configured",
-        });
-      }
+      const manager = requireService(ctx.loopsManager, "LoopsManager");
+      const bridge = requireService(ctx.taskBridge, "TaskBridge");
 
       // Get loop info to build the merge prompt
-      const loops = await ctx.loopsManager.listLoops();
+      const loops = await manager.listLoops();
       const loop = loops.find((l) => l.id === input.loopId);
 
       if (!loop) {
@@ -679,7 +563,7 @@ Instructions:
       });
 
       // Auto-execute the task
-      const result = ctx.taskBridge.enqueueTask(task);
+      const result = bridge.enqueueTask(task);
 
       if (!result.success) {
         throw new TRPCError({
@@ -698,18 +582,10 @@ Instructions:
   /**
    * Get merge button state for a loop
    */
-  mergeButtonState: publicProcedure
-    .input(z.object({ id: z.string() }))
-    .query(async ({ ctx, input }) => {
-      if (!ctx.loopsManager) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "LoopsManager is not configured",
-        });
-      }
-
-      return ctx.loopsManager.getMergeButtonState(input.id);
-    }),
+  mergeButtonState: byId.query(async ({ ctx, input }) => {
+    const manager = requireService(ctx.loopsManager, "LoopsManager");
+    return manager.getMergeButtonState(input.id);
+  }),
 });
 
 /**
@@ -786,15 +662,8 @@ export const collectionRouter = router({
   /**
    * Get a single collection with full graph data
    */
-  get: publicProcedure.input(z.object({ id: z.string() })).query(({ ctx, input }) => {
-    const collection = ctx.collectionService.getCollection(input.id);
-    if (!collection) {
-      throw new TRPCError({
-        code: "NOT_FOUND",
-        message: `Collection with id '${input.id}' not found`,
-      });
-    }
-    return collection;
+  get: byId.query(({ ctx, input }) => {
+    return requireRecord("Collection", input.id, ctx.collectionService.getCollection(input.id));
   }),
 
   /**
@@ -826,41 +695,22 @@ export const collectionRouter = router({
     )
     .mutation(({ ctx, input }) => {
       const { id, ...updates } = input;
-      const collection = ctx.collectionService.updateCollection(id, updates);
-      if (!collection) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: `Collection with id '${id}' not found`,
-        });
-      }
-      return collection;
+      return requireRecord("Collection", id, ctx.collectionService.updateCollection(id, updates));
     }),
 
   /**
    * Delete a collection
    */
-  delete: publicProcedure.input(z.object({ id: z.string() })).mutation(({ ctx, input }) => {
-    const deleted = ctx.collectionService.deleteCollection(input.id);
-    if (!deleted) {
-      throw new TRPCError({
-        code: "NOT_FOUND",
-        message: `Collection with id '${input.id}' not found`,
-      });
-    }
+  delete: byId.mutation(({ ctx, input }) => {
+    requireRecord("Collection", input.id, ctx.collectionService.deleteCollection(input.id));
     return { success: true };
   }),
 
   /**
    * Export a collection to Ralph YAML preset format
    */
-  exportYaml: publicProcedure.input(z.object({ id: z.string() })).query(({ ctx, input }) => {
-    const yaml = ctx.collectionService.exportToYaml(input.id);
-    if (!yaml) {
-      throw new TRPCError({
-        code: "NOT_FOUND",
-        message: `Collection with id '${input.id}' not found`,
-      });
-    }
+  exportYaml: byId.query(({ ctx, input }) => {
+    const yaml = requireRecord("Collection", input.id, ctx.collectionService.exportToYaml(input.id));
     return { yaml };
   }),
 
@@ -1069,29 +919,17 @@ export const appRouter = router({
      * List all planning sessions.
      */
     list: publicProcedure.query(async ({ ctx }) => {
-      if (!ctx.planningService) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "PlanningService is not configured",
-        });
-      }
-      return ctx.planningService.listSessions();
+      const planning = requireService(ctx.planningService, "PlanningService");
+      return planning.listSessions();
     }),
 
     /**
      * Get a specific planning session with conversation history.
      */
-    get: publicProcedure
-      .input(z.object({ id: z.string() }))
-      .query(async ({ input, ctx }) => {
-        if (!ctx.planningService) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "PlanningService is not configured",
-          });
-        }
-        return ctx.planningService.getSession(input.id);
-      }),
+    get: byId.query(async ({ input, ctx }) => {
+      const planning = requireService(ctx.planningService, "PlanningService");
+      return planning.getSession(input.id);
+    }),
 
     /**
      * Start a new planning session.
@@ -1099,13 +937,8 @@ export const appRouter = router({
     start: publicProcedure
       .input(z.object({ prompt: z.string().min(1) }))
       .mutation(async ({ input, ctx }) => {
-        if (!ctx.planningService) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "PlanningService is not configured",
-          });
-        }
-        return ctx.planningService.startSession(input.prompt);
+        const planning = requireService(ctx.planningService, "PlanningService");
+        return planning.startSession(input.prompt);
       }),
 
     /**
@@ -1120,54 +953,28 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ input, ctx }) => {
-        if (!ctx.planningService) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "PlanningService is not configured",
-          });
-        }
-
-        await ctx.planningService.submitResponse(
-          input.sessionId,
-          input.promptId,
-          input.response
-        );
+        const planning = requireService(ctx.planningService, "PlanningService");
+        await planning.submitResponse(input.sessionId, input.promptId, input.response);
         return { success: true };
       }),
 
     /**
      * Resume a paused planning session.
      */
-    resume: publicProcedure
-      .input(z.object({ id: z.string() }))
-      .mutation(async ({ input, ctx }) => {
-        if (!ctx.planningService) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "PlanningService is not configured",
-          });
-        }
-
-        await ctx.planningService.resumeSession(input.id);
-        return { success: true };
-      }),
+    resume: byId.mutation(async ({ input, ctx }) => {
+      const planning = requireService(ctx.planningService, "PlanningService");
+      await planning.resumeSession(input.id);
+      return { success: true };
+    }),
 
     /**
      * Delete a planning session.
      */
-    delete: publicProcedure
-      .input(z.object({ id: z.string() }))
-      .mutation(async ({ input, ctx }) => {
-        if (!ctx.planningService) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "PlanningService is not configured",
-          });
-        }
-
-        await ctx.planningService.deleteSession(input.id);
-        return { success: true };
-      }),
+    delete: byId.mutation(async ({ input, ctx }) => {
+      const planning = requireService(ctx.planningService, "PlanningService");
+      await planning.deleteSession(input.id);
+      return { success: true };
+    }),
 
     /**
      * Get artifact content for a planning session.
@@ -1175,18 +982,9 @@ export const appRouter = router({
     getArtifact: publicProcedure
       .input(z.object({ sessionId: z.string(), filename: z.string() }))
       .query(async ({ input, ctx }) => {
-        if (!ctx.planningService) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "PlanningService is not configured",
-          });
-        }
-
+        const planning = requireService(ctx.planningService, "PlanningService");
         try {
-          return await ctx.planningService.getArtifact(
-            input.sessionId,
-            input.filename
-          );
+          return await planning.getArtifact(input.sessionId, input.filename);
         } catch (error) {
           throw new TRPCError({
             code: "NOT_FOUND",

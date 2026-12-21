@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `ralph events --format json` prints `[]` when there is no event history yet or when no event matches the filters. It used to print a plain-text message, which broke JSON parsers.
 
+## [2.13.0] - 2026-12-15
+
+### Added
+
+- Antigravity (`agy`) backend support, selectable as `agy` or `antigravity` (#444). Headless runs use `agy --output-format stream-json` with a new NDJSON stream parser; the backend catalog, doctor auth checks (GEMINI_API_KEY, ANTIGRAVITY_API_KEY, gcloud ADC, or the Antigravity OAuth token file), presets, and e2e accept the new backend. Context window defaults to 1,000,000 tokens.
+- Model-specific prompt fragments and a first-class hat model: hats and `cli` carry a `model:` field mapped to each backend flag, and top-level fragments append to a hat's instructions while its effective model matches (#424).
+
 ## [2.12.0] - 2026-11-13
 
 ### Added
@@ -316,7 +323,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Modularized codebase and fixed TUI mode
 
-[Unreleased]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.12.0...HEAD
+[Unreleased]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.13.0...HEAD
+[2.13.0]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.12.0...v2.13.0
 [2.12.0]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.11.0...v2.12.0
 [2.11.0]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.10.1...v2.11.0
 [2.10.1]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.10.0...v2.10.1

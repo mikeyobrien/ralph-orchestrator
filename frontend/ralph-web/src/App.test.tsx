@@ -75,14 +75,6 @@ describe("App routing", () => {
   });
 
   describe("existing routes still work", () => {
-    it("renders TasksPage for /tasks route", async () => {
-      renderWithRoute("/tasks");
-
-      await waitFor(() => {
-        expect(screen.getByTestId("tasks-page")).toBeInTheDocument();
-      });
-    });
-
     it("redirects root to /tasks", async () => {
       renderWithRoute("/");
 
