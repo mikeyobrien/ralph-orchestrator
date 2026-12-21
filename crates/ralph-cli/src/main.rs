@@ -2283,10 +2283,14 @@ fn events_command(color_mode: ColorMode, args: EventsArgs) -> Result<()> {
     }
 
     if !history.exists() {
-        println!(
-            "{} Run `ralph` to generate events.",
-            Styled(use_colors, colors::DIM, "No event history found.")
-        );
+        if args.format == OutputFormat::Json {
+            println!("[]");
+        } else {
+            println!(
+                "{} Run `ralph` to generate events.",
+                Styled(use_colors, colors::DIM, "No event history found.")
+            );
+        }
         return Ok(());
     }
 
@@ -2307,7 +2311,7 @@ fn events_command(color_mode: ColorMode, args: EventsArgs) -> Result<()> {
         records.drain(..records.len().saturating_sub(n));
     }
 
-    if records.is_empty() {
+    if records.is_empty() && args.format == OutputFormat::Table {
         println!(
             "{}",
             Styled(use_colors, colors::DIM, "No matching events found.")
