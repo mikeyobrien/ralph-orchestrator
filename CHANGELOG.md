@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Completing a loop no longer runs `git stash clear`, which removed every stash in the repository, including stashes made before the run and in other worktrees (#430).
+
 ## [2.13.0] - 2026-12-15
 
 ### Added
