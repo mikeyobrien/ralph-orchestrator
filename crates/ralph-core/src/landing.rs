@@ -3,7 +3,7 @@
 //! Orchestrates the "land the plane" sequence on loop completion:
 //! 1. Verify task state (log warnings for open tasks)
 //! 2. Auto-commit uncommitted changes
-//! 3. Clean git state (stashes, prune refs)
+//! 3. Clean git state (prune refs; clearing stashes is opt-in)
 //! 4. Generate handoff prompt
 //!
 //! This pattern ensures clean session boundaries and enables seamless
@@ -62,7 +62,8 @@ pub struct LandingConfig {
     /// Whether to auto-commit uncommitted changes.
     pub auto_commit: bool,
 
-    /// Whether to clear git stashes.
+    /// Whether to clear git stashes. Off by default: the stash list belongs to
+    /// the user and is shared by every worktree of the repository.
     pub clear_stashes: bool,
 
     /// Whether to prune remote refs.
@@ -76,7 +77,7 @@ impl Default for LandingConfig {
     fn default() -> Self {
         Self {
             auto_commit: true,
-            clear_stashes: true,
+            clear_stashes: false,
             prune_refs: true,
             generate_handoff: true,
         }
@@ -336,22 +337,65 @@ mod tests {
         assert_eq!(result.open_tasks.len(), 1);
     }
 
-    #[test]
-    fn test_landing_with_stashes() {
-        let (temp, ctx) = setup_test_context();
-
-        // Create a stash
-        fs::write(temp.path().join("README.md"), "# Modified").unwrap();
-        Command::new("git")
-            .args(["stash", "push", "-m", "test stash"])
-            .current_dir(temp.path())
+    fn git_stdout(dir: &std::path::Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
             .output()
             .unwrap();
+        assert!(output.status.success(), "git {args:?} failed: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn test_landing_preserves_stashes() {
+        let (temp, ctx) = setup_test_context();
+
+        // Create a stash Ralph does not own
+        fs::write(temp.path().join("README.md"), "# Modified").unwrap();
+        git_stdout(temp.path(), &["stash", "push", "-m", "user stash"]);
+        let before = git_stdout(temp.path(), &["stash", "list"]);
 
         let handler = LandingHandler::new(ctx.clone());
         let result = handler.land("Test prompt").unwrap();
 
-        assert_eq!(result.stashes_cleared, 1);
+        assert_eq!(git_stdout(temp.path(), &["stash", "list"]), before);
+        assert_eq!(result.stashes_cleared, 0);
+    }
+
+    #[test]
+    fn test_worktree_landing_preserves_stashes() {
+        let (temp, _ctx) = setup_test_context();
+        let repo_root = temp.path().to_path_buf();
+        let worktree_path = repo_root.join(".worktrees/ralph-test-1234");
+        git_stdout(
+            &repo_root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "ralph/ralph-test-1234",
+                worktree_path.to_str().unwrap(),
+            ],
+        );
+
+        // The stash list is shared by the main checkout and all linked worktrees
+        fs::write(repo_root.join("README.md"), "# From main checkout").unwrap();
+        git_stdout(&repo_root, &["stash", "push", "-m", "main stash"]);
+        fs::write(worktree_path.join("README.md"), "# From worktree").unwrap();
+        git_stdout(&worktree_path, &["stash", "push", "-m", "worktree stash"]);
+        let before = git_stdout(&repo_root, &["stash", "list"]);
+        assert_eq!(before.lines().count(), 2);
+
+        let ctx =
+            LoopContext::worktree("ralph-test-1234", worktree_path.clone(), repo_root.clone());
+        ctx.ensure_directories().unwrap();
+
+        let handler = LandingHandler::new(ctx);
+        let result = handler.land("Worktree prompt").unwrap();
+
+        assert_eq!(git_stdout(&repo_root, &["stash", "list"]), before);
+        assert_eq!(result.stashes_cleared, 0);
     }
 
     #[test]
