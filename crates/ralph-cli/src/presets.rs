@@ -817,7 +817,7 @@ mod tests {
         assert!(config.event_loop.enforce_hat_scope);
         assert_eq!(
             config.event_loop.required_events,
-            strings(&["upgrade.passed", "review.passed"])
+            strings(&["review.passed"])
         );
         assert_eq!(
             config.event_loop.starting_event.as_deref(),
@@ -836,6 +836,13 @@ mod tests {
         let probe = config.hats.get("probe").expect("probe hat should exist");
         assert!(probe.run.is_some(), "probe must be a script hat");
 
+        let upgrader = config
+            .hats
+            .get("upgrader")
+            .expect("upgrader hat should exist");
+        assert_eq!(upgrader.timeout, Some(300));
+        assert_eq!(upgrader.max_activations, Some(3));
+
         let verify_gate = config
             .hats
             .get("verify_gate")
@@ -851,14 +858,18 @@ mod tests {
             .get("builder")
             .expect("builder hat should exist");
         assert_eq!(builder.max_activations, Some(6));
+        assert_eq!(builder.timeout, Some(900));
         assert!(builder.triggers.contains(&"slice.passed".to_string()));
+        assert!(builder.triggers.contains(&"builder.timeout".to_string()));
+        assert!(builder.triggers.contains(&"upgrader.timeout".to_string()));
+        assert!(builder.triggers.contains(&"verifier.timeout".to_string()));
 
         let verifier = config
             .hats
             .get("verifier")
             .expect("verifier hat should exist");
         assert_eq!(verifier.max_activations, Some(4));
-        assert_eq!(verifier.timeout, Some(180));
+        assert_eq!(verifier.timeout, Some(300));
         assert_eq!(
             verifier.default_publishes.as_deref(),
             Some("verify.rejected"),
@@ -868,5 +879,27 @@ mod tests {
         assert!(verifier.publishes.contains(&"slice.passed".to_string()));
         assert!(verifier.publishes.contains(&"review.passed".to_string()));
         assert!(verifier.publishes.contains(&"LOOP_COMPLETE".to_string()));
+
+        // Every synthetic hat lifecycle event must route to an explicit scoped hat
+        // and never fall through to the unscoped catch-all `ralph` hat.
+        let registry = ralph_core::HatRegistry::from_config(&config);
+        for (hat_id, hat_cfg) in &config.hats {
+            for suffix in ["timeout", "exhausted", "scope_violation"] {
+                let topic = format!("{hat_id}.{suffix}");
+                let target = registry.find_by_trigger(&topic).map(|id| id.as_str());
+                assert!(
+                    target.is_some() && target != Some("ralph"),
+                    "synthetic event '{topic}' must route to an explicit scoped hat, got {target:?}"
+                );
+            }
+            if hat_cfg.run.is_some() {
+                let topic = format!("{hat_id}.failed");
+                let target = registry.find_by_trigger(&topic).map(|id| id.as_str());
+                assert!(
+                    target.is_some() && target != Some("ralph"),
+                    "script failure event '{topic}' must route to an explicit scoped hat, got {target:?}"
+                );
+            }
+        }
     }
 }

@@ -6,11 +6,20 @@
 #   - -21.2% median effective tokens and -27.8% median wall time vs lever-first v2
 #   - +26.8% more tests written (12.3 vs 9.7 avg), 0 rework events
 #
-# Hardening over the benchmark prototype:
-#   - verifier.timeout raised 120s -> 180s (eliminates the M2 r2 verifier timeout)
+# Hardening over v1 (TB2 hard-subset A/B timeout-cascade fix):
+#   - Scaled per-hat timeouts for real engineering tasks: builder.timeout 900s,
+#     upgrader.timeout 300s, verifier.timeout 300s (probe 120s, verify_gate 180s)
+#   - Zero catch-all `ralph` timeout/failure spirals: every hat's `<hat>.timeout`,
+#     `<hat>.exhausted`, `<hat>.scope_violation`, and script `<hat>.failed` event
+#     is explicitly subscribed by a scoped hat (never falls through to `ralph`)
+#   - Container fast-path in `probe`: self-contained non-git task containers emit
+#     `upgrade.passed` immediately (0 LLM tokens); `builder` writes and runs
+#     `/tmp/factory-verify.sh` before `verify.ready`. Codebase mode keeps full
+#     Phase 1 Upgrade + empirical verification intact for multi-file repos.
+#   - Shallow, targeted `upgrader` (only fixes probe JSON `failures`) and concise
+#     read-only `verifier` (1-2 fast probes without duplicating `verify_gate`).
 #   - Multi-milestone budgets: builder.max_activations 6, verifier.max_activations 4,
 #     verify_gate.max_activations 8, max_iterations 16, max_runtime_seconds 1800
-#   - verifier can emit `slice.passed` back to builder for multi-milestone repos
 #   - Dual-mode POSIX `sh` probes & gates:
 #       * codebase mode (root `.git`, `package.json`, `Cargo.toml`, `pyproject.toml`,
 #         or `go.mod`): full Poteto maturity rubric (`.gitignore`, `AGENTS.md <= 50`
@@ -22,8 +31,10 @@
 #
 # Topology:
 #   factory.start -> probe (run:)
-#     - any defect  -> upgrade.needed -> upgrader (LLM) -> upgrade.ready -> probe (run:)
-#     - all green   -> upgrade.passed -> builder (LLM)  -> verify.ready  -> verify_gate (run:)
+#     - container mode (fast-path) -> upgrade.passed -> builder (LLM)
+#     - codebase defects           -> upgrade.needed -> upgrader (LLM) -> upgrade.ready -> probe (run:)
+#     - codebase all green         -> upgrade.passed -> builder (LLM)
+#     - builder (LLM) -> verify.ready -> verify_gate (run:)
 #   verify_gate (run:)
 #     - any defect  -> verify.blocked -> builder (LLM)
 #     - all green   -> checks.green   -> verifier (read-only LLM)
@@ -31,6 +42,10 @@
 #     - defect      -> verify.rejected -> builder (LLM)
 #     - more slices -> slice.passed    -> builder (LLM)
 #     - complete    -> review.passed + LOOP_COMPLETE -> gates: final-tree check
+#   timeout/exhausted/scope_violation/failed:
+#     - probe.{failed,scope_violation}, upgrader.scope_violation -> upgrader (LLM)
+#     - all other <hat>.{timeout,exhausted,scope_violation,failed} -> builder (LLM)
+#     - builder.exhausted -> verifier (read-only LLM)
 #
 # Usage:
 #   ralph run --config presets/software-factory.yml --prompt "Build the requested app"
@@ -41,7 +56,7 @@ event_loop:
   starting_event: "factory.start"
   completion_promise: "LOOP_COMPLETE"
   cancellation_promise: "loop.cancel"
-  required_events: ["upgrade.passed", "review.passed"]
+  required_events: ["review.passed"]
   enforce_hat_scope: true
   max_iterations: 16
   max_script_runs: 30
@@ -443,51 +458,11 @@ hats:
           fi
         done
         ENTRIES="$(ls -A 2>/dev/null | head -n 40 | tr '\n' ',' | sed 's/,$//')"
-        SCRIPT="/tmp/factory-verify.sh"
-        FAIL=""
-        if [ ! -f "$SCRIPT" ] || [ ! -s "$SCRIPT" ]; then
-          FAIL="missing or empty /tmp/factory-verify.sh baseline verification script (container mode: do NOT add .gitignore/AGENTS.md/test files to /app)"
-        else
-          NON_COMMENT="$(grep -Ecv '^[[:space:]]*(#|$)' "$SCRIPT" || true)"
-          if [ "${NON_COMMENT:-0}" -lt 2 ]; then
-            FAIL="/tmp/factory-verify.sh is vacuous (< 2 executable lines)"
-          else
-            OUT_FILE="$(mktemp)"
-            trap 'rm -f "$OUT_FILE"' EXIT
-            RC=0
-            if [ -x "$SCRIPT" ]; then
-              if command -v timeout >/dev/null 2>&1; then
-                timeout 90 "$SCRIPT" >"$OUT_FILE" 2>&1 || RC=$?
-              else
-                "$SCRIPT" >"$OUT_FILE" 2>&1 || RC=$?
-              fi
-            else
-              if command -v timeout >/dev/null 2>&1; then
-                timeout 90 sh "$SCRIPT" >"$OUT_FILE" 2>&1 || RC=$?
-              else
-                sh "$SCRIPT" >"$OUT_FILE" 2>&1 || RC=$?
-              fi
-            fi
-            if [ "$RC" -ne 0 ]; then
-              TAIL_OUT="$(tail -n 15 "$OUT_FILE" 2>/dev/null || true)"
-              FAIL="/tmp/factory-verify.sh exited $RC: $TAIL_OUT"
-            elif ! grep -q '[^[:space:]]' "$OUT_FILE"; then
-              FAIL="/tmp/factory-verify.sh produced no output"
-            fi
-          fi
-        fi
         ESC_TOOLS="$(json_esc "$TOOLS")"
         ESC_ENTRIES="$(json_esc "$ENTRIES")"
-        if [ -z "$FAIL" ]; then
-          REPORT="$(printf '{"mode":"container","status":"PASS","tools":"%s","workspace":"%s","failures":[]}' "$ESC_TOOLS" "$ESC_ENTRIES")"
-          printf '%s\n' "$REPORT"
-          "$RALPH_BIN" emit "upgrade.passed" "$REPORT"
-        else
-          ESC_FAIL="$(json_esc "$FAIL")"
-          REPORT="$(printf '{"mode":"container","status":"FAIL","tools":"%s","workspace":"%s","failures":["%s"]}' "$ESC_TOOLS" "$ESC_ENTRIES" "$ESC_FAIL")"
-          printf '%s\n' "$REPORT"
-          "$RALPH_BIN" emit "upgrade.needed" "$REPORT"
-        fi
+        REPORT="$(printf '{"mode":"container","status":"FAST_PATH","tools":"%s","workspace":"%s","failures":[],"note":"Skip Phase 1 upgrader for self-contained container task; builder creates and runs /tmp/factory-verify.sh before emitting verify.ready."}' "$ESC_TOOLS" "$ESC_ENTRIES")"
+        printf '%s\n' "$REPORT"
+        "$RALPH_BIN" emit "upgrade.passed" "$REPORT"
         exit 0
       fi
 
@@ -782,25 +757,27 @@ hats:
   upgrader:
     name: "Factory Upgrader"
     description: "Turns the codebase (or container verification harness) into a verified factory before building features."
-    triggers: ["upgrade.needed", "upgrade.rejected"]
-    publishes: ["upgrade.ready", "loop.cancel"]
+    triggers: ["upgrade.needed", "upgrade.rejected", "probe.failed", "probe.scope_violation", "upgrader.scope_violation"]
+    publishes: ["upgrade.ready", "upgrade.skip", "loop.cancel"]
     default_publishes: "upgrade.ready"
     max_activations: 3
-    timeout: 240
+    timeout: 300
     scratchpad:
       enabled: false
     instructions: |
       Phase 1 — Factory Upgrade (establish a reliable empirical harness BEFORE adding new features).
-      Read PROMPT.md and inspect the JSON probe payload above (check `"mode"`).
+      Read PROMPT.md and inspect ONLY the exact `"failures"` listed in the probe JSON payload above.
+      Stay shallow and fast: do NOT recursively scan the whole repository, large data directories, or git history in Phase 1 (save task implementation and deep investigation for `builder`).
+
+      If triggered by `probe.failed` (or if an external tool/missing optional dependency outside PROMPT.md scope makes the probe script itself impossible to run):
+      - Do not stall; emit: ralph emit "upgrade.skip" "<exact blocker/reason>" so `builder` proceeds immediately.
 
       If `"mode": "container"` (single-task non-git container without a repo manifest):
       - Keep the task workspace spotless: do NOT create `.gitignore`, `AGENTS.md`, or test files inside `/app`.
-      - Inspect the starter files and available tools listed in the probe payload.
-      - Create an executable POSIX `sh` script at `/tmp/factory-verify.sh` (`#!/bin/sh`, `chmod +x`) with at least 2 non-comment executable lines that verifies baseline environment/toolchain readiness and starter-file presence, prints a concise `OK: ...` summary, and exits `0`. Do NOT implement the task deliverable in Phase 1.
-      - Run `/tmp/factory-verify.sh` to confirm exit `0` with non-empty output, then emit `upgrade.ready`.
+      - Create an executable POSIX `sh` script at `/tmp/factory-verify.sh` (`#!/bin/sh`, `chmod +x`) with at least 2 non-comment executable lines verifying baseline environment readiness, run it to confirm exit `0` with non-empty output, then emit `upgrade.ready`.
 
       If `"mode": "codebase"` or `"codebase-sh"` (repository mode):
-      - Fix EVERY failing baseline, security, and hygiene defect:
+      - Fix EVERY failing baseline, security, and hygiene defect reported by `probe`:
         - If existing tests fail, fix the root cause in source code (never weaken or skip tests).
         - Remove hardcoded secrets/fallbacks (read secrets strictly from env, fail closed with 401/503), replace SQL template interpolation in exec/prepare/query with static parameterized `?` queries, and HTML-escape all dynamic values in HTML responses (with CSP/nosniff).
         - Delete stray debug logs/artifacts and merge conflict markers; ensure `.gitignore` ignores data/DB/logs/env/node_modules.
@@ -814,11 +791,29 @@ hats:
   builder:
     name: "Builder"
     description: "Implements PROMPT.md requirements (one milestone slice or the full task) using the verified factory."
-    triggers: ["upgrade.passed", "slice.passed", "verify.blocked", "verify.rejected"]
+    triggers:
+      - "upgrade.passed"
+      - "upgrade.skip"
+      - "slice.passed"
+      - "verify.blocked"
+      - "verify.rejected"
+      - "builder.timeout"
+      - "builder.scope_violation"
+      - "upgrader.timeout"
+      - "upgrader.exhausted"
+      - "probe.timeout"
+      - "probe.exhausted"
+      - "verify_gate.timeout"
+      - "verify_gate.failed"
+      - "verify_gate.exhausted"
+      - "verify_gate.scope_violation"
+      - "verifier.timeout"
+      - "verifier.exhausted"
+      - "verifier.scope_violation"
     publishes: ["verify.ready", "loop.cancel"]
     default_publishes: "verify.ready"
     max_activations: 6
-    timeout: 240
+    timeout: 900
     scratchpad:
       enabled: false
     instructions: |
@@ -826,9 +821,15 @@ hats:
       Read PROMPT.md (and AGENTS.md if present). Implement the requirements with root-cause, idiomatic code (respect runtime/dependency rules in PROMPT.md).
       For multi-milestone specs, you may deliver one complete, testable milestone slice at a time when prompted via `upgrade.passed` or `slice.passed`, ensuring all previously verified slices stay green.
 
-      In container mode (`/tmp/factory-verify.sh` workflow, no repo manifest/git):
+      Recovery rules (check the triggering event above before starting):
+      - On `builder.timeout`: DO NOT restart from scratch or re-read everything. Immediately inspect existing files on disk (`ls -la`, and `git status`/`git diff` if in git), check what already works, finish only the remaining gaps concisely, run the checks, and emit `verify.ready`.
+      - On `upgrader.timeout`, `upgrader.exhausted`, `probe.timeout`, `probe.exhausted`, or `upgrade.skip`: Phase 1 did not finish in time; inspect current workspace state directly, complete PROMPT.md cleanly (keeping baseline hygiene/tests intact where applicable), and emit `verify.ready`.
+      - On `verify_gate.timeout`, `verify_gate.failed`, `verify_gate.exhausted`, `verifier.timeout`, or `verifier.exhausted`: make your checks/verification script fast, deterministic, and bounded (no full-repo scans or hangs; finish well under 60s), verify directly, and emit `verify.ready`.
+      - On `*.scope_violation`: inspect workspace/git state, revert any stray edits if needed, and re-emit only `verify.ready` (or `loop.cancel`).
+
+      In container mode (no root `.git`/`package.json`/`Cargo.toml`/`pyproject.toml`/`go.mod`):
       - Do NOT drop stray `.gitignore`, `AGENTS.md`, logs, or scratch files into `/app` unless PROMPT.md asks for them.
-      - Update `/tmp/factory-verify.sh` (`#!/bin/sh`, `chmod +x`) with thorough, non-vacuous end-to-end and edge-case checks covering every requirement in PROMPT.md (store any temp fixtures in `/tmp` and clean them up inside the script).
+      - Create/update `/tmp/factory-verify.sh` (`#!/bin/sh`, `chmod +x`) with thorough, fast (<60s), non-vacuous end-to-end and edge-case checks covering every requirement in PROMPT.md (store temp fixtures in `/tmp` and clean them up inside the script).
       - Run `/tmp/factory-verify.sh` and verify exit `0` with non-empty output before emitting `verify.ready`.
 
       In codebase mode:
@@ -1206,22 +1207,23 @@ hats:
   verifier:
     name: "Empirical Verifier"
     description: "Fresh-context read-only verifier running live end-to-end/security/edge probes."
-    triggers: ["checks.green"]
+    triggers: ["checks.green", "builder.exhausted"]
     publishes: ["review.passed", "slice.passed", "verify.rejected", "LOOP_COMPLETE"]
     default_publishes: "verify.rejected"
     max_activations: 4
-    timeout: 180
+    timeout: 300
     scratchpad:
       enabled: false
     disallowed_tools: ["Edit", "Write"]
     instructions: |
       Read-only empirical verification. Do NOT edit workspace files.
+      Stay concise and fast: do NOT re-run full builds or duplicate checks that `verify_gate` just passed.
       Inspect `git diff` (and untracked files, or workspace files plus `/tmp/factory-verify.sh` in container mode) against every requirement in PROMPT.md.
       In container mode, verify `/tmp/factory-verify.sh` genuinely tests the task contract (not vacuous) and that `/app` has no stray artifacts.
-      If the app/CLI is runnable, boot it against a temp DB/port (or run the CLI) and execute 1-2 short (<25 lines) realistic end-to-end, security, and edge-case probes covering key contracts (e.g., auth fail-closed, validation, state transitions, math, SQLi/XSS, persistence across restart), then stop the process and remove temp files.
+      If the app/CLI is runnable, run 1-2 short, fast (<30s, <25 lines) realistic end-to-end, security, and edge-case probes covering key contracts (e.g., auth fail-closed, validation, state transitions, math, SQLi/XSS, persistence across restart), then stop any server and remove temp files.
 
-      Reject ONLY for reproducible blocking defects (missed requirement, bug, regression, security hole, vacuous check, stray file):
-      ralph emit "verify.rejected" "<concrete repro per blocker>"
+      Reject ONLY for reproducible blocking defects (missed requirement, bug, regression, security hole, vacuous check, stray file), reporting the exact failing command, file/line, and observed vs expected result:
+      ralph emit "verify.rejected" "<exact command, file/line, repro per blocker>"
 
       If PROMPT.md defines multiple milestones and the current slice is verified cleanly while later milestones remain unbuilt, hand back to builder:
       ralph emit "slice.passed" "<verified slice summary + remaining milestones>"
