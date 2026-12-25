@@ -26,6 +26,9 @@ use crate::cli_backend::{CliBackend, OutputFormat};
 use crate::copilot_stream::{
     CopilotStreamParser, CopilotStreamState, dispatch_copilot_stream_event,
 };
+use crate::opencode_stream::{
+    OpenCodeSessionMetrics, OpenCodeStreamParser, dispatch_opencode_stream_event,
+};
 use crate::pi_family::PiFamilySessionState;
 use crate::stream_handler::{QuietStreamHandler, SessionResult, StreamHandler};
 #[cfg(unix)]
@@ -1201,6 +1204,7 @@ struct PtyStream<'a, H> {
     claude: ClaudeSessionMetrics,
     agy: AgySessionState,
     copilot: CopilotStreamState,
+    opencode: OpenCodeSessionMetrics,
     family: PiFamilySessionState,
 }
 
@@ -1238,6 +1242,7 @@ impl<'a, H: StreamHandler> PtyStream<'a, H> {
             claude: ClaudeSessionMetrics::default(),
             agy: AgySessionState::new(),
             copilot: CopilotStreamState::new(),
+            opencode: OpenCodeSessionMetrics::new(),
             family,
         }
     }
@@ -1308,6 +1313,17 @@ impl<'a, H: StreamHandler> PtyStream<'a, H> {
                 self.family.process_line(line, self.handler, self.tui_mode);
                 None
             }
+            OutputFormat::OpenCodeStreamJson => {
+                if let Some(event) = OpenCodeStreamParser::parse_line(line) {
+                    dispatch_opencode_stream_event(
+                        event,
+                        self.handler,
+                        &mut self.extracted_text,
+                        &mut self.opencode,
+                    );
+                }
+                None
+            }
             OutputFormat::Text | OutputFormat::Acp => {
                 unreachable!("raw text bypasses line parsing")
             }
@@ -1351,6 +1367,14 @@ impl<'a, H: StreamHandler> PtyStream<'a, H> {
             self.completion = Some(summary.session_result);
             self.extracted_text = summary.extracted_text;
             protocol_error = summary.protocol_error;
+        } else if self.format == OutputFormat::OpenCodeStreamJson
+            && let Some(session_result) =
+                self.opencode
+                    .finalize(start_time.elapsed(), success, self.context_window)
+        {
+            success = !session_result.is_error;
+            self.handler.on_complete(&session_result);
+            self.completion = Some(session_result);
         }
         let mut result = build_result(
             output,
@@ -2431,5 +2455,31 @@ mod tests {
         assert!(result.stripped_output.contains("hello-tui"));
         assert_eq!(result.exit_code, Some(0));
         assert_eq!(result.termination, TerminationType::Natural);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_stream_json_populates_usage_and_cost_on_pty_path() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut executor = shell_observer(&temp_dir, OutputFormat::OpenCodeStreamJson);
+        executor.set_context_window(1_048_576);
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let script = r#"printf '%s\n' '{"type":"text","part":{"type":"text","text":"OK"}}' '{"type":"step_finish","part":{"type":"step-finish","reason":"stop","cost":0.089453019,"tokens":{"input":4465,"output":2,"reasoning":0,"cache":{"read":384,"write":0}}}}'"#;
+
+        let mut handler = QuietStreamHandler;
+        let result = executor
+            .run_observe_streaming(script, rx, &mut handler)
+            .await
+            .expect("opencode pty run");
+
+        assert!(result.success);
+        assert_eq!(result.extracted_text, "OK");
+        assert_eq!(result.input_tokens, 4849);
+        assert_eq!(result.output_tokens, 2);
+        assert_eq!(result.cache_read_tokens, 384);
+        assert_eq!(result.cache_write_tokens, 0);
+        assert_eq!(result.num_turns, 1);
+        assert_eq!(result.context_window, 1_048_576);
+        assert!((result.total_cost_usd - 0.089_453_019).abs() < 1e-12);
     }
 }

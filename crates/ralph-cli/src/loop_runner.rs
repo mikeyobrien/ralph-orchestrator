@@ -8,9 +8,9 @@ use anyhow::{Context, Result};
 use ralph_adapters::{
     AcpExecutor, AgyStreamParser, ClaudeStreamEvent, ClaudeStreamParser, CliBackend, CliExecutor,
     ConsoleStreamHandler, ContentBlock, CopilotStreamParser, JsonRpcStreamHandler,
-    OutputFormat as BackendOutputFormat, PiFamilyAssistantEvent, PiFamilyContentBlock,
-    PiFamilyEvent, PiFamilyStreamParser, PrettyStreamHandler, PtyConfig, PtyExecutor,
-    QuietStreamHandler, StreamHandler, TuiStreamHandler,
+    OpenCodeStreamParser, OutputFormat as BackendOutputFormat, PiFamilyAssistantEvent,
+    PiFamilyContentBlock, PiFamilyEvent, PiFamilyStreamParser, PrettyStreamHandler, PtyConfig,
+    PtyExecutor, QuietStreamHandler, StreamHandler, TuiStreamHandler,
 };
 use ralph_core::diagnostics::{HookDisposition, HookRunTelemetryEntry};
 use ralph_core::{
@@ -3156,6 +3156,9 @@ fn normalize_cli_output_for_parsing(
         BackendOutputFormat::StreamJson => extract_claude_stream_text(raw_output),
         BackendOutputFormat::AgyStreamJson => AgyStreamParser::extract_all_text(raw_output),
         BackendOutputFormat::CopilotStreamJson => CopilotStreamParser::extract_all_text(raw_output),
+        BackendOutputFormat::OpenCodeStreamJson => {
+            OpenCodeStreamParser::extract_all_text(raw_output)
+        }
         // Pi-family text now flows from the structured ExecutionResult (the
         // shared processor owns extraction), so no raw re-parse arm is needed.
         _ => raw_output.to_string(),
@@ -5413,6 +5416,39 @@ fn extract_readable_delta(line: &str, output_format: BackendOutputFormat) -> Opt
                     } else {
                         None
                     }
+                }
+                _ => None,
+            }
+        }
+        BackendOutputFormat::OpenCodeStreamJson => {
+            use ralph_adapters::OpenCodeStreamEvent;
+            match OpenCodeStreamParser::parse_line(line) {
+                Some(OpenCodeStreamEvent::Text { part, .. }) if !part.text.is_empty() => {
+                    Some(part.text)
+                }
+                Some(OpenCodeStreamEvent::ToolUse { part, .. }) => {
+                    let name = part.tool.unwrap_or_else(|| "tool".to_string());
+                    let state = part.state?;
+                    match state.status.as_deref() {
+                        Some("completed") => state
+                            .output
+                            .map(|out| format!("→ {}\n", truncate_wave_worker_preview(&out))),
+                        Some("error") => state
+                            .error
+                            .or(state.output)
+                            .map(|err| format!("✗ {}\n", truncate_wave_worker_preview(&err))),
+                        _ => Some(format!(
+                            "⚙ {name}({})\n",
+                            state.input.unwrap_or(serde_json::Value::Null)
+                        )),
+                    }
+                }
+                Some(OpenCodeStreamEvent::Error { error, .. }) => {
+                    let msg = error
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| error.to_string());
+                    Some(format!("✗ {}\n", truncate_wave_worker_preview(&msg)))
                 }
                 _ => None,
             }
@@ -8777,7 +8813,7 @@ hats:
             ),
             (
                 "opencode",
-                BackendOutputFormat::Text,
+                BackendOutputFormat::OpenCodeStreamJson,
                 WaveWorkerExecutionMode::Pty,
                 "execution-mode:named:opencode",
             ),
@@ -8817,7 +8853,7 @@ hats:
                     backend_type: "opencode".to_string(),
                     args: vec!["--from-hat-backend".to_string()],
                 },
-                BackendOutputFormat::Text,
+                BackendOutputFormat::OpenCodeStreamJson,
                 WaveWorkerExecutionMode::Pty,
                 "execution-mode:hat:named-with-args",
             ),
@@ -10318,7 +10354,7 @@ EOF"#,
             },
             NamedBackendCase {
                 name: "opencode",
-                expected_prefix: &["run"],
+                expected_prefix: &["run", "--format", "json"],
                 prompt_delivery: PromptDeliveryExpectation::Positional,
             },
             NamedBackendCase {
@@ -10542,7 +10578,13 @@ EOF"#,
             assert_single_success(&completed, "hat named-with-args invocation contract ok");
             assert_named_backend_invocation_contract(
                 &captured,
-                &["run", "--from-hat-backend", "--hat-runtime-arg"],
+                &[
+                    "run",
+                    "--format",
+                    "json",
+                    "--from-hat-backend",
+                    "--hat-runtime-arg",
+                ],
                 PromptDeliveryExpectation::Positional,
             );
             emit_wave_validation_marker("invocation-contract:hat:named-with-args", &["backend"]);
@@ -10731,7 +10773,7 @@ EOF"#,
             HatNamedLargePromptCase {
                 backend_type: "opencode",
                 executable_name: "opencode",
-                expected_prefix: &["run", "--hat-runtime-arg"],
+                expected_prefix: &["run", "--format", "json", "--hat-runtime-arg"],
                 prompt_delivery: PromptDeliveryExpectation::TempFilePositional,
                 success_payload: "hat opencode named large prompt contract ok",
                 marker_id: "large-prompt-contract:hat:named:opencode",

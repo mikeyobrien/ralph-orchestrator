@@ -41,6 +41,7 @@ mod cli_backend;
 mod cli_executor;
 mod copilot_stream;
 mod json_rpc_handler;
+mod opencode_stream;
 mod pi_family;
 mod pty_executor;
 pub mod pty_handle;
@@ -65,6 +66,11 @@ pub use cli_backend::{BackendConstructError, CliBackend, OutputFormat, PromptMod
 pub use cli_executor::{CliExecutor, ExecutionResult};
 pub use copilot_stream::{CopilotAssistantMessage, CopilotStreamEvent, CopilotStreamParser};
 pub use json_rpc_handler::{JsonRpcStreamHandler, stdout_json_rpc_handler};
+pub use opencode_stream::{
+    OpenCodeCacheTokens, OpenCodeSessionMetrics, OpenCodeStepFinishPart, OpenCodeStreamEvent,
+    OpenCodeStreamParser, OpenCodeTextPart, OpenCodeTokens, OpenCodeToolPart, OpenCodeToolState,
+    dispatch_opencode_stream_event,
+};
 pub use pi_family::{
     PiFamilyAssistantEvent, PiFamilyContentBlock, PiFamilyCost, PiFamilyEvent,
     PiFamilySessionState, PiFamilyStreamParser, PiFamilyToolResult, PiFamilyTurnMessage,

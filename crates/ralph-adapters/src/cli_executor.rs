@@ -8,6 +8,9 @@ use crate::claude_stream::{ClaudeSessionMetrics, ClaudeStreamParser};
 use crate::cli_backend::PromptMode;
 use crate::cli_backend::{CliBackend, OutputFormat};
 use crate::copilot_stream::CopilotStreamParser;
+use crate::opencode_stream::{
+    OpenCodeSessionMetrics, OpenCodeStreamParser, dispatch_opencode_stream_event,
+};
 use crate::pi_family::PiFamilySessionState;
 use crate::stream_handler::{SessionResult, StreamHandler};
 #[cfg(unix)]
@@ -201,6 +204,9 @@ impl CliExecutor {
         let is_claude_stream = self.backend.output_format == OutputFormat::StreamJson;
         let mut claude_metrics = ClaudeSessionMetrics::default();
         let mut claude_session_result: Option<SessionResult> = None;
+        let is_opencode_stream = self.backend.output_format == OutputFormat::OpenCodeStreamJson;
+        let mut opencode_metrics = OpenCodeSessionMetrics::new();
+        let mut opencode_extracted_text = String::new();
         let start_time = Instant::now();
 
         if let Some(duration) = timeout {
@@ -276,6 +282,16 @@ impl CliExecutor {
                         // accumulated below for loop post-processing.
                         let mut handler = WriterStreamHandler::new(&mut output_writer);
                         family_state.process_line(&line, &mut handler, verbose);
+                    } else if is_opencode_stream {
+                        if let Some(event) = OpenCodeStreamParser::parse_line(&line) {
+                            let mut handler = WriterStreamHandler::new(&mut output_writer);
+                            dispatch_opencode_stream_event(
+                                event,
+                                &mut handler,
+                                &mut opencode_extracted_text,
+                                &mut opencode_metrics,
+                            );
+                        }
                     } else {
                         if is_claude_stream
                             && let Some(event) = ClaudeStreamParser::parse_line(&line)
@@ -364,6 +380,17 @@ impl CliExecutor {
                 Some(session_result),
                 summary.protocol_error,
             )
+        } else if is_opencode_stream {
+            let process_success = status.success() && !timed_out;
+            let session_result =
+                opencode_metrics.finalize(start_time.elapsed(), process_success, 0);
+            let success = process_success && !opencode_metrics.saw_error();
+            let extracted = if opencode_extracted_text.is_empty() {
+                None
+            } else {
+                Some(opencode_extracted_text)
+            };
+            (success, extracted, session_result, None)
         } else {
             (
                 status.success() && !timed_out,
