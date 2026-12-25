@@ -460,6 +460,15 @@ hats:
 
 **Resolution order:** hat override → `core.scratchpad` → defaults.
 
+### Giving a Hat a Fresh Context
+
+Review hats often should not inherit the builder's scratchpad notes (its plan, reasoning, or self-assessment). Because hats inherit `core.scratchpad` when `scratchpad` is omitted, set `scratchpad` explicitly on the reviewer while keeping the global scratchpad enabled for planning and building:
+
+- **Disable scratchpad completely** (`scratchpad: { enabled: false }`) so the reviewer receives no `<scratchpad>` block and starts from the diff and codebase alone.
+- **Isolate to a dedicated file** (`scratchpad: .ralph/agent/reviewer.md`) if the reviewer needs its own notes across review rounds without seeing the builder's scratchpad.
+
+See [With Per-Hat Scratchpads](#with-per-hat-scratchpads) for a full plan/build/review configuration example. With `RALPH_DIAGNOSTICS=1`, `.ralph/diagnostics/<timestamp>/prompt-log.md` records `Scratchpad: disabled (fresh context)` or `Scratchpad: enabled (<path>)` at the top of each iteration so you can confirm isolation after a run.
+
 ### Script hats
 
 A hat with `run` is a script hat. It is triggered by events and publishes

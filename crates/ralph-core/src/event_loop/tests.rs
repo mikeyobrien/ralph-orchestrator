@@ -4670,3 +4670,187 @@ fn test_text_fallback_completions_succeeds_when_all_checks_pass() {
         "Text fallback completion should succeed when all safety checks pass"
     );
 }
+
+#[test]
+fn test_isolated_reviewer_scratchpad_excludes_builder_notes_and_logs_isolation() {
+    use std::fs;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let global_scratchpad = temp_dir.path().join(".ralph/agent/scratchpad.md");
+    let reviewer_scratchpad = temp_dir.path().join(".ralph/agent/reviewer.md");
+    fs::create_dir_all(global_scratchpad.parent().unwrap()).unwrap();
+    let builder_secret = "BUILDER_INTERNAL_NOTES_DO_NOT_LEAK_414";
+    fs::write(&global_scratchpad, format!("# Plan\n- {builder_secret}\n")).unwrap();
+    fs::write(&reviewer_scratchpad, "# Review checklist\n- Check diffs\n").unwrap();
+
+    let yaml = format!(
+        r#"
+core:
+  scratchpad:
+    enabled: true
+    path: {}
+memories:
+  enabled: false
+tasks:
+  enabled: false
+hats:
+  builder:
+    name: Builder
+    description: Implements changes
+    triggers: ["build.task"]
+    publishes: ["review.ready"]
+    instructions: "Implement the task."
+  reviewer:
+    name: Reviewer
+    description: Reviews changes independently
+    triggers: ["review.ready"]
+    publishes: ["review.done"]
+    scratchpad:
+      path: {}
+    instructions: "Review independently."
+"#,
+        global_scratchpad.display(),
+        reviewer_scratchpad.display()
+    );
+    let mut config: RalphConfig = serde_yaml::from_str(&yaml).unwrap();
+    config.core.workspace_root = temp_dir.path().to_path_buf();
+    let diagnostics = crate::DiagnosticsCollector::with_enabled(temp_dir.path(), true).unwrap();
+    let mut event_loop = EventLoop::with_diagnostics(config, diagnostics);
+
+    // 1. Builder inherits global scratchpad and sees its notes.
+    event_loop
+        .bus
+        .publish(Event::new("build.task", "ship feature"));
+    let builder_prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+    assert!(
+        builder_prompt.contains(builder_secret),
+        "builder prompt must include global scratchpad notes"
+    );
+    event_loop.log_prompt(1, "builder", &builder_prompt);
+
+    // 2. Reviewer uses its isolated scratchpad path and sees NONE of builder's notes.
+    event_loop
+        .bus
+        .publish(Event::new("review.ready", "feature ready"));
+    let reviewer_prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+    assert!(
+        !reviewer_prompt.contains(builder_secret),
+        "reviewer prompt must exclude builder scratchpad notes:\n{reviewer_prompt}"
+    );
+    assert!(
+        reviewer_prompt.contains("Check diffs"),
+        "reviewer prompt should include its own isolated scratchpad"
+    );
+    event_loop.log_prompt(2, "reviewer", &reviewer_prompt);
+
+    // 3. Diagnostics prompt log surfaces scratchpad isolation explicitly.
+    let prompt_log = fs::read_to_string(
+        event_loop
+            .diagnostics
+            .session_dir()
+            .unwrap()
+            .join("prompt-log.md"),
+    )
+    .unwrap();
+    assert!(
+        prompt_log.contains(&format!(
+            "Scratchpad: enabled ({})",
+            global_scratchpad.display()
+        )),
+        "prompt-log.md must record builder's scratchpad path:\n{prompt_log}"
+    );
+    assert!(
+        prompt_log.contains(&format!(
+            "Scratchpad: enabled ({})",
+            reviewer_scratchpad.display()
+        )),
+        "prompt-log.md must record reviewer's isolated scratchpad path:\n{prompt_log}"
+    );
+}
+
+#[test]
+fn test_disabled_reviewer_scratchpad_preserves_global_for_builder() {
+    use std::fs;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let global_scratchpad = temp_dir.path().join(".ralph/agent/scratchpad.md");
+    fs::create_dir_all(global_scratchpad.parent().unwrap()).unwrap();
+    let builder_secret = "BUILDER_PRIVATE_REASONING_414";
+    fs::write(&global_scratchpad, format!("# Notes\n- {builder_secret}\n")).unwrap();
+
+    let yaml = format!(
+        r#"
+core:
+  scratchpad:
+    enabled: true
+    path: {}
+memories:
+  enabled: false
+tasks:
+  enabled: false
+hats:
+  builder:
+    name: Builder
+    description: Implements changes
+    triggers: ["build.task"]
+    publishes: ["review.ready"]
+    instructions: "Implement the task."
+  reviewer:
+    name: Reviewer
+    description: Reviews changes with fresh context
+    triggers: ["review.ready"]
+    publishes: ["review.done"]
+    scratchpad:
+      enabled: false
+    instructions: "Inspect the diff directly."
+"#,
+        global_scratchpad.display()
+    );
+    let mut config: RalphConfig = serde_yaml::from_str(&yaml).unwrap();
+    config.core.workspace_root = temp_dir.path().to_path_buf();
+    let diagnostics = crate::DiagnosticsCollector::with_enabled(temp_dir.path(), true).unwrap();
+    let mut event_loop = EventLoop::with_diagnostics(config, diagnostics);
+
+    // Builder still gets global scratchpad notes.
+    event_loop
+        .bus
+        .publish(Event::new("build.task", "implement"));
+    let builder_prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+    assert!(builder_prompt.contains(builder_secret));
+    assert!(builder_prompt.contains("<scratchpad"));
+
+    // Reviewer has scratchpad disabled: no <scratchpad> block and none of builder's notes.
+    event_loop.bus.publish(Event::new("review.ready", "review"));
+    let reviewer_prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+    assert!(
+        !reviewer_prompt.contains(builder_secret),
+        "disabled reviewer scratchpad must exclude builder notes:\n{reviewer_prompt}"
+    );
+    assert!(
+        !reviewer_prompt.contains("<scratchpad"),
+        "disabled reviewer scratchpad must omit <scratchpad> block:\n{reviewer_prompt}"
+    );
+    event_loop.log_prompt(2, "reviewer", &reviewer_prompt);
+
+    let prompt_log = fs::read_to_string(
+        event_loop
+            .diagnostics
+            .session_dir()
+            .unwrap()
+            .join("prompt-log.md"),
+    )
+    .unwrap();
+    assert!(
+        prompt_log.contains("Scratchpad: disabled (fresh context)"),
+        "prompt-log.md must mark fresh-context reviewer explicitly:\n{prompt_log}"
+    );
+
+    // Subsequent builder activation still has the global scratchpad enabled.
+    event_loop
+        .bus
+        .publish(Event::new("build.task", "follow-up fix"));
+    let next_builder_prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+    assert!(next_builder_prompt.contains(builder_secret));
+}

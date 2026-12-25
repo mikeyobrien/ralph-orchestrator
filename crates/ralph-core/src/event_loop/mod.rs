@@ -567,7 +567,14 @@ impl EventLoop {
 
     /// Logs the full prompt for an iteration to the diagnostics session.
     pub fn log_prompt(&self, iteration: u32, hat: &str, prompt: &str) {
-        self.diagnostics.log_prompt(iteration, hat, prompt);
+        let scratchpad = self.ralph.active_scratchpad();
+        let context_header = if scratchpad.enabled {
+            format!("Scratchpad: enabled ({})", scratchpad.path)
+        } else {
+            "Scratchpad: disabled (fresh context)".to_string()
+        };
+        let entry = format!("{context_header}\n\n{prompt}");
+        self.diagnostics.log_prompt(iteration, hat, &entry);
     }
 
     /// Gets the backend configuration for a hat.
