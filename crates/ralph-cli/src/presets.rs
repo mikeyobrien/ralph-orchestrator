@@ -851,14 +851,18 @@ mod tests {
             verify_gate.run.is_some(),
             "verify_gate must be a script hat"
         );
-        assert_eq!(verify_gate.max_activations, Some(8));
+        assert_eq!(verify_gate.max_activations, Some(12));
 
         let builder = config
             .hats
             .get("builder")
             .expect("builder hat should exist");
-        assert_eq!(builder.max_activations, Some(6));
-        assert_eq!(builder.timeout, Some(900));
+        assert_eq!(builder.max_activations, Some(8));
+        assert_eq!(builder.timeout, Some(720));
+        assert!(
+            verify_gate.max_activations.unwrap() > builder.max_activations.unwrap(),
+            "verify_gate.max_activations must exceed builder.max_activations to prevent catch-all fallback"
+        );
         assert!(builder.triggers.contains(&"slice.passed".to_string()));
         assert!(builder.triggers.contains(&"builder.timeout".to_string()));
         assert!(builder.triggers.contains(&"upgrader.timeout".to_string()));
@@ -880,10 +884,56 @@ mod tests {
         assert!(verifier.publishes.contains(&"review.passed".to_string()));
         assert!(verifier.publishes.contains(&"LOOP_COMPLETE".to_string()));
 
-        // Every synthetic hat lifecycle event must route to an explicit scoped hat
+        // Every published/starting/gate-blocked event (except terminal/required events)
+        // and every synthetic hat lifecycle event must route to an explicit scoped hat
         // and never fall through to the unscoped catch-all `ralph` hat.
         let registry = ralph_core::HatRegistry::from_config(&config);
+        let starting = config
+            .event_loop
+            .starting_event
+            .as_deref()
+            .expect("starting_event");
+        let start_target = registry.find_by_trigger(starting).map(|id| id.as_str());
+        assert!(
+            start_target.is_some() && start_target != Some("ralph"),
+            "starting_event '{starting}' must route to an explicit scoped hat, got {start_target:?}"
+        );
+        for gate in &config.gates {
+            if let Some(blocked) = gate.blocked.as_deref() {
+                let target = registry.find_by_trigger(blocked).map(|id| id.as_str());
+                assert!(
+                    target.is_some() && target != Some("ralph"),
+                    "gate.blocked '{blocked}' must route to an explicit scoped hat, got {target:?}"
+                );
+            }
+        }
+        let terminal_or_required = |topic: &str| {
+            topic == config.event_loop.completion_promise
+                || config.event_loop.cancellation_promise == topic
+                || config.event_loop.required_events.iter().any(|e| e == topic)
+        };
         for (hat_id, hat_cfg) in &config.hats {
+            for topic in &hat_cfg.publishes {
+                if terminal_or_required(topic) {
+                    continue;
+                }
+                let target = registry.find_by_trigger(topic).map(|id| id.as_str());
+                assert!(
+                    target.is_some() && target != Some("ralph"),
+                    "published event '{hat_id} -> {topic}' must route to an explicit scoped hat, got {target:?}"
+                );
+            }
+            if let Some(default_topic) = hat_cfg.default_publishes.as_deref()
+                && !terminal_or_required(default_topic)
+            {
+                let target = registry
+                    .find_by_trigger(default_topic)
+                    .map(|id| id.as_str());
+                assert!(
+                    target.is_some() && target != Some("ralph"),
+                    "default_publishes '{hat_id} -> {default_topic}' must route to an explicit scoped hat, got {target:?}"
+                );
+            }
             for suffix in ["timeout", "exhausted", "scope_violation"] {
                 let topic = format!("{hat_id}.{suffix}");
                 let target = registry.find_by_trigger(&topic).map(|id| id.as_str());

@@ -7,8 +7,9 @@
 #   - +26.8% more tests written (12.3 vs 9.7 avg), 0 rework events
 #
 # Hardening over v1 (TB2 hard-subset A/B timeout-cascade fix):
-#   - Scaled per-hat timeouts for real engineering tasks: builder.timeout 900s,
-#     upgrader.timeout 300s, verifier.timeout 300s (probe 120s, verify_gate 180s)
+#   - Scaled per-hat timeouts for real engineering tasks: builder.timeout 720s
+#     (180s headroom inside 900s-native tasks), upgrader.timeout 300s,
+#     verifier.timeout 300s (probe 120s, verify_gate 180s)
 #   - Zero catch-all `ralph` timeout/failure spirals: every hat's `<hat>.timeout`,
 #     `<hat>.exhausted`, `<hat>.scope_violation`, and script `<hat>.failed` event
 #     is explicitly subscribed by a scoped hat (never falls through to `ralph`)
@@ -18,8 +19,8 @@
 #     Phase 1 Upgrade + empirical verification intact for multi-file repos.
 #   - Shallow, targeted `upgrader` (only fixes probe JSON `failures`) and concise
 #     read-only `verifier` (1-2 fast probes without duplicating `verify_gate`).
-#   - Multi-milestone budgets: builder.max_activations 6, verifier.max_activations 4,
-#     verify_gate.max_activations 8, max_iterations 16, max_runtime_seconds 1800
+#   - Multi-milestone budgets: builder.max_activations 8, verifier.max_activations 4,
+#     verify_gate.max_activations 12, max_iterations 16, max_runtime_seconds 1800
 #   - Dual-mode POSIX `sh` probes & gates:
 #       * codebase mode (root `.git`, `package.json`, `Cargo.toml`, `pyproject.toml`,
 #         or `go.mod`): full Poteto maturity rubric (`.gitignore`, `AGENTS.md <= 50`
@@ -812,8 +813,8 @@ hats:
       - "verifier.scope_violation"
     publishes: ["verify.ready", "loop.cancel"]
     default_publishes: "verify.ready"
-    max_activations: 6
-    timeout: 900
+    max_activations: 8
+    timeout: 720
     scratchpad:
       enabled: false
     instructions: |
@@ -846,7 +847,7 @@ hats:
     description: "Zero-token empirical readiness, test, and static-security gate before LLM review."
     triggers: ["verify.ready"]
     publishes: ["checks.green", "verify.blocked"]
-    max_activations: 8
+    max_activations: 12
     timeout: 180
     run: |
       set -eu
