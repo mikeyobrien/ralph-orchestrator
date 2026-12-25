@@ -33,5 +33,10 @@
     "name": "review",
     "description": "Adversarial code review without making modifications",
     "category": "review"
+  },
+  {
+    "name": "software-factory",
+    "description": "Two-phase empirical factory: probe and upgrade baseline hygiene/security/tests, then build with gated read-only verification",
+    "category": "development"
   }
 ]

@@ -47,6 +47,7 @@ MIRRORED_FILES=(
     "presets/pdd-to-code-assist.yml:crates/ralph-cli/presets/pdd-to-code-assist.yml"
     "presets/research.yml:crates/ralph-cli/presets/research.yml"
     "presets/review.yml:crates/ralph-cli/presets/review.yml"
+    "presets/software-factory.yml:crates/ralph-cli/presets/software-factory.yml"
 )
 
 # Colors for output

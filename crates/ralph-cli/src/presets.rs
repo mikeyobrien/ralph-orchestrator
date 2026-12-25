@@ -83,6 +83,12 @@ const PRESETS: &[EmbeddedPreset] = &[
         content: include_str!("../presets/review.yml"),
         public: true,
     },
+    EmbeddedPreset {
+        name: "software-factory",
+        description: "Two-phase empirical factory: probe and upgrade baseline hygiene/security/tests, then build with gated read-only verification",
+        content: include_str!("../presets/software-factory.yml"),
+        public: true,
+    },
 ];
 
 /// Returns all embedded presets.
@@ -146,7 +152,7 @@ mod tests {
     #[test]
     fn test_list_presets_returns_all() {
         let presets = list_presets();
-        assert_eq!(presets.len(), 8, "Expected 8 public presets");
+        assert_eq!(presets.len(), 9, "Expected 9 public presets");
     }
 
     #[test]
@@ -220,7 +226,7 @@ mod tests {
     #[test]
     fn test_preset_names_returns_all_names() {
         let names = preset_names();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 9);
         assert!(names.contains(&"code-assist-astra"));
         assert!(names.contains(&"code-assist-multimodel"));
         assert!(names.contains(&"autoresearch"));
@@ -229,6 +235,7 @@ mod tests {
         assert!(names.contains(&"research"));
         assert!(names.contains(&"review"));
         assert!(names.contains(&"pdd-to-code-assist"));
+        assert!(names.contains(&"software-factory"));
     }
 
     #[test]
@@ -781,5 +788,85 @@ mod tests {
                 .contains("ralph tools task start <task_id>")
         );
         assert!(verifier.instructions.contains("`task_id`/`task_key`"));
+    }
+
+    #[test]
+    fn test_software_factory_uses_gated_two_phase_script_hat_workflow() {
+        let preset = get_preset("software-factory").expect("software-factory should exist");
+        assert!(
+            !preset.content.contains("/home/"),
+            "software-factory preset must not embed personal machine paths"
+        );
+
+        let canonical_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../presets/software-factory.yml");
+        let canonical =
+            std::fs::read_to_string(&canonical_path).expect("canonical software-factory.yml");
+        assert_eq!(
+            preset.content, canonical,
+            "embedded software-factory.yml must stay byte-for-byte synced with presets/"
+        );
+
+        let config =
+            RalphConfig::parse_yaml(preset.content).expect("embedded preset YAML should parse");
+        config
+            .validate()
+            .expect("software-factory preset should pass validation");
+
+        assert_eq!(config.cli.backend, "claude");
+        assert!(config.event_loop.enforce_hat_scope);
+        assert_eq!(
+            config.event_loop.required_events,
+            strings(&["upgrade.passed", "review.passed"])
+        );
+        assert_eq!(
+            config.event_loop.starting_event.as_deref(),
+            Some("factory.start")
+        );
+        assert_eq!(config.event_loop.completion_promise, "LOOP_COMPLETE");
+        assert_eq!(config.event_loop.max_iterations, 16);
+        assert_eq!(config.event_loop.max_runtime_seconds, 1800);
+        assert!(!config.core.scratchpad.enabled);
+
+        assert!(
+            config.gates.iter().any(|g| g.event == "LOOP_COMPLETE"),
+            "software-factory must gate LOOP_COMPLETE"
+        );
+
+        let probe = config.hats.get("probe").expect("probe hat should exist");
+        assert!(probe.run.is_some(), "probe must be a script hat");
+
+        let verify_gate = config
+            .hats
+            .get("verify_gate")
+            .expect("verify_gate hat should exist");
+        assert!(
+            verify_gate.run.is_some(),
+            "verify_gate must be a script hat"
+        );
+        assert_eq!(verify_gate.max_activations, Some(8));
+
+        let builder = config
+            .hats
+            .get("builder")
+            .expect("builder hat should exist");
+        assert_eq!(builder.max_activations, Some(6));
+        assert!(builder.triggers.contains(&"slice.passed".to_string()));
+
+        let verifier = config
+            .hats
+            .get("verifier")
+            .expect("verifier hat should exist");
+        assert_eq!(verifier.max_activations, Some(4));
+        assert_eq!(verifier.timeout, Some(180));
+        assert_eq!(
+            verifier.default_publishes.as_deref(),
+            Some("verify.rejected"),
+            "verifier must fail closed"
+        );
+        assert_eq!(verifier.disallowed_tools, strings(&["Edit", "Write"]));
+        assert!(verifier.publishes.contains(&"slice.passed".to_string()));
+        assert!(verifier.publishes.contains(&"review.passed".to_string()));
+        assert!(verifier.publishes.contains(&"LOOP_COMPLETE".to_string()));
     }
 }
