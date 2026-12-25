@@ -6,7 +6,7 @@
   },
   {
     "name": "code-assist",
-    "description": "Default implementation workflow with TDD and adversarial validation",
+    "description": "Lean two-hat implementation workflow with independent read-only review",
     "category": "development"
   },
   {

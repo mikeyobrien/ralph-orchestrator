@@ -31,7 +31,7 @@ const PRESETS: &[EmbeddedPreset] = &[
     },
     EmbeddedPreset {
         name: "code-assist",
-        description: "Default implementation workflow with TDD and adversarial validation",
+        description: "Lean two-hat implementation workflow with independent read-only review",
         content: include_str!("../presets/code-assist.yml"),
         public: true,
     },
@@ -392,129 +392,120 @@ mod tests {
     }
 
     #[test]
-    fn test_code_assist_uses_canonical_artifact_layout_and_builder_workflow() {
+    fn test_code_assist_uses_lean_two_hat_fail_closed_workflow() {
         let preset = get_preset("code-assist").expect("code-assist should exist");
+        assert!(
+            !preset.content.contains("/home/"),
+            "code-assist preset must not embed personal machine paths"
+        );
+
         let config =
             RalphConfig::parse_yaml(preset.content).expect("embedded preset YAML should parse");
+        config
+            .validate()
+            .expect("code-assist preset should pass validation");
 
         assert_eq!(config.core.specs_dir, ".ralph/specs/");
+        assert!(!config.core.scratchpad.enabled);
+        assert!(
+            config
+                .core
+                .guardrails
+                .iter()
+                .any(|g| g.contains("over-deliberating"))
+        );
         assert_eq!(
             config.event_loop.required_events,
             strings(&["review.passed"])
         );
-
-        let planner = config
-            .hats
-            .get("planner")
-            .expect("planner hat should exist");
-        assert_eq!(planner.triggers, strings(&["build.start", "plan.revise"]));
         assert_eq!(
-            planner.publishes,
-            strings(&["tasks.ready", "review.passed"])
+            config.event_loop.starting_event.as_deref(),
+            Some("build.start")
         );
-        assert!(planner.instructions.contains("--blocked-by"));
-        assert!(planner.instructions.contains(".ralph/specs/{task_name}/"));
-        assert!(planner.instructions.contains("ralph tools task ensure"));
-        assert!(
-            planner
-                .instructions
-                .contains("`code-assist:{task_name}:step-NN:{slug}`")
-        );
-        assert!(planner.instructions.contains("`task_id`"));
-        assert!(planner.instructions.contains("`task_key`"));
-        assert!(planner.instructions.contains("context.md"));
-        assert!(planner.instructions.contains("plan.md"));
-        assert!(planner.instructions.contains("progress.md"));
-        assert!(!planner.instructions.contains("rough-idea.md"));
-        assert!(planner.instructions.contains("`## Verification Notes`"));
-        assert!(planner.instructions.contains("`## Completed Tasks`"));
+        assert_eq!(config.event_loop.completion_promise, "LOOP_COMPLETE");
+        assert_eq!(config.event_loop.max_iterations, 12);
+        assert_eq!(config.event_loop.max_runtime_seconds, 1800);
+        assert_eq!(config.cli.backend, "claude");
+        assert_eq!(config.hats.len(), 2);
+        assert!(!config.hats.contains_key("planner"));
+        assert!(!config.hats.contains_key("critic"));
+        assert!(!config.hats.contains_key("finalizer"));
 
         let builder = config
             .hats
             .get("builder")
             .expect("builder hat should exist");
-        assert!(builder.instructions.contains("CODEASSIST.md"));
-        assert!(
-            builder
-                .instructions
-                .contains("ralph tools task show <task_id> --format json")
-        );
-        assert!(
-            builder
-                .instructions
-                .contains("ralph tools task start <task_id>")
-        );
         assert_eq!(
-            builder.publishes,
-            strings(&["review.ready", "build.blocked", "plan.revise"])
+            builder.triggers,
+            strings(&["build.start", "review.blocked", "review.rejected"])
         );
+        assert_eq!(builder.publishes, strings(&["review.ready"]));
+        assert_eq!(builder.default_publishes.as_deref(), Some("review.ready"));
+        assert_eq!(builder.max_activations, Some(3));
+        assert_eq!(builder.timeout, Some(240));
+        assert_eq!(builder.scratchpad.as_ref().map(|s| s.enabled), Some(false));
 
-        let critic = config.hats.get("critic").expect("critic hat should exist");
-        assert_eq!(
-            critic.publishes,
-            strings(&[
-                "review.rejected",
-                "tasks.ready",
-                "plan.revise",
-                "review.passed"
-            ])
-        );
-        assert!(
-            critic
-                .instructions
-                .contains("ralph tools task close <task_id>")
-        );
-        assert!(critic.instructions.contains("ralph tools task ready"));
-        // Minor findings are tracked as follow-ups instead of triggering another round.
-        assert!(critic.instructions.contains("## Follow-ups"));
-
-        let finalizer = config
+        let reviewer = config
             .hats
-            .get("finalizer")
-            .expect("finalizer hat should exist");
+            .get("reviewer")
+            .expect("reviewer hat should exist");
+        assert_eq!(reviewer.triggers, strings(&["review.ready"]));
         assert_eq!(
-            finalizer.publishes,
-            strings(&["finalization.failed", "LOOP_COMPLETE"])
+            reviewer.publishes,
+            strings(&["review.rejected", "review.passed", "LOOP_COMPLETE"])
         );
-        // Hats only see their own instructions, so the Finalizer needs the
-        // shared docs path spelled out to find context.md / plan.md / progress.md.
-        assert!(finalizer.instructions.contains(".ralph/specs/{task_name}/"));
-        assert!(!finalizer.instructions.contains("task.complete"));
-        // Missing work found at the final gate becomes a task the Builder can pick up.
+        assert_eq!(
+            reviewer.default_publishes.as_deref(),
+            Some("review.rejected"),
+            "reviewer must fail closed on non-emitting or aborted runs"
+        );
+        assert_eq!(reviewer.max_activations, Some(2));
+        assert_eq!(reviewer.timeout, Some(120));
+        assert_eq!(reviewer.scratchpad.as_ref().map(|s| s.enabled), Some(false));
+        assert_eq!(reviewer.disallowed_tools, strings(&["Edit", "Write"]));
         assert!(
-            finalizer
+            reviewer
                 .instructions
-                .contains("`code-assist:{task_name}:fix-NN:{slug}`")
+                .contains("never repeat long digit/character literals")
         );
     }
 
     #[test]
-    fn test_code_assist_multimodel_matches_code_assist_events_with_per_hat_backends() {
+    fn test_code_assist_multimodel_uses_four_hat_workflow_with_per_hat_backends() {
         use ralph_core::{EffortLevel, HatBackend};
-        let base = RalphConfig::parse_yaml(get_preset("code-assist").unwrap().content).unwrap();
         let multi =
             RalphConfig::parse_yaml(get_preset("code-assist-multimodel").unwrap().content).unwrap();
 
         assert_eq!(
             multi.event_loop.required_events,
-            base.event_loop.required_events
+            strings(&["review.passed"])
         );
         assert_eq!(
-            multi.event_loop.starting_event,
-            base.event_loop.starting_event
+            multi.event_loop.starting_event.as_deref(),
+            Some("build.start")
         );
-        for (id, hat) in &base.hats {
-            let m = multi
-                .hats
-                .get(id)
-                .expect("multimodel keeps every code-assist hat");
-            assert_eq!(m.triggers, hat.triggers, "{id} triggers");
-            assert_eq!(m.publishes, hat.publishes, "{id} publishes");
-            assert_eq!(
-                m.default_publishes, hat.default_publishes,
-                "{id} default_publishes"
-            );
-        }
+        assert_eq!(multi.hats.len(), 4);
+        assert_eq!(
+            multi.hats["planner"].triggers,
+            strings(&["build.start", "plan.revise"])
+        );
+        assert_eq!(
+            multi.hats["builder"].triggers,
+            strings(&["tasks.ready", "review.rejected", "finalization.failed"])
+        );
+        assert_eq!(multi.hats["critic"].triggers, strings(&["review.ready"]));
+        assert_eq!(
+            multi.hats["critic"].default_publishes.as_deref(),
+            Some("review.rejected")
+        );
+        assert_eq!(
+            multi.hats["finalizer"].triggers,
+            strings(&["review.passed"])
+        );
+        assert_eq!(
+            multi.hats["finalizer"].default_publishes.as_deref(),
+            Some("finalization.failed")
+        );
 
         // Each hat pins the claude backend and names its model with `model:`,
         // and that model is what reaches the hat's command line.
