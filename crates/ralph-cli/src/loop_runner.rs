@@ -1456,54 +1456,56 @@ pub(crate) async fn run_loop_impl(
             warn!(error = %e, "Failed to check planning session responses");
         }
 
-        let should_dispatch_plan_created_hooks = event_loop
-            .has_pending_plan_events_in_jsonl()
-            .inspect_err(|e| {
-                warn!(
-                    error = %e,
-                    "Failed to inspect unread JSONL events for semantic plan.* topics"
-                )
-            })
-            .unwrap_or(false);
+        if !hat_timed_out {
+            let should_dispatch_plan_created_hooks = event_loop
+                .has_pending_plan_events_in_jsonl()
+                .inspect_err(|e| {
+                    warn!(
+                        error = %e,
+                        "Failed to inspect unread JSONL events for semantic plan.* topics"
+                    )
+                })
+                .unwrap_or(false);
 
-        if should_dispatch_plan_created_hooks
-            && let Some(reason) = hooks
-                .dispatch(
-                    &event_loop,
-                    HookPhaseEvent::PrePlanCreated,
-                    event_loop.state().iteration,
-                    selected_hat_context(display_hat.as_str()),
-                )
-                .await?
-        {
-            break 'run (reason, ExitMode::Normal);
-        }
+            if should_dispatch_plan_created_hooks
+                && let Some(reason) = hooks
+                    .dispatch(
+                        &event_loop,
+                        HookPhaseEvent::PrePlanCreated,
+                        event_loop.state().iteration,
+                        selected_hat_context(display_hat.as_str()),
+                    )
+                    .await?
+            {
+                break 'run (reason, ExitMode::Normal);
+            }
 
-        let pending_human_interact_context = event_loop
-            .pending_human_interact_context_in_jsonl()
-            .inspect_err(|e| {
-                warn!(
-                    error = %e,
-                    "Failed to inspect unread JSONL events for human.interact boundary"
-                )
-            })
-            .ok()
-            .flatten();
+            let pending_human_interact_context = event_loop
+                .pending_human_interact_context_in_jsonl()
+                .inspect_err(|e| {
+                    warn!(
+                        error = %e,
+                        "Failed to inspect unread JSONL events for human.interact boundary"
+                    )
+                })
+                .ok()
+                .flatten();
 
-        if let Some(human_interact_context) = pending_human_interact_context
-            && let Some(reason) = hooks
-                .dispatch(
-                    &event_loop,
-                    HookPhaseEvent::PreHumanInteract,
-                    event_loop.state().iteration,
-                    HookPayloadContextInput {
-                        human_interact: Some(human_interact_context),
-                        ..selected_hat_context(display_hat.as_str())
-                    },
-                )
-                .await?
-        {
-            break 'run (reason, ExitMode::Normal);
+            if let Some(human_interact_context) = pending_human_interact_context
+                && let Some(reason) = hooks
+                    .dispatch(
+                        &event_loop,
+                        HookPhaseEvent::PreHumanInteract,
+                        event_loop.state().iteration,
+                        HookPayloadContextInput {
+                            human_interact: Some(human_interact_context),
+                            ..selected_hat_context(display_hat.as_str())
+                        },
+                    )
+                    .await?
+            {
+                break 'run (reason, ExitMode::Normal);
+            }
         }
 
         // Read events from JSONL, partitioning wave events from regular events.

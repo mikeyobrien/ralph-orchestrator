@@ -646,25 +646,43 @@ impl agent_client_protocol::Client for RalphAcpClient {
     }
 }
 
-/// Drop guard that terminates the ACP child process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcpChildState {
+    Pending,
+    Spawned(u32),
+    Cancelled,
+}
+
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        let pgid = nix::unistd::Pid::from_raw(-(pid as i32));
+        let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGKILL);
+    }
+
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// Drop guard that cancels or terminates the ACP child process.
 ///
 /// When the `execute` future is cancelled (e.g., by `tokio::select!` on
-/// interrupt), destructors still run. This ensures the child process tree
-/// is cleaned up even if the normal cleanup code is never reached.
-/// Sends SIGTERM first for graceful shutdown, then SIGKILL.
-struct ChildKillGuard(Arc<Mutex<Option<u32>>>);
+/// interrupt or `tokio::time::timeout`), destructors still run. Transitioning
+/// `Pending -> Cancelled` prevents a late `spawn_blocking` task from running a
+/// spawned ACP backend; transitioning `Spawned(pid) -> Cancelled` sends
+/// SIGKILL to the entire process group (including grandchildren such as MCP
+/// servers).
+struct ChildKillGuard(Arc<Mutex<AcpChildState>>);
 
 impl Drop for ChildKillGuard {
     fn drop(&mut self) {
-        if let Ok(guard) = self.0.lock()
-            && let Some(pid) = *guard
-        {
-            // Kill the entire process group (negative PID) so grandchildren
-            // (e.g. MCP servers) are also terminated — not just the direct child.
-            let pgid = nix::unistd::Pid::from_raw(-(pid as i32));
-            let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGTERM);
-            std::thread::sleep(Duration::from_millis(100));
-            let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGKILL);
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *guard;
+        *guard = AcpChildState::Cancelled;
+        drop(guard);
+
+        if let AcpChildState::Spawned(pid) = prev {
+            kill_process_group(pid);
         }
     }
 }
@@ -712,11 +730,12 @@ impl AcpExecutor {
         let workspace_root = self.workspace_root.clone();
         let prompt_owned = prompt.to_string();
 
-        // Shared child PID for cleanup. Wrapped in a drop guard so the child
-        // is killed even when this future is cancelled by tokio::select!.
-        let child_pid = Arc::new(Mutex::new(None::<u32>));
-        let child_pid_inner = Arc::clone(&child_pid);
-        let _kill_guard = ChildKillGuard(Arc::clone(&child_pid));
+        // Shared child lifecycle state for cancellation and cleanup. Wrapped in
+        // a drop guard so the child is cancelled before spawn or killed if
+        // already spawned when this future is cancelled.
+        let child_state = Arc::new(Mutex::new(AcpChildState::Pending));
+        let child_state_inner = Arc::clone(&child_state);
+        let _kill_guard = ChildKillGuard(Arc::clone(&child_state));
 
         // Run ACP lifecycle on a blocking thread with its own runtime
         // (ClientSideConnection / Client trait is !Send)
@@ -728,7 +747,7 @@ impl AcpExecutor {
             let local = tokio::task::LocalSet::new();
             local.block_on(
                 &rt,
-                run_acp_lifecycle(backend, workspace_root, prompt_owned, tx, child_pid_inner),
+                run_acp_lifecycle(backend, workspace_root, prompt_owned, tx, child_state_inner),
             );
         });
 
@@ -762,11 +781,17 @@ impl AcpExecutor {
         }
 
         // Ensure the entire process tree is killed even if the blocking task is still running.
-        if let Ok(guard) = child_pid.lock()
-            && let Some(pid) = *guard
-        {
-            let pgid = nix::unistd::Pid::from_raw(-(pid as i32));
-            let _ = nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGKILL);
+        let pid_to_kill = {
+            let mut guard = child_state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = *guard;
+            *guard = AcpChildState::Cancelled;
+            match prev {
+                AcpChildState::Spawned(pid) => Some(pid),
+                AcpChildState::Pending | AcpChildState::Cancelled => None,
+            }
+        };
+        if let Some(pid) = pid_to_kill {
+            kill_process_group(pid);
         }
 
         // Wait for the blocking task to finish so it doesn't leak.
@@ -819,16 +844,47 @@ impl AcpExecutor {
     }
 }
 
+/// Records `child`'s PID in `child_state`, or kills and reaps its entire
+/// process group immediately if cancellation won the race during `cmd.spawn()`.
+/// Returns `true` if the child was registered and lifecycle may proceed.
+async fn register_or_kill_spawned_child(
+    child: &mut tokio::process::Child,
+    child_state: &Arc<Mutex<AcpChildState>>,
+) -> bool {
+    let pid = child.id();
+    let cancelled_during_spawn = {
+        let mut guard = child_state.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == AcpChildState::Cancelled {
+            true
+        } else {
+            if let Some(pid) = pid {
+                *guard = AcpChildState::Spawned(pid);
+            }
+            false
+        }
+    };
+    if cancelled_during_spawn {
+        if let Some(pid) = pid {
+            kill_process_group(pid);
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        debug!("ACP execution cancelled during spawn; child group killed");
+        return false;
+    }
+    true
+}
+
 /// Runs the full ACP lifecycle on a LocalSet (single-threaded).
 async fn run_acp_lifecycle(
     backend: CliBackend,
     workspace_root: PathBuf,
     prompt: String,
     tx: mpsc::UnboundedSender<AcpEvent>,
-    child_pid: Arc<Mutex<Option<u32>>>,
+    child_state: Arc<Mutex<AcpChildState>>,
 ) {
     if let Err(e) =
-        run_acp_lifecycle_inner(&backend, &workspace_root, &prompt, &tx, &child_pid).await
+        run_acp_lifecycle_inner(&backend, &workspace_root, &prompt, &tx, &child_state).await
     {
         let _ = tx.send(AcpEvent::Failed(e.to_string()));
     }
@@ -839,8 +895,17 @@ async fn run_acp_lifecycle_inner(
     workspace_root: &PathBuf,
     prompt: &str,
     tx: &mpsc::UnboundedSender<AcpEvent>,
-    child_pid: &Arc<Mutex<Option<u32>>>,
+    child_state: &Arc<Mutex<AcpChildState>>,
 ) -> Result<()> {
+    // Bail before spawning if the caller already timed out or cancelled.
+    {
+        let guard = child_state.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == AcpChildState::Cancelled {
+            debug!("ACP execution cancelled before spawn");
+            return Ok(());
+        }
+    }
+
     // Spawn child process in its own process group so we can kill the
     // entire tree (including MCP servers) with a single group signal.
     let mut cmd = tokio::process::Command::new(&backend.command);
@@ -856,11 +921,10 @@ async fn run_acp_lifecycle_inner(
 
     let mut child = cmd.spawn().context("Failed to spawn ACP process")?;
 
-    // Record PID so the caller can kill the process if needed.
-    if let Some(pid) = child.id()
-        && let Ok(mut guard) = child_pid.lock()
-    {
-        *guard = Some(pid);
+    // Record PID so the caller can kill the process, or kill immediately if
+    // cancellation won the race while cmd.spawn() was running.
+    if !register_or_kill_spawned_child(&mut child, child_state).await {
+        return Ok(());
     }
 
     let child_stdin = child.stdin.take().context("No stdin")?;
@@ -2041,5 +2105,144 @@ mod tests {
                 assert_eq!(out.output, expected);
             })
             .await;
+    }
+
+    #[cfg(unix)]
+    async fn spawn_process_group_with_grandchild(
+        pid_file: &std::path::Path,
+    ) -> (tokio::process::Child, u32, u32) {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!(
+                "sleep 60 </dev/null >/dev/null 2>&1 & printf '%s:%s' \"$$\" \"$!\" > '{}'; wait",
+                pid_file.display()
+            ))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        let child = cmd.spawn().expect("spawn process group test child");
+
+        let mut pids = None;
+        for _ in 0..100 {
+            if let Ok(content) = std::fs::read_to_string(pid_file)
+                && let Some((parent, grand)) = content.split_once(':')
+                && let (Ok(parent), Ok(grand)) = (parent.parse::<u32>(), grand.parse::<u32>())
+            {
+                pids = Some((parent, grand));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (parent_pid, grandchild_pid) =
+            pids.expect("child should record parent and grandchild PIDs");
+        (child, parent_pid, grandchild_pid)
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: u32) -> bool {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid_exit(pid: u32) -> bool {
+        for _ in 0..100 {
+            if !pid_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        !pid_alive(pid)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_child_kill_guard_pending_to_cancelled_prevents_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("spawned.marker");
+        let backend = CliBackend {
+            command: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!("echo spawned > '{}'", marker.display()),
+            ],
+            prompt_mode: crate::cli_backend::PromptMode::Stdin,
+            prompt_flag: None,
+            output_format: crate::cli_backend::OutputFormat::Acp,
+            env_vars: vec![],
+        };
+
+        let child_state = Arc::new(Mutex::new(AcpChildState::Pending));
+        drop(ChildKillGuard(Arc::clone(&child_state)));
+        assert_eq!(*child_state.lock().unwrap(), AcpChildState::Cancelled);
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let workspace = dir.path().to_path_buf();
+        run_acp_lifecycle_inner(&backend, &workspace, "ignored", &tx, &child_state)
+            .await
+            .expect("pre-cancelled lifecycle should return cleanly");
+
+        assert!(
+            !marker.exists(),
+            "Pending -> Cancelled must prevent cmd.spawn() from running"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_child_kill_guard_race_during_spawn_kills_late_spawned_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pids.txt");
+        let (mut child, parent_pid, grandchild_pid) =
+            spawn_process_group_with_grandchild(&pid_file).await;
+
+        let child_state = Arc::new(Mutex::new(AcpChildState::Pending));
+        drop(ChildKillGuard(Arc::clone(&child_state)));
+        assert_eq!(*child_state.lock().unwrap(), AcpChildState::Cancelled);
+
+        let should_continue = register_or_kill_spawned_child(&mut child, &child_state).await;
+        assert!(
+            !should_continue,
+            "late-spawned child after Pending -> Cancelled must abort lifecycle"
+        );
+        assert_eq!(*child_state.lock().unwrap(), AcpChildState::Cancelled);
+        assert!(
+            wait_for_pid_exit(parent_pid).await,
+            "late-spawned parent PID {parent_pid} should be killed"
+        );
+        assert!(
+            wait_for_pid_exit(grandchild_pid).await,
+            "late-spawned grandchild PID {grandchild_pid} should be killed with zero orphan leak"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_child_kill_guard_spawned_to_cancelled_kills_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pids.txt");
+        let (mut child, parent_pid, grandchild_pid) =
+            spawn_process_group_with_grandchild(&pid_file).await;
+
+        let child_state = Arc::new(Mutex::new(AcpChildState::Pending));
+        let should_continue = register_or_kill_spawned_child(&mut child, &child_state).await;
+        assert!(should_continue);
+        assert_eq!(
+            *child_state.lock().unwrap(),
+            AcpChildState::Spawned(parent_pid)
+        );
+
+        drop(ChildKillGuard(Arc::clone(&child_state)));
+        assert_eq!(*child_state.lock().unwrap(), AcpChildState::Cancelled);
+        let _ = child.wait().await;
+        assert!(
+            wait_for_pid_exit(parent_pid).await,
+            "spawned parent PID {parent_pid} should be killed on guard drop"
+        );
+        assert!(
+            wait_for_pid_exit(grandchild_pid).await,
+            "spawned grandchild PID {grandchild_pid} should be killed on guard drop"
+        );
     }
 }

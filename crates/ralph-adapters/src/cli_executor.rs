@@ -233,23 +233,37 @@ impl CliExecutor {
                 (None, None) => (None, false),
             };
 
-            let effective_timeout = match deadline {
+            let (effective_timeout, timeout_is_post_event, timeout_is_wall) = match deadline {
                 Some(end) if end <= now => {
+                    warn!("Execution wall-clock timeout reached, sending SIGTERM");
                     timed_out = true;
                     terminated_status = Some(Self::terminate_child_and_wait(&mut child).await?);
                     break;
                 }
-                Some(end) => Some(effective_timeout.map_or(end - now, |d| d.min(end - now))),
-                None => effective_timeout,
+                Some(end) => {
+                    let wall_remaining = end - now;
+                    match effective_timeout {
+                        Some(d) if d < wall_remaining => (Some(d), timeout_is_post_event, false),
+                        _ => (Some(wall_remaining), false, true),
+                    }
+                }
+                None => (effective_timeout, timeout_is_post_event, false),
             };
             let next_event = match effective_timeout {
                 Some(duration) => match tokio::time::timeout(duration, event_rx.recv()).await {
                     Ok(event) => event,
                     Err(_) => {
-                        warn!(
-                            timeout_secs = duration.as_secs(),
-                            "Execution inactivity timeout reached, sending SIGTERM"
-                        );
+                        if timeout_is_wall {
+                            warn!(
+                                timeout_secs = duration.as_secs(),
+                                "Execution wall-clock timeout reached, sending SIGTERM"
+                            );
+                        } else {
+                            warn!(
+                                timeout_secs = duration.as_secs(),
+                                "Execution inactivity timeout reached, sending SIGTERM"
+                            );
+                        }
                         timed_out = true;
                         post_event_grace_expired = timeout_is_post_event;
                         terminated_status = Some(Self::terminate_child_and_wait(&mut child).await?);
@@ -839,6 +853,38 @@ mod tests {
         assert!(
             !result.post_event_grace_expired,
             "The shorter inactivity timeout must win over the post-event grace deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_wall_limit_wins_over_post_event_grace() {
+        let backend = test_backend(
+            "sh",
+            &["-c", "printf 'Event emitted: task.done\\n'; sleep 30"],
+            PromptMode::Stdin,
+            OutputFormat::Text,
+        );
+
+        let mut executor = CliExecutor::new(backend);
+        executor.set_wall_limit(Duration::from_secs(2));
+        let started = std::time::Instant::now();
+        let result = executor
+            .execute_capture_with_timeout("", Some(Duration::from_secs(30)))
+            .await
+            .unwrap();
+
+        assert!(
+            result.timed_out,
+            "Expected wall-clock limit to terminate the lingering post-event process"
+        );
+        assert!(
+            !result.post_event_grace_expired,
+            "Wall-clock expiry before post-event grace must not be classified as post_event_grace_expired"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "Wall-clock limit (2s) should fire before post-event grace (5s), elapsed={:?}",
+            started.elapsed()
         );
     }
 
