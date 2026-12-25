@@ -2013,40 +2013,63 @@ impl EventLoop {
     /// `default_publishes` would only be published to the bus (triggering downstream hats)
     /// but never detected by `check_completion_event`, causing an infinite loop.
     pub fn check_default_publishes(&mut self, hat_id: &HatId) {
-        if let Some(config) = self.registry.get_config(hat_id)
-            && let Some(default_topic) = &config.default_publishes
-        {
-            if default_topic.as_str() == self.config.event_loop.completion_promise {
-                warn!(
-                    hat = %hat_id.as_str(),
-                    topic = %default_topic,
-                    "default_publishes matches completion_promise — requiring explicit agent event"
-                );
-                let resume_event = Event::new(
-                    "task.resume",
-                    format!(
-                        "Recovery: hat `{}` produced no events, and its default_publishes is the completion promise `{}`. Ralph will not complete silently; emit explicit completion evidence or a valid non-terminal event.",
-                        hat_id.as_str(),
-                        default_topic
-                    ),
-                )
-                .with_target(hat_id.clone());
-                self.state.record_event(&resume_event);
-                self.bus.publish(resume_event);
-                return;
-            }
+        let Some(default_topic) = self
+            .registry
+            .get_config(hat_id)
+            .and_then(|config| config.default_publishes.clone())
+        else {
+            return;
+        };
 
-            let default_event = Event::new(default_topic.as_str(), "").with_source(hat_id.clone());
-
-            debug!(
+        if default_topic.as_str() == self.config.event_loop.completion_promise {
+            warn!(
                 hat = %hat_id.as_str(),
                 topic = %default_topic,
-                "No events written by hat, injecting default_publishes event"
+                "default_publishes matches completion_promise — requiring explicit agent event"
             );
-
-            self.state.record_event(&default_event);
-            self.bus.publish(default_event);
+            let resume_event = Event::new(
+                "task.resume",
+                format!(
+                    "Recovery: hat `{}` produced no events, and its default_publishes is the completion promise `{}`. Ralph will not complete silently; emit explicit completion evidence or a valid non-terminal event.",
+                    hat_id.as_str(),
+                    default_topic
+                ),
+            )
+            .with_target(hat_id.clone());
+            self.state.record_event(&resume_event);
+            self.bus.publish(resume_event);
+            return;
         }
+
+        let default_event = match self.gate_event(default_topic.as_str(), "") {
+            Some(blocked) => {
+                debug!(
+                    hat = %hat_id.as_str(),
+                    topic = %default_topic,
+                    blocked_topic = %blocked.topic,
+                    "default_publishes blocked by gate, injecting blocked event"
+                );
+                blocked
+            }
+            None => {
+                debug!(
+                    hat = %hat_id.as_str(),
+                    topic = %default_topic,
+                    "No events written by hat, injecting default_publishes event"
+                );
+                Event::new(default_topic.as_str(), "").with_source(hat_id.clone())
+            }
+        };
+
+        self.state.record_event(&default_event);
+        self.diagnostics.log_orchestration(
+            self.state.iteration,
+            "default_publishes",
+            crate::diagnostics::OrchestrationEvent::EventPublished {
+                topic: default_event.topic.to_string(),
+            },
+        );
+        self.bus.publish(default_event);
     }
 
     /// Returns a mutable reference to the event bus for direct event publishing.
