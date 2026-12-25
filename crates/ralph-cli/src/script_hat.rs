@@ -19,6 +19,12 @@ use std::time::{Duration, Instant};
 /// Backend label for script iterations in the TUI, RPC, and `iteration.summary`.
 pub(crate) const SCRIPT_BACKEND: &str = "script";
 
+/// Independent per-stream output capture cap for script hats.
+///
+/// Decoupled from `hooks.defaults.max_output_bytes` (8 KiB) so script hats
+/// retain full diagnostics even when `hooks.enabled` is false.
+pub(crate) const DEFAULT_SCRIPT_HAT_MAX_OUTPUT_BYTES: u64 = 65_536;
+
 /// Cap for `RALPH_TRIGGER_PAYLOAD`. The full payloads are in
 /// `RALPH_TRIGGER_EVENTS_FILE`; a single env string over 128 KiB fails spawn.
 pub(crate) const TRIGGER_PAYLOAD_ENV_MAX_BYTES: usize = 64 * 1024;
@@ -277,7 +283,7 @@ mod tests {
             workspace_root: workspace,
             events_file,
             timeout_secs: 5,
-            max_output_bytes: 64 * 1024,
+            max_output_bytes: DEFAULT_SCRIPT_HAT_MAX_OUTPUT_BYTES,
         }
     }
 

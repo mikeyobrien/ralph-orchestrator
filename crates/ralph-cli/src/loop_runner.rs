@@ -41,7 +41,10 @@ use crate::display::{
 };
 use crate::process_management;
 use crate::rpc_stdin::{GuidanceMessage, RpcDispatcher, run_stdin_reader, run_stdout_emitter};
-use crate::script_hat::{SCRIPT_BACKEND, ScriptHatReport, ScriptHatRequest, execute_script_hat};
+use crate::script_hat::{
+    DEFAULT_SCRIPT_HAT_MAX_OUTPUT_BYTES, SCRIPT_BACKEND, ScriptHatReport, ScriptHatRequest,
+    execute_script_hat,
+};
 use crate::web_robot_service::WebRobotService;
 use crate::{ColorMode, Verbosity};
 
@@ -1134,7 +1137,7 @@ pub(crate) async fn run_loop_impl(
                     workspace_root: &config.core.workspace_root,
                     events_file: &resolve_current_events_path(&ctx),
                     timeout_secs,
-                    max_output_bytes: config.hooks.defaults.max_output_bytes,
+                    max_output_bytes: DEFAULT_SCRIPT_HAT_MAX_OUTPUT_BYTES,
                 })
                 .await;
                 show_script_output(

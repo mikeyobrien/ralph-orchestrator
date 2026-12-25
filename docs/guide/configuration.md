@@ -550,7 +550,7 @@ detection.
 
 **Limits.**
 - The hat's `timeout` stops the command. If the hat sets none, the global backend's adapter timeout (`adapters.<backend>.timeout`, default 300) applies. The command runs in its own process group, so a timeout or Ctrl+C stops its children too.
-- Each output stream is captured up to `hooks.defaults.max_output_bytes` (8192 by default). Anything past that is dropped without blocking the command.
+- Each output stream is captured up to `65536` bytes (independent of `hooks.defaults.max_output_bytes`). Anything past that is dropped without blocking the command.
 - A child left running in the background (`sleep 60 &`) keeps the output pipes open, so the run lasts until that child exits or the timeout fires. Redirect a background child's output (`cmd >/dev/null 2>&1 &`), or don't leave one running.
 
 ## Fragments
