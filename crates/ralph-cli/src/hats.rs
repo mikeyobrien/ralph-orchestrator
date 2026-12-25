@@ -17,7 +17,7 @@ use ralph_adapters::{CliBackend, detect_backend_default};
 use ralph_core::{
     COORDINATOR_FRAGMENT_TARGET, HatConfig, HatRegistry, RalphConfig, truncate_with_ellipsis,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -52,11 +52,11 @@ pub enum HatsCommands {
     },
     /// Display hat topology graph
     Graph {
-        /// Output format (unicode, ascii, compact, mermaid)
+        /// Output format (unicode, ascii, compact, mermaid render locally; ai calls a model)
         #[arg(long, default_value = "unicode")]
         format: GraphFormat,
-        /// Backend for AI-generated diagrams (a catalogued backend id or `custom`;
-        /// run `ralph doctor` for the full list)
+        /// Backend for `--format ai` model-generated diagrams (a catalogued backend id
+        /// or `custom`; run `ralph doctor` for the full list). Ignored by local formats.
         #[arg(short = 'b', long = "backend")]
         backend: Option<String>,
     },
@@ -89,15 +89,17 @@ pub enum HatsCommands {
 
 #[derive(ValueEnum, Clone, Debug, Default)]
 pub enum GraphFormat {
-    /// Unicode box-drawing characters (┌─┐│└┘▶) - best appearance
+    /// Unicode box-drawing characters (┌─┐│└┘▶) - rendered locally, deterministic
     #[default]
     Unicode,
-    /// Pure ASCII characters (+--| chars) - maximum compatibility
+    /// Pure ASCII characters (+--| chars) - rendered locally, deterministic
     Ascii,
-    /// Compact single-glyph nodes - minimal output
+    /// Compact single-glyph nodes - rendered locally, deterministic
     Compact,
-    /// Raw Mermaid syntax - for external rendering tools
+    /// Raw Mermaid syntax - rendered locally, deterministic
     Mermaid,
+    /// AI-generated diagram - calls a model via the configured backend
+    Ai,
 }
 
 #[derive(ValueEnum, Clone, Debug, Default)]
@@ -934,8 +936,29 @@ fn graph_hats<W: Write>(
         GraphFormat::Compact => {
             write!(writer, "{}", generate_compact_graph(registry))?;
         }
-        GraphFormat::Unicode | GraphFormat::Ascii => {
-            // Generate diagram via AI backend
+        GraphFormat::Unicode => {
+            write!(
+                writer,
+                "{}",
+                generate_box_graph(
+                    registry,
+                    config.event_loop.starting_event.as_deref(),
+                    BoxStyle::Unicode,
+                )
+            )?;
+        }
+        GraphFormat::Ascii => {
+            write!(
+                writer,
+                "{}",
+                generate_box_graph(
+                    registry,
+                    config.event_loop.starting_event.as_deref(),
+                    BoxStyle::Ascii,
+                )
+            )?;
+        }
+        GraphFormat::Ai => {
             let rendered = render_hat_dag_via_ai(config, registry, backend_override)?;
             write!(writer, "{}", rendered)?;
         }
@@ -1157,6 +1180,302 @@ fn extract_diagram(response: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BoxStyle {
+    Unicode,
+    Ascii,
+}
+
+impl BoxStyle {
+    fn chars(self) -> BoxChars {
+        match self {
+            BoxStyle::Unicode => BoxChars {
+                tl: '┌',
+                tr: '┐',
+                bl: '└',
+                br: '┘',
+                h: '─',
+                v: '│',
+                tee: '┬',
+                down_arrow: '▼',
+                arrow: "→",
+                branch_mid: "├─",
+                branch_end: "└─",
+                pipe: "│ ",
+                cycle_tag: "↺ cycle",
+            },
+            BoxStyle::Ascii => BoxChars {
+                tl: '+',
+                tr: '+',
+                bl: '+',
+                br: '+',
+                h: '-',
+                v: '|',
+                tee: '+',
+                down_arrow: 'v',
+                arrow: "->",
+                branch_mid: "+-",
+                branch_end: "\\-",
+                pipe: "| ",
+                cycle_tag: "cycle",
+            },
+        }
+    }
+}
+
+struct BoxChars {
+    tl: char,
+    tr: char,
+    bl: char,
+    br: char,
+    h: char,
+    v: char,
+    tee: char,
+    down_arrow: char,
+    arrow: &'static str,
+    branch_mid: &'static str,
+    branch_end: &'static str,
+    pipe: &'static str,
+    cycle_tag: &'static str,
+}
+
+fn sorted_hats(registry: &HatRegistry) -> Vec<&ralph_proto::Hat> {
+    let mut hats: Vec<_> = registry.all().collect();
+    hats.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+    });
+    hats
+}
+
+fn sorted_topics(topics: &[ralph_proto::Topic]) -> Vec<&str> {
+    let mut list: Vec<&str> = topics.iter().map(|t| t.as_str()).collect();
+    list.sort_unstable();
+    list
+}
+
+fn format_box(lines: &[String], chars: &BoxChars) -> Vec<String> {
+    let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    let inner = width + 2;
+    let mut out = Vec::with_capacity(lines.len() + 2);
+    out.push(format!(
+        "{}{}{}",
+        chars.tl,
+        std::iter::repeat_n(chars.h, inner).collect::<String>(),
+        chars.tr
+    ));
+    for line in lines {
+        let pad = width - line.chars().count();
+        out.push(format!(
+            "{} {}{} {}",
+            chars.v,
+            line,
+            " ".repeat(pad),
+            chars.v
+        ));
+    }
+    out.push(format!(
+        "{}{}{}",
+        chars.bl,
+        std::iter::repeat_n(chars.h, inner).collect::<String>(),
+        chars.br
+    ));
+    out
+}
+
+/// Assign deterministic BFS layers to hats for DAG display, handling cycles
+/// and disconnected/sub-hat components without recursing infinitely.
+fn assign_hat_layers(hats: &[&ralph_proto::Hat], starting_event: &str) -> BTreeMap<usize, usize> {
+    use std::collections::VecDeque;
+
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); hats.len()];
+    for (src_idx, src) in hats.iter().enumerate() {
+        for pub_event in sorted_topics(&src.publishes) {
+            for (dst_idx, dst) in hats.iter().enumerate() {
+                if dst_idx == src_idx {
+                    continue;
+                }
+                if dst.subscriptions.iter().any(|s| s.as_str() == pub_event)
+                    && !adjacency[src_idx].contains(&dst_idx)
+                {
+                    adjacency[src_idx].push(dst_idx);
+                }
+            }
+        }
+    }
+
+    let mut has_incoming = vec![false; hats.len()];
+    for targets in &adjacency {
+        for &dst in targets {
+            has_incoming[dst] = true;
+        }
+    }
+
+    let mut layers: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+
+    // Seed from starting_event subscribers first, then roots with no incoming
+    // hat-to-hat edges, falling back to index 0 when the entire graph is cyclic.
+    for (idx, hat) in hats.iter().enumerate() {
+        if hat
+            .subscriptions
+            .iter()
+            .any(|s| s.as_str() == starting_event)
+        {
+            layers.insert(idx, 0);
+            queue.push_back(idx);
+        }
+    }
+    for (idx, &incoming) in has_incoming.iter().enumerate() {
+        if !incoming && !layers.contains_key(&idx) {
+            layers.insert(idx, 0);
+            queue.push_back(idx);
+        }
+    }
+    if queue.is_empty() && !hats.is_empty() {
+        layers.insert(0, 0);
+        queue.push_back(0);
+    }
+
+    loop {
+        while let Some(src_idx) = queue.pop_front() {
+            let next_layer = layers[&src_idx] + 1;
+            for &dst_idx in &adjacency[src_idx] {
+                if let std::collections::btree_map::Entry::Vacant(entry) = layers.entry(dst_idx) {
+                    entry.insert(next_layer);
+                    queue.push_back(dst_idx);
+                }
+            }
+        }
+        // Handle disconnected cyclic components deterministically.
+        if let Some(unvisited) = (0..hats.len()).find(|i| !layers.contains_key(i)) {
+            layers.insert(unvisited, 0);
+            queue.push_back(unvisited);
+        } else {
+            break;
+        }
+    }
+
+    layers
+}
+
+fn generate_box_graph(
+    registry: &HatRegistry,
+    starting_event: Option<&str>,
+    style: BoxStyle,
+) -> String {
+    if registry.is_empty() {
+        return "No hats configured.\n".to_string();
+    }
+
+    let start_label = starting_event
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("task.start");
+    let chars = style.chars();
+    let hats = sorted_hats(registry);
+    let layers = assign_hat_layers(&hats, start_label);
+
+    let mut out = String::new();
+    for line in format_box(&[start_label.to_string()], &chars) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str(&format!("     {}\n", chars.v));
+    out.push_str(&format!("     {}\n", chars.down_arrow));
+    for line in format_box(&["Ralph".to_string()], &chars) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str(&format!("     {}\n", chars.tee));
+
+    let mut by_layer: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (idx, &layer) in &layers {
+        by_layer.entry(layer).or_default().push(*idx);
+    }
+
+    let total_layers = by_layer.len();
+    for (pos, (layer_idx, indices)) in by_layer.iter().enumerate() {
+        let is_last_layer = pos + 1 == total_layers;
+        let label = format!("Layer {}", layer_idx + 1);
+        let branch = if is_last_layer {
+            chars.branch_end
+        } else {
+            chars.branch_mid
+        };
+        let cont = if is_last_layer { "  " } else { chars.pipe };
+        out.push_str(&format!("     {branch} {label}\n"));
+        for &idx in indices {
+            let hat = hats[idx];
+            let subs = sorted_topics(&hat.subscriptions);
+            let pubs = sorted_topics(&hat.publishes);
+            let mut box_lines = vec![hat.name.clone()];
+            box_lines.push(format!(
+                "in:  {}",
+                if subs.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    subs.join(", ")
+                }
+            ));
+            box_lines.push(format!(
+                "out: {}",
+                if pubs.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    pubs.join(", ")
+                }
+            ));
+            for bline in format_box(&box_lines, &chars) {
+                out.push_str(&format!("     {cont}  {bline}\n"));
+            }
+        }
+    }
+
+    // Collect deterministic hat-to-hat edges (marking cycle/back-edges).
+    let mut edges: Vec<String> = Vec::new();
+    for (src_idx, src) in hats.iter().enumerate() {
+        let src_layer = layers[&src_idx];
+        for pub_event in sorted_topics(&src.publishes) {
+            for (dst_idx, dst) in hats.iter().enumerate() {
+                if dst_idx == src_idx {
+                    if dst.subscriptions.iter().any(|s| s.as_str() == pub_event) {
+                        edges.push(format!(
+                            "  {} {} {} [{}] ({})",
+                            src.name, chars.arrow, dst.name, pub_event, chars.cycle_tag
+                        ));
+                    }
+                    continue;
+                }
+                if dst.subscriptions.iter().any(|s| s.as_str() == pub_event) {
+                    let dst_layer = layers[&dst_idx];
+                    if dst_layer <= src_layer {
+                        edges.push(format!(
+                            "  {} {} {} [{}] ({})",
+                            src.name, chars.arrow, dst.name, pub_event, chars.cycle_tag
+                        ));
+                    } else {
+                        edges.push(format!(
+                            "  {} {} {} [{}]",
+                            src.name, chars.arrow, dst.name, pub_event
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if !edges.is_empty() {
+        out.push_str("\nFlows:\n");
+        for edge in edges {
+            out.push_str(&edge);
+            out.push('\n');
+        }
+    }
+
+    out
+}
+
 fn generate_compact_graph(registry: &HatRegistry) -> String {
     if registry.is_empty() {
         return "No hats configured.\n".to_string();
@@ -1166,19 +1485,18 @@ fn generate_compact_graph(registry: &HatRegistry) -> String {
     output.push_str("Graph:\n");
     output.push_str("  task.start -> Ralph\n");
 
-    // Sort hats for deterministic output
-    let mut hats: Vec<_> = registry.all().collect();
-    hats.sort_by(|a, b| a.name.cmp(&b.name));
+    // Sort hats and topics for deterministic output
+    let hats = sorted_hats(registry);
 
     for hat in &hats {
         output.push_str(&format!("  Ralph -> {}\n", hat.name));
 
-        for publish in &hat.publishes {
-            output.push_str(&format!("    {} => {}\n", hat.name, publish.as_str()));
+        for publish in sorted_topics(&hat.publishes) {
+            output.push_str(&format!("    {} => {}\n", hat.name, publish));
         }
 
-        for subscription in &hat.subscriptions {
-            output.push_str(&format!("    {} <= {}\n", hat.name, subscription.as_str()));
+        for subscription in sorted_topics(&hat.subscriptions) {
+            output.push_str(&format!("    {} <= {}\n", hat.name, subscription));
         }
     }
 
@@ -1195,55 +1513,39 @@ fn generate_mermaid_string(registry: &HatRegistry) -> String {
     output.push_str("flowchart LR\n");
     output.push_str("    Start[task.start] --> Ralph\n");
 
-    // Reconstruct Ralph's publishes (what hats subscribe to)
-    let mut ralph_publishes: HashSet<String> = HashSet::new();
-    for hat in registry.all() {
-        for sub in &hat.subscriptions {
-            ralph_publishes.insert(sub.as_str().to_string());
-        }
-    }
+    let hats = sorted_hats(registry);
 
     // Ralph -> Hats
-    for hat in registry.all() {
+    for hat in &hats {
         let node_id = sanitize_id(&hat.name);
-        for sub in &hat.subscriptions {
-            output.push_str(&format!("    Ralph -->|{}| {}\n", sub.as_str(), node_id));
+        for sub in sorted_topics(&hat.subscriptions) {
+            output.push_str(&format!("    Ralph -->|{}| {}\n", sub, node_id));
         }
     }
 
     // Hats -> Ralph
-    for hat in registry.all() {
+    for hat in &hats {
         let node_id = sanitize_id(&hat.name);
-        for pub_event in &hat.publishes {
-            output.push_str(&format!(
-                "    {} -->|{}| Ralph\n",
-                node_id,
-                pub_event.as_str()
-            ));
+        for pub_event in sorted_topics(&hat.publishes) {
+            output.push_str(&format!("    {} -->|{}| Ralph\n", node_id, pub_event));
         }
     }
 
     // Hat -> Hat (direct flow visualization)
     // Even though everything goes through Ralph, it's useful to see A -> B
-    for source in registry.all() {
+    for source in &hats {
         let source_id = sanitize_id(&source.name);
-        for pub_event in &source.publishes {
+        for pub_event in sorted_topics(&source.publishes) {
             // Find hats that subscribe to this
-            for target in registry.all() {
+            for target in &hats {
                 if target.id == source.id {
                     continue;
                 }
-                if target
-                    .subscriptions
-                    .iter()
-                    .any(|s| s.as_str() == pub_event.as_str())
-                {
+                if target.subscriptions.iter().any(|s| s.as_str() == pub_event) {
                     let target_id = sanitize_id(&target.name);
                     output.push_str(&format!(
                         "    {} -.->|{}| {}\n",
-                        source_id,
-                        pub_event.as_str(),
-                        target_id
+                        source_id, pub_event, target_id
                     ));
                 }
             }
@@ -1393,35 +1695,170 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires live AI backend"]
     fn test_graph_hats_ascii() {
         let mut registry = HatRegistry::new();
         registry.register(mock_hat("Builder", &["build.task"], &["build.done"]));
 
-        let config = RalphConfig::default();
+        let mut config = RalphConfig::default();
+        config.cli.backend = "nonexistent-backend-must-not-spawn".to_string();
         let mut buf = Vec::new();
 
         graph_hats(&mut buf, &config, &registry, GraphFormat::Ascii, None).unwrap();
         let output = String::from_utf8(buf).unwrap();
 
-        // AI-generated output should contain the node names
-        assert!(output.contains("Builder") || output.contains("Ralph"));
+        assert!(
+            output.is_ascii(),
+            "ascii format must emit pure ASCII: {output}"
+        );
+        assert!(output.contains("Ralph"));
+        assert!(output.contains("Builder"));
+        assert!(output.contains("build.task"));
+        assert!(output.contains("build.done"));
+        assert!(output.contains('+') && output.contains('|'));
     }
 
     #[test]
-    #[ignore = "requires live AI backend"]
     fn test_graph_hats_unicode() {
         let mut registry = HatRegistry::new();
         registry.register(mock_hat("Coder", &["code.task"], &["code.done"]));
 
-        let config = RalphConfig::default();
+        let mut config = RalphConfig::default();
+        config.cli.backend = "nonexistent-backend-must-not-spawn".to_string();
         let mut buf = Vec::new();
 
         graph_hats(&mut buf, &config, &registry, GraphFormat::Unicode, None).unwrap();
         let output = String::from_utf8(buf).unwrap();
 
-        // AI-generated output should contain node names
-        assert!(output.contains("Coder") || output.contains("Ralph"));
+        assert!(output.contains("Ralph"));
+        assert!(output.contains("Coder"));
+        assert!(output.contains("code.task"));
+        assert!(output.contains("code.done"));
+        assert!(output.contains('┌') && output.contains('│') && output.contains('└'));
+    }
+
+    #[test]
+    fn test_graph_hats_builtin_formats_are_offline_and_deterministic() {
+        let mut registry = HatRegistry::new();
+        registry.register(mock_hat("Planner", &["task.start"], &["plan.ready"]));
+        registry.register(mock_hat(
+            "Builder",
+            &["plan.ready", "review.changes"],
+            &["build.done"],
+        ));
+        registry.register(mock_hat(
+            "Reviewer",
+            &["build.done"],
+            &["review.changes", "review.approved"],
+        ));
+        registry.register(mock_hat("Auditor", &["audit.manual"], &["audit.done"]));
+
+        let mut config = RalphConfig::default();
+        config.cli.backend = "nonexistent-backend-must-not-spawn".to_string();
+
+        for format in [
+            GraphFormat::Unicode,
+            GraphFormat::Ascii,
+            GraphFormat::Compact,
+            GraphFormat::Mermaid,
+        ] {
+            let mut first = Vec::new();
+            let mut second = Vec::new();
+            graph_hats(
+                &mut first,
+                &config,
+                &registry,
+                format.clone(),
+                Some("nonexistent-backend-must-not-spawn"),
+            )
+            .unwrap();
+            graph_hats(
+                &mut second,
+                &config,
+                &registry,
+                format.clone(),
+                Some("nonexistent-backend-must-not-spawn"),
+            )
+            .unwrap();
+            assert_eq!(
+                first, second,
+                "{format:?} must be byte-identical across runs"
+            );
+            let text = String::from_utf8(first).unwrap();
+            for name in ["Ralph", "Planner", "Builder", "Reviewer", "Auditor"] {
+                assert!(
+                    text.contains(name),
+                    "{format:?} missing node {name}:\n{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_graph_hats_help_documents_local_vs_ai_formats() {
+        use clap::CommandFactory;
+        let mut cmd = crate::Cli::command();
+        let hats_cmd = cmd.find_subcommand_mut("hats").unwrap();
+        let graph_cmd = hats_cmd.find_subcommand_mut("graph").unwrap();
+        let mut help_buf = Vec::new();
+        graph_cmd.write_long_help(&mut help_buf).unwrap();
+        let help = String::from_utf8(help_buf).unwrap();
+        assert!(help.contains("unicode"));
+        assert!(help.contains("ascii"));
+        assert!(help.contains("compact"));
+        assert!(help.contains("mermaid"));
+        assert!(
+            help.contains("local"),
+            "help must indicate local rendering:\n{help}"
+        );
+        assert!(
+            help.contains("ai") && help.to_lowercase().contains("model"),
+            "help must indicate explicit ai format calls a model:\n{help}"
+        );
+    }
+
+    #[test]
+    fn test_graph_hats_handles_empty_and_cycles_and_back_edges() {
+        let empty = HatRegistry::new();
+        let mut config = RalphConfig::default();
+        config.cli.backend = "nonexistent-backend-must-not-spawn".to_string();
+        for format in [
+            GraphFormat::Unicode,
+            GraphFormat::Ascii,
+            GraphFormat::Compact,
+        ] {
+            let mut buf = Vec::new();
+            graph_hats(&mut buf, &config, &empty, format, None).unwrap();
+            assert_eq!(String::from_utf8(buf).unwrap(), "No hats configured.\n");
+        }
+
+        let mut cyclic = HatRegistry::new();
+        cyclic.register(mock_hat(
+            "Builder",
+            &["review.reject", "plan.ready"],
+            &["build.done"],
+        ));
+        cyclic.register(mock_hat("Planner", &["build.start"], &["plan.ready"]));
+        cyclic.register(mock_hat("Reviewer", &["build.done"], &["review.reject"]));
+        config.event_loop.starting_event = Some("build.start".to_string());
+        let mut buf = Vec::new();
+        graph_hats(&mut buf, &config, &cyclic, GraphFormat::Ascii, None).unwrap();
+        let ascii = String::from_utf8(buf).unwrap();
+        assert!(ascii.is_ascii());
+        assert!(ascii.contains("build.start"));
+        assert!(ascii.contains("Builder"));
+        assert!(ascii.contains("Planner"));
+        assert!(ascii.contains("Reviewer"));
+        assert!(ascii.contains("build.done"));
+        assert!(ascii.contains("review.reject"));
+        assert!(ascii.contains("->"));
+        assert!(ascii.contains("(cycle)"));
+        let layer1_pos = ascii.find("Layer 1").unwrap();
+        let layer2_pos = ascii.find("Layer 2").unwrap();
+        let planner_pos = ascii.find("| Planner").unwrap();
+        assert!(
+            planner_pos > layer1_pos && planner_pos < layer2_pos,
+            "starting_event subscriber Planner must appear in Layer 1:\n{ascii}"
+        );
     }
 
     #[test]
