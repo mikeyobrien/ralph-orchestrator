@@ -2395,8 +2395,9 @@ pub struct HatConfig {
 
     /// Execution timeout in seconds for this hat.
     ///
-    /// For wave workers, this controls how long each parallel worker can run.
-    /// Defaults to the adapter-level timeout (typically 300s) if not set.
+    /// Bounds wall-clock execution time for both sequential hat activations
+    /// and individual wave workers. Defaults to the adapter-level timeout
+    /// (typically 300s) if not set.
     #[serde(default)]
     pub timeout: Option<u32>,
 

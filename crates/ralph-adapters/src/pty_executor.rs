@@ -91,6 +91,8 @@ pub enum TerminationType {
     Natural,
     /// Terminated due to idle timeout.
     IdleTimeout,
+    /// Terminated due to wall-clock execution timeout.
+    WallTimeout,
     /// Terminated by user (double Ctrl+C).
     UserInterrupt,
     /// Force killed by user (Ctrl+\).
@@ -234,12 +236,27 @@ impl PtyExecutor {
         self.deadline = Some(Instant::now() + limit);
     }
 
+    /// Clear any previously configured wall-clock deadline.
+    pub fn clear_wall_limit(&mut self) {
+        self.deadline = None;
+    }
+
+    /// Returns the soonest timeout duration and whether it is the wall-clock limit.
+    fn next_timeout(&self, idle: Option<Duration>, activity: Instant) -> Option<(Duration, bool)> {
+        let now = Instant::now();
+        match (idle.map(|d| activity + d), self.deadline) {
+            (Some(idle_at), Some(wall_at)) if wall_at <= idle_at => {
+                Some((wall_at.saturating_duration_since(now), true))
+            }
+            (Some(idle_at), _) => Some((idle_at.saturating_duration_since(now), false)),
+            (None, Some(wall_at)) => Some((wall_at.saturating_duration_since(now), true)),
+            (None, None) => None,
+        }
+    }
+
+    #[cfg(test)]
     fn remaining(&self, idle: Option<Duration>, activity: Instant) -> Option<Duration> {
-        idle.map(|duration| activity + duration)
-            .into_iter()
-            .chain(self.deadline)
-            .min()
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+        self.next_timeout(idle, activity).map(|(d, _)| d)
     }
 
     /// Creates a new PTY executor with the given backend and configuration.
@@ -532,7 +549,8 @@ impl PtyExecutor {
             self.spawn_output_reader(reader, &should_terminate, ReaderMode::Observe);
 
         let status = loop {
-            let idle_timeout = self.remaining(timeout_duration, last_activity);
+            let next_timeout = self.next_timeout(timeout_duration, last_activity);
+            let is_wall_timeout = next_timeout.is_some_and(|(_, is_wall)| is_wall);
             tokio::select! {
                 _ = interrupt_rx.changed() => {
                     if *interrupt_rx.borrow() {
@@ -570,13 +588,18 @@ impl PtyExecutor {
                     }
                 },
                 _ = async {
-                    match idle_timeout {
-                        Some(timeout) => tokio::time::sleep(timeout).await,
+                    match next_timeout {
+                        Some((timeout, _)) => tokio::time::sleep(timeout).await,
                         None => std::future::pending::<()>().await,
                     }
                 } => {
-                    warn!(timeout_secs = self.config.idle_timeout_secs, "Idle timeout triggered");
-                    termination = TerminationType::IdleTimeout;
+                    if is_wall_timeout {
+                        warn!("Wall-clock timeout triggered");
+                        termination = TerminationType::WallTimeout;
+                    } else {
+                        warn!(timeout_secs = self.config.idle_timeout_secs, "Idle timeout triggered");
+                        termination = TerminationType::IdleTimeout;
+                    }
                     should_terminate.store(true, Ordering::SeqCst);
                     self.terminate_child(&mut child, true).await?;
                     break None;
@@ -794,10 +817,11 @@ impl PtyExecutor {
             }
 
             // Build the timeout future (or a never-completing one if disabled)
-            let remaining = self.remaining(timeout_duration, last_activity);
+            let next_timeout = self.next_timeout(timeout_duration, last_activity);
+            let is_wall_timeout = next_timeout.is_some_and(|(_, is_wall)| is_wall);
             let timeout_future = async {
-                match remaining {
-                    Some(d) => tokio::time::sleep(d).await,
+                match next_timeout {
+                    Some((d, _)) => tokio::time::sleep(d).await,
                     None => std::future::pending::<()>().await,
                 }
             };
@@ -938,13 +962,18 @@ impl PtyExecutor {
                     }
                 }
 
-                // Idle timeout expired
+                // Idle or wall-clock timeout expired
                 _ = timeout_future => {
-                    warn!(
-                        timeout_secs = self.config.idle_timeout_secs,
-                        "Idle timeout triggered"
-                    );
-                    termination = TerminationType::IdleTimeout;
+                    if is_wall_timeout {
+                        warn!("Wall-clock timeout triggered");
+                        termination = TerminationType::WallTimeout;
+                    } else {
+                        warn!(
+                            timeout_secs = self.config.idle_timeout_secs,
+                            "Idle timeout triggered"
+                        );
+                        termination = TerminationType::IdleTimeout;
+                    }
                     should_terminate.store(true, Ordering::SeqCst);
                     self.terminate_child(&mut child, true).await?;
                     break;
@@ -2090,8 +2119,10 @@ mod tests {
         let (_tx, rx) = tokio::sync::watch::channel(false);
         assert_eq!(
             pty.run_observe(prompt, rx).await.unwrap().termination,
-            TerminationType::IdleTimeout
+            TerminationType::WallTimeout
         );
+        pty.clear_wall_limit();
+        assert!(pty.remaining(None, Instant::now()).is_none());
     }
 
     #[cfg(unix)]

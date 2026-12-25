@@ -577,6 +577,35 @@ impl EventLoop {
         self.diagnostics.log_prompt(iteration, hat, &entry);
     }
 
+    /// Publishes `<hat>.timeout` after a sequential hat activation hits its
+    /// wall-clock timeout and its output/unread events have been discarded.
+    pub fn publish_hat_timeout(
+        &mut self,
+        hat_id: &HatId,
+        timeout_secs: u64,
+        discarded_events: usize,
+    ) -> Event {
+        let mut payload = format!(
+            "Hat '{}' timed out after {}s; output discarded.",
+            hat_id.as_str(),
+            timeout_secs
+        );
+        if discarded_events > 0 {
+            payload.push_str(&format!(" ({discarded_events} emitted event(s) discarded)"));
+        }
+        let topic = format!("{}.timeout", hat_id.as_str());
+        warn!(
+            hat = %hat_id.as_str(),
+            timeout_secs,
+            discarded_events,
+            "Sequential hat timed out; publishing {topic}"
+        );
+        let event = Event::new(topic, payload).with_source(hat_id.clone());
+        self.state.record_event(&event);
+        self.bus.publish(event.clone());
+        event
+    }
+
     /// Gets the backend configuration for a hat.
     ///
     /// If the hat has a backend configured, returns that.

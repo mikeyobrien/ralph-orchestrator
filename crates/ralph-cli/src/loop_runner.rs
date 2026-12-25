@@ -51,6 +51,8 @@ pub(crate) struct ExecutionOutcome {
     pub success: bool,
     /// Whether a text CLI backend was terminated by the post-event grace deadline.
     pub post_event_grace_expired: bool,
+    /// Whether the hat activation hit its wall-clock (or non-grace inactivity) timeout.
+    pub timed_out: bool,
     pub termination: Option<TerminationReason>,
     pub total_cost_usd: f64,
     pub input_tokens: u64,
@@ -1085,14 +1087,10 @@ pub(crate) async fn run_loop_impl(
         // Step 3: R13 per-worker timeout — active hat.timeout, else the resolved
         // adapter settings timeout for the effective backend (override → default
         // → built-in 300s). aggregate.timeout is excluded (aggregator-wait only).
-        let timeout_secs = config.per_worker_timeout_secs(
-            hat_config_opt.and_then(|c| c.timeout),
-            &backend_name_for_timeout,
-        );
+        let hat_timeout = hat_config_opt.and_then(|c| c.timeout);
+        let timeout_secs = config.per_worker_timeout_secs(hat_timeout, &backend_name_for_timeout);
         let timeout = Some(Duration::from_secs(timeout_secs));
-        if astra && let Some(exec) = pty_executor.as_mut() {
-            exec.set_wall_limit(Duration::from_secs(timeout_secs));
-        }
+        let wall_limit = sequential_wall_limit(timeout_secs, user_interactive, hat_timeout);
         let backend_label = if script_triggers.is_some() {
             SCRIPT_BACKEND.to_string()
         } else {
@@ -1151,6 +1149,7 @@ pub(crate) async fn run_loop_impl(
                     output: String::new(),
                     success: report.succeeded(),
                     post_event_grace_expired: false,
+                    timed_out: false,
                     termination: None,
                     total_cost_usd: 0.0,
                     input_tokens: 0,
@@ -1163,7 +1162,7 @@ pub(crate) async fn run_loop_impl(
                 };
                 Ok((outcome, Some(report)))
             } else if effective_backend.output_format == BackendOutputFormat::Acp {
-                execute_acp(
+                let acp_future = execute_acp(
                     &effective_backend,
                     &config,
                     &prompt,
@@ -1173,9 +1172,36 @@ pub(crate) async fn run_loop_impl(
                     iteration,
                     display_hat.as_str(),
                     &backend_name_for_timeout,
-                )
-                .await
-                .map(|outcome| (outcome, None))
+                );
+                let outcome = match wall_limit {
+                    Some(limit) => match tokio::time::timeout(limit, acp_future).await {
+                        Ok(res) => res?,
+                        Err(_) => {
+                            warn!(
+                                hat = %display_hat.as_str(),
+                                timeout_secs = limit.as_secs(),
+                                "ACP hat activation hit wall-clock timeout"
+                            );
+                            ExecutionOutcome {
+                                output: String::new(),
+                                success: false,
+                                post_event_grace_expired: false,
+                                timed_out: true,
+                                termination: None,
+                                total_cost_usd: 0.0,
+                                input_tokens: 0,
+                                output_tokens: 0,
+                                cache_read_tokens: 0,
+                                cache_write_tokens: 0,
+                                context_window: 0,
+                                context_tokens: 0,
+                                num_turns: 0,
+                            }
+                        }
+                    },
+                    None => acp_future.await?,
+                };
+                Ok((outcome, None))
             } else if use_pty {
                 execute_pty(
                     pty_executor.as_mut(),
@@ -1183,6 +1209,7 @@ pub(crate) async fn run_loop_impl(
                     &config,
                     &prompt,
                     user_interactive,
+                    wall_limit,
                     interrupt_rx_for_pty,
                     verbosity,
                     tui_lines_for_pty,
@@ -1195,30 +1222,36 @@ pub(crate) async fn run_loop_impl(
                 .map(|outcome| (outcome, None))
             } else {
                 let mut executor = CliExecutor::new(effective_backend.clone());
-                if astra {
-                    executor.set_wall_limit(Duration::from_secs(timeout_secs));
+                if let Some(limit) = wall_limit {
+                    executor.set_wall_limit(limit);
                 }
                 let result = executor
                     .execute(&prompt, stdout(), timeout, verbosity == Verbosity::Verbose)
                     .await?;
+                let hat_timed_out = result.timed_out && !result.post_event_grace_expired;
                 // Pi-family backends carry pre-parsed assistant text (the
                 // processor owns extraction, including the mandatory final-text
                 // fallback); other backends keep normalizing the raw stream.
                 // Metrics come from the structured result whenever the executor
                 // parsed one (Pi-family and Claude stream-json).
-                let output = match &result.extracted_text {
-                    Some(text) => text.clone(),
-                    None => normalize_cli_output_for_parsing(
-                        effective_backend.output_format,
-                        &result.output,
-                    ),
+                let output = if hat_timed_out {
+                    String::new()
+                } else {
+                    match &result.extracted_text {
+                        Some(text) => text.clone(),
+                        None => normalize_cli_output_for_parsing(
+                            effective_backend.output_format,
+                            &result.output,
+                        ),
+                    }
                 };
                 let metrics = result.session_result.as_ref();
                 Ok((
                     ExecutionOutcome {
                         output,
-                        success: result.success,
+                        success: result.success && !hat_timed_out,
                         post_event_grace_expired: result.post_event_grace_expired,
+                        timed_out: hat_timed_out,
                         termination: None,
                         total_cost_usd: metrics.map_or(0.0, |m| m.total_cost_usd),
                         input_tokens: metrics.map_or(0, |m| m.input_tokens),
@@ -1283,6 +1316,7 @@ pub(crate) async fn run_loop_impl(
         let output = outcome.output;
         let success = outcome.success;
         let post_event_grace_expired = outcome.post_event_grace_expired;
+        let hat_timed_out = outcome.timed_out && !post_event_grace_expired;
 
         // Note: TUI lines are now written directly to IterationBuffer during streaming,
         // so no post-execution transfer is needed.
@@ -1336,14 +1370,16 @@ pub(crate) async fn run_loop_impl(
             );
         }
 
-        // Log events from output before processing
-        log_events_from_output(
-            &mut event_logger,
-            iteration,
-            &hat_id,
-            &output,
-            event_loop.registry(),
-        );
+        // Log events from output before processing (skip for timed-out activations whose output is discarded)
+        if !hat_timed_out {
+            log_events_from_output(
+                &mut event_logger,
+                iteration,
+                &hat_id,
+                &output,
+                event_loop.registry(),
+            );
+        }
 
         // Emit synthetic iteration.summary row to events.jsonl (spec §10).
         log_iteration_summary(
@@ -1470,15 +1506,24 @@ pub(crate) async fn run_loop_impl(
             break 'run (reason, ExitMode::Normal);
         }
 
-        // Read events from JSONL, partitioning wave events from regular events
-        let (processed_events, wave_events) =
+        // Read events from JSONL, partitioning wave events from regular events.
+        // A timed-out sequential activation is not trusted: discard its unread
+        // events and publish `<hat>.timeout` instead of routing partial output.
+        let (processed_events, wave_events, hat_timeout_discarded) = if hat_timed_out {
+            let discarded = event_loop
+                .discard_unread_events()
+                .inspect_err(|e| warn!(error = %e, "Failed to discard a timed-out hat's events"))
+                .unwrap_or(0);
+            (None, Vec::new(), discarded)
+        } else {
             match event_loop.process_events_from_jsonl_with_waves() {
-                Ok(result) => (Some(result.processed), result.wave_events),
+                Ok(result) => (Some(result.processed), result.wave_events, 0),
                 Err(e) => {
                     warn!(error = %e, "Failed to read events from JSONL");
-                    (None, Vec::new())
+                    (None, Vec::new(), 0)
                 }
-            };
+            }
+        };
 
         // Only durable events that survived JSONL processing can turn a
         // post-event grace termination into a successful iteration. The
@@ -1571,7 +1616,19 @@ pub(crate) async fn run_loop_impl(
             .await;
         }
 
-        if let Some(report) = &script_report {
+        if hat_timed_out {
+            let timeout_event =
+                event_loop.publish_hat_timeout(&display_hat, timeout_secs, hat_timeout_discarded);
+            let triggered = event_loop
+                .registry()
+                .find_by_trigger(timeout_event.topic.as_str());
+            let record =
+                EventRecord::new(iteration, display_hat.as_str(), &timeout_event, triggered);
+            if let Err(e) = event_logger.log(&record) {
+                warn!("Failed to log hat timeout event: {}", e);
+            }
+            let _ = event_loop.discard_unread_events();
+        } else if let Some(report) = &script_report {
             // A completion or cancel promise is an emission even though Ralph
             // acts on it instead of publishing it (so `had_events` is false).
             let emitted_promise = processed_events
@@ -3048,12 +3105,25 @@ fn disposition_from_on_error(on_error: HookOnError) -> HookDisposition {
 /// # Returns
 /// * `None` - Continue processing (iteration complete)
 /// * `Some(TerminationReason)` - Stop the loop
+fn sequential_wall_limit(
+    timeout_secs: u64,
+    interactive: bool,
+    hat_timeout: Option<u32>,
+) -> Option<Duration> {
+    if interactive {
+        hat_timeout.map(|secs| Duration::from_secs(u64::from(secs)))
+    } else {
+        Some(Duration::from_secs(timeout_secs))
+    }
+}
+
 fn convert_termination_type(
     termination_type: ralph_adapters::TerminationType,
     interactive: bool,
 ) -> Option<TerminationReason> {
     match termination_type {
         ralph_adapters::TerminationType::Natural => None,
+        ralph_adapters::TerminationType::WallTimeout => None,
         ralph_adapters::TerminationType::IdleTimeout => {
             if interactive {
                 // In interactive mode, idle timeout signals iteration complete,
@@ -3208,6 +3278,7 @@ async fn execute_acp(
         output,
         success: pty_result.success,
         post_event_grace_expired: false,
+        timed_out: false,
         termination: None,
         total_cost_usd: pty_result.total_cost_usd,
         input_tokens: pty_result.input_tokens,
@@ -3229,6 +3300,7 @@ async fn execute_pty(
     config: &RalphConfig,
     prompt: &str,
     interactive: bool,
+    wall_limit: Option<Duration>,
     interrupt_rx: tokio::sync::watch::Receiver<bool>,
     verbosity: Verbosity,
     tui_lines: Option<Arc<std::sync::Mutex<Vec<ratatui::text::Line<'static>>>>>,
@@ -3264,6 +3336,12 @@ async fn execute_pty(
         temp_executor = PtyExecutor::new(backend.clone(), pty_config);
         &mut temp_executor
     };
+
+    if let Some(limit) = wall_limit {
+        exec.set_wall_limit(limit);
+    } else {
+        exec.clear_wall_limit();
+    }
 
     // Set TUI mode flag when TUI is connected (tui_lines is Some)
     // This replaces the broken output_rx.is_none() detection in PtyExecutor
@@ -3353,6 +3431,8 @@ async fn execute_pty(
 
     match result {
         Ok(pty_result) => {
+            let wall_timed_out =
+                pty_result.termination == ralph_adapters::TerminationType::WallTimeout;
             let context_tokens = context_tokens_from_pty_result(&pty_result);
             let termination = convert_termination_type(pty_result.termination, interactive);
 
@@ -3360,15 +3440,18 @@ async fn execute_pty(
             // otherwise fall back to stripped_output (non-JSON backends or interactive mode).
             // This fixes event parsing for Claude's stream-json output where event tags like
             // <event topic="..."> are inside JSON string values and not directly visible.
-            let output_for_parsing = if pty_result.extracted_text.is_empty() {
+            let output_for_parsing = if wall_timed_out {
+                String::new()
+            } else if pty_result.extracted_text.is_empty() {
                 pty_result.stripped_output
             } else {
                 pty_result.extracted_text
             };
             Ok(ExecutionOutcome {
                 output: output_for_parsing,
-                success: pty_result.success,
+                success: pty_result.success && !wall_timed_out,
                 post_event_grace_expired: false,
+                timed_out: wall_timed_out,
                 termination,
                 total_cost_usd: pty_result.total_cost_usd,
                 input_tokens: pty_result.input_tokens,
@@ -8417,10 +8500,13 @@ exit 73"#
     #[test]
     fn test_convert_termination_type_in_both_modes() {
         use TerminationReason::{Interrupted, Stopped};
-        use ralph_adapters::TerminationType::{ForceKill, IdleTimeout, Natural, UserInterrupt};
+        use ralph_adapters::TerminationType::{
+            ForceKill, IdleTimeout, Natural, UserInterrupt, WallTimeout,
+        };
 
         for (termination, interactive, autonomous) in [
             (Natural, None, None),
+            (WallTimeout, None, None),
             (IdleTimeout, None, Some(Stopped)),
             (UserInterrupt, Some(Interrupted), Some(Interrupted)),
             (ForceKill, Some(Interrupted), Some(Interrupted)),
@@ -8433,6 +8519,72 @@ exit 73"#
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_sequential_and_wave_timeout_share_r13_chain() {
+        let yaml = r"
+adapters:
+  default:
+    timeout: 420
+  claude:
+    timeout: 900
+";
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+
+        for (hat_timeout, backend, interactive, expected_secs) in [
+            (Some(45), "claude", false, Some(45)),
+            (None, "claude", false, Some(900)),
+            (None, "pi", false, Some(420)),
+            (Some(30), "claude", true, Some(30)),
+            (None, "claude", true, None),
+        ] {
+            let shared_secs = config.per_worker_timeout_secs(hat_timeout, backend);
+            assert_eq!(
+                sequential_wall_limit(shared_secs, interactive, hat_timeout),
+                expected_secs.map(Duration::from_secs),
+                "hat_timeout={hat_timeout:?} backend={backend} interactive={interactive}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_execute_pty_temp_executor_enforces_wall_limit_on_active_output() {
+        let backend = CliBackend {
+            command: "sh".to_string(),
+            args: vec!["-c".to_string()],
+            prompt_mode: ralph_adapters::PromptMode::Arg,
+            prompt_flag: None,
+            output_format: BackendOutputFormat::Text,
+            env_vars: vec![],
+        };
+        let config = RalphConfig::default();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let prompt = "i=0; while [ $i -lt 50 ]; do echo tick $i; sleep 0.1; i=$((i+1)); done";
+
+        let outcome = execute_pty(
+            None,
+            &backend,
+            &config,
+            prompt,
+            false,
+            Some(Duration::from_millis(250)),
+            rx,
+            Verbosity::Quiet,
+            None,
+            None,
+            1,
+            "worker",
+            "custom",
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.timed_out);
+        assert!(!outcome.success);
+        assert!(outcome.output.is_empty());
+        assert_eq!(outcome.termination, None);
     }
 
     #[test]
