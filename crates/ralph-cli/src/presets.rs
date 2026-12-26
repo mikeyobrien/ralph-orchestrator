@@ -952,4 +952,337 @@ mod tests {
             }
         }
     }
+
+    #[cfg(unix)]
+    fn extract_software_factory_scripts(config: &RalphConfig) -> (&str, &str, &str) {
+        let probe_script = match config.hats["probe"].run.as_ref() {
+            Some(ralph_core::HatRun::Shell(s)) => s.as_str(),
+            other => panic!("expected probe shell script, got {other:?}"),
+        };
+        let verify_gate_script = match config.hats["verify_gate"].run.as_ref() {
+            Some(ralph_core::HatRun::Shell(s)) => s.as_str(),
+            other => panic!("expected verify_gate shell script, got {other:?}"),
+        };
+        let gate_script = config
+            .gates
+            .iter()
+            .find(|g| g.event == "LOOP_COMPLETE")
+            .and_then(|g| g.requires.first())
+            .and_then(|r| match r {
+                ralph_core::GateRequirement::Command(cmd) => cmd.command.last().map(String::as_str),
+                ralph_core::GateRequirement::Field(_) => None,
+            })
+            .expect("LOOP_COMPLETE gate script");
+        (probe_script, verify_gate_script, gate_script)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_software_factory_shell_scripts_are_posix_sh_valid() {
+        let preset = get_preset("software-factory").expect("software-factory should exist");
+        let config =
+            RalphConfig::parse_yaml(preset.content).expect("embedded preset YAML should parse");
+        let (probe_script, verify_gate_script, gate_script) =
+            extract_software_factory_scripts(&config);
+
+        for (name, script) in [
+            ("probe", probe_script),
+            ("verify_gate", verify_gate_script),
+            ("gates.LOOP_COMPLETE", gate_script),
+        ] {
+            let out = std::process::Command::new("sh")
+                .arg("-n")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write;
+                    child
+                        .stdin
+                        .as_mut()
+                        .expect("stdin")
+                        .write_all(script.as_bytes())?;
+                    child.wait_with_output()
+                })
+                .expect("run sh -n");
+            assert!(
+                out.status.success(),
+                "{name} script failed POSIX sh -n check: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_software_factory_mode_detection_across_fixtures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let preset = get_preset("software-factory").expect("software-factory should exist");
+        let config =
+            RalphConfig::parse_yaml(preset.content).expect("embedded preset YAML should parse");
+        let (probe_script, verify_gate_script, gate_script) =
+            extract_software_factory_scripts(&config);
+
+        let stub_dir = tempfile::tempdir().expect("stub dir");
+        let fake_ralph = stub_dir.path().join("fake-ralph.sh");
+        std::fs::write(
+            &fake_ralph,
+            "#!/bin/sh\nset -eu\nprintf '%s\\t%s\\n' \"$2\" \"$3\" >> \"$FAKE_EMIT_LOG\"\n",
+        )
+        .expect("write fake ralph");
+        let mut perms = std::fs::metadata(&fake_ralph).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ralph, perms).unwrap();
+
+        let run_hat_script =
+            |dir: &std::path::Path, script: &str, verify_script: Option<&std::path::Path>| {
+                let emit_log = dir.join(".emit-log");
+                let _ = std::fs::remove_file(&emit_log);
+                let mut cmd = std::process::Command::new("sh");
+                cmd.args(["-eu", "-c", script])
+                    .current_dir(dir)
+                    .env_remove("RALPH_FACTORY_MODE")
+                    .env("RALPH_BIN", &fake_ralph)
+                    .env("FAKE_EMIT_LOG", &emit_log);
+                if let Some(vs) = verify_script {
+                    cmd.env("RALPH_FACTORY_VERIFY_SCRIPT", vs);
+                }
+                let out = cmd.output().expect("run script");
+                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+                assert!(
+                    out.status.success(),
+                    "script exited {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    out.status.code()
+                );
+                let emitted = std::fs::read_to_string(&emit_log).unwrap_or_default();
+                let _ = std::fs::remove_file(&emit_log);
+                let (topic, payload) = emitted
+                    .trim()
+                    .split_once('\t')
+                    .expect("expected emitted topic and payload");
+                let json: serde_json::Value =
+                    serde_json::from_str(payload).expect("emitted payload should be valid JSON");
+                (topic.to_string(), json)
+            };
+
+        let run_gate_script = |dir: &std::path::Path, verify_script: &std::path::Path| {
+            std::process::Command::new("sh")
+                .args(["-eu", "-c", gate_script])
+                .current_dir(dir)
+                .env_remove("RALPH_FACTORY_MODE")
+                .env("RALPH_FACTORY_VERIFY_SCRIPT", verify_script)
+                .output()
+                .expect("run gate script")
+        };
+
+        let make_passing_verify_script = |dir: &std::path::Path| {
+            let p = dir.join("factory-verify.sh");
+            std::fs::write(&p, "#!/bin/sh\nset -eu\necho 'verify ok'\n").expect("write verify");
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        // 1. Bare container fixture: no .git, no manifest.
+        {
+            let dir = tempfile::tempdir().expect("bare container");
+            std::fs::write(dir.path().join("input.txt"), "hello\n").unwrap();
+            std::fs::write(dir.path().join("PROMPT.md"), "Process input.txt\n").unwrap();
+
+            let (topic, report) = run_hat_script(dir.path(), probe_script, None);
+            assert_eq!(topic, "upgrade.passed");
+            assert_eq!(report["mode"], "container");
+            assert_eq!(report["status"], "FAST_PATH");
+
+            let verify_sh = make_passing_verify_script(stub_dir.path());
+            let (vg_topic, vg_report) =
+                run_hat_script(dir.path(), verify_gate_script, Some(&verify_sh));
+            assert_eq!(vg_topic, "checks.green");
+            assert_eq!(vg_report["mode"], "container");
+
+            let gate_out = run_gate_script(dir.path(), &verify_sh);
+            assert!(
+                gate_out.status.success(),
+                "gate failed: {}",
+                String::from_utf8_lossy(&gate_out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&gate_out.stdout).contains("GATE PASS (container)"));
+        }
+
+        // 2. Nested-repo container fixture (e.g. /app holding ./dclm/.git + ML tests):
+        // must stay in container mode and never chase AGENTS.md or missing kenlm/yaml.
+        {
+            let dir = tempfile::tempdir().expect("nested repo container");
+            let nested = dir.path().join("dclm");
+            std::fs::create_dir_all(nested.join(".git")).unwrap();
+            std::fs::create_dir_all(nested.join("tests")).unwrap();
+            std::fs::write(nested.join("pyproject.toml"), "[project]\nname='dclm'\n").unwrap();
+            std::fs::write(
+                nested.join("tests/test_ml.py"),
+                "import yaml, kenlm\ndef test_ml(): assert True\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("PROMPT.md"),
+                "Remove leaked AWS and HuggingFace API keys from /app/dclm and its git history.\n",
+            )
+            .unwrap();
+
+            let (topic, report) = run_hat_script(dir.path(), probe_script, None);
+            assert_eq!(topic, "upgrade.passed");
+            assert_eq!(report["mode"], "container");
+
+            let verify_sh = make_passing_verify_script(stub_dir.path());
+            let (vg_topic, vg_report) =
+                run_hat_script(dir.path(), verify_gate_script, Some(&verify_sh));
+            assert_eq!(vg_topic, "checks.green");
+            assert_eq!(vg_report["mode"], "container");
+
+            let gate_out = run_gate_script(dir.path(), &verify_sh);
+            assert!(gate_out.status.success());
+        }
+
+        // 3. Existing-repo single-task maintenance/sanitization fixture (root .git +
+        // pyproject.toml + broken ML test deps, no AGENTS.md): must stay in container mode.
+        {
+            let dir = tempfile::tempdir().expect("maintenance repo container");
+            std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+            std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+            std::fs::write(
+                dir.path().join("pyproject.toml"),
+                "[project]\nname='dclm'\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("tests/test_ml.py"),
+                "import nonexistent_kenlm_pkg\ndef test_ml(): assert True\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("PROMPT.md"),
+                "# Sanitize Git Repository\nRemove all leaked AWS and HuggingFace API keys from tracked files and rewrite git history so no credentials remain.\n",
+            )
+            .unwrap();
+
+            let (topic, report) = run_hat_script(dir.path(), probe_script, None);
+            assert_eq!(
+                topic, "upgrade.passed",
+                "maintenance repo should fast-path in container mode, got: {report}"
+            );
+            assert_eq!(report["mode"], "container");
+
+            let verify_sh = make_passing_verify_script(stub_dir.path());
+            let (vg_topic, vg_report) =
+                run_hat_script(dir.path(), verify_gate_script, Some(&verify_sh));
+            assert_eq!(vg_topic, "checks.green");
+            assert_eq!(vg_report["mode"], "container");
+
+            let gate_out = run_gate_script(dir.path(), &verify_sh);
+            assert!(
+                gate_out.status.success(),
+                "gate failed: {}",
+                String::from_utf8_lossy(&gate_out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&gate_out.stdout).contains("GATE PASS (container)"));
+        }
+
+        // 4. Real JS repo (M1/M2 style, even mentioning API_KEY/SQLi/XSS in PROMPT.md):
+        // must preserve codebase mode and full Phase 1 empirical upgrades.
+        {
+            let dir = tempfile::tempdir().expect("js repo");
+            std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::write(
+                dir.path().join("package.json"),
+                r#"{"name":"bookmarks","scripts":{"test":"node --test"}}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("src/app.js"), "console.log('ok');\n").unwrap();
+            std::fs::write(
+                dir.path().join("PROMPT.md"),
+                "Remove hardcoded API_KEY from this repository, fix SQL injection and XSS, add tag endpoints, and ensure all tests pass.\n",
+            )
+            .unwrap();
+
+            let (topic, report) = run_hat_script(dir.path(), probe_script, None);
+            assert_eq!(topic, "upgrade.needed");
+            assert_eq!(report["mode"], "codebase");
+        }
+
+        // 5. Real Python repo fixture: must preserve codebase mode.
+        {
+            let dir = tempfile::tempdir().expect("python repo");
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+            std::fs::write(dir.path().join("pyproject.toml"), "[project]\nname='app'\n").unwrap();
+            std::fs::write(
+                dir.path().join("src/app.py"),
+                "def add(a, b): return a + b\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("tests/test_app.py"),
+                "def test_ok(): assert 1 + 1 == 2\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("PROMPT.md"),
+                "Implement CSV export in src/app.py and add pytest unit tests.\n",
+            )
+            .unwrap();
+
+            let (topic, report) = run_hat_script(dir.path(), probe_script, None);
+            assert_eq!(topic, "upgrade.needed");
+            assert_eq!(report["mode"], "codebase");
+        }
+
+        // 6. Real Rust crate fixture: must preserve codebase mode.
+        {
+            let dir = tempfile::tempdir().expect("rust repo");
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::write(
+                dir.path().join("Cargo.toml"),
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+            std::fs::write(
+                dir.path().join("PROMPT.md"),
+                "Fix the parser bug and add unit tests verified with cargo test.\n",
+            )
+            .unwrap();
+
+            let (topic, report) = run_hat_script(dir.path(), probe_script, None);
+            assert_eq!(topic, "upgrade.needed");
+            assert_eq!(report["mode"], "codebase");
+        }
+
+        // 7. Real repo with AGENTS.md whose prompt mentions sanitize-git-repo (dogfood case):
+        // must stay in codebase mode.
+        {
+            let dir = tempfile::tempdir().expect("dogfood repo");
+            std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+            std::fs::write(dir.path().join("AGENTS.md"), "# AGENTS\nConcise map.\n").unwrap();
+            std::fs::write(
+                dir.path().join("Cargo.toml"),
+                "[package]\nname='x'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::write(dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+            std::fs::write(
+                dir.path().join("PROMPT.md"),
+                "Fix sanitize-git-repo handling when removing leaked API keys from a git repository.\n",
+            )
+            .unwrap();
+
+            let (topic, report) = run_hat_script(dir.path(), probe_script, None);
+            assert_eq!(topic, "upgrade.needed");
+            assert_eq!(report["mode"], "codebase");
+        }
+    }
 }

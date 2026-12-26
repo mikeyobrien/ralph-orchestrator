@@ -6,29 +6,34 @@
 #   - -21.2% median effective tokens and -27.8% median wall time vs lever-first v2
 #   - +26.8% more tests written (12.3 vs 9.7 avg), 0 rework events
 #
-# Hardening over v1 (TB2 hard-subset A/B timeout-cascade fix):
+# Hardening over v1 (TB2 hard-subset A/B timeout-cascade fix & v2.2 maintenance guard):
 #   - Scaled per-hat timeouts for real engineering tasks: builder.timeout 720s
 #     (180s headroom inside 900s-native tasks), upgrader.timeout 300s,
 #     verifier.timeout 300s (probe 120s, verify_gate 180s)
 #   - Zero catch-all `ralph` timeout/failure spirals: every hat's `<hat>.timeout`,
 #     `<hat>.exhausted`, `<hat>.scope_violation`, and script `<hat>.failed` event
 #     is explicitly subscribed by a scoped hat (never falls through to `ralph`)
-#   - Container fast-path in `probe`: self-contained non-git task containers emit
-#     `upgrade.passed` immediately (0 LLM tokens); `builder` writes and runs
-#     `/tmp/factory-verify.sh` before `verify.ready`. Codebase mode keeps full
-#     Phase 1 Upgrade + empirical verification intact for multi-file repos.
+#   - Container fast-path & maintenance guard in `probe`, `verify_gate`, and
+#     `gates.LOOP_COMPLETE`: self-contained non-git task containers, containers
+#     holding only a nested repo (e.g. `dclm/.git`), and single-task repo
+#     maintenance/sanitization jobs (no `AGENTS.md`, no codebase build/test intent)
+#     emit `upgrade.passed` immediately (0 LLM tokens) and verify via
+#     `/tmp/factory-verify.sh`. Real software repositories (`M0`/`M1`/`M2`
+#     Node/Python/Go/Rust crates) keep full Phase 1 empirical upgrades intact.
 #   - Shallow, targeted `upgrader` (only fixes probe JSON `failures`) and concise
 #     read-only `verifier` (1-2 fast probes without duplicating `verify_gate`).
 #   - Multi-milestone budgets: builder.max_activations 8, verifier.max_activations 4,
 #     verify_gate.max_activations 12, max_iterations 16, max_runtime_seconds 1800
 #   - Dual-mode POSIX `sh` probes & gates:
 #       * codebase mode (root `.git`, `package.json`, `Cargo.toml`, `pyproject.toml`,
-#         or `go.mod`): full Poteto maturity rubric (`.gitignore`, `AGENTS.md <= 50`
-#         lines, stray artifacts/conflict markers, secret/SQLi/XSS scan, anti-skip/
-#         suppression check, syntax/build, and non-vacuous test count >= 1).
-#       * container mode (single-task non-git containers without a repo manifest,
-#         e.g. Terminal-Bench 2.0): keeps the task workspace spotless and manages an
-#         executable `/tmp/factory-verify.sh` harness via pure POSIX `sh`.
+#         or `go.mod`, excluding single-task container maintenance/sanitization jobs):
+#         full Poteto maturity rubric (`.gitignore`, `AGENTS.md <= 50` lines, stray
+#         artifacts/conflict markers, secret/SQLi/XSS scan, anti-skip/suppression
+#         check, syntax/build, and non-vacuous test count >= 1).
+#       * container mode (non-repo containers, nested-repo task containers, or
+#         single-task repo-maintenance/sanitization containers without build/test
+#         intent, e.g. Terminal-Bench 2.0): keeps the task workspace spotless and
+#         manages an executable `/tmp/factory-verify.sh` harness via pure POSIX `sh`.
 #
 # Topology:
 #   factory.start -> probe (run:)
@@ -91,14 +96,47 @@ gates:
           - "-eu"
           - "-c"
           - |
-            if [ -e .git ] || [ -f package.json ] || [ -f Cargo.toml ] || [ -f pyproject.toml ] || [ -f go.mod ]; then
-              MODE="codebase"
-            else
-              MODE="container"
-            fi
+            detect_factory_mode() {
+              if [ "${RALPH_FACTORY_MODE:-}" = "container" ] || [ "${RALPH_FACTORY_MODE:-}" = "codebase" ]; then
+                printf '%s\n' "$RALPH_FACTORY_MODE"
+                return 0
+              fi
+
+              # Root-only repository/manifest check: nested repos (e.g. ./dclm/.git)
+              # inside a non-repo container stay in container mode.
+              if [ ! -e .git ] && [ ! -f package.json ] && [ ! -f Cargo.toml ] && [ ! -f pyproject.toml ] && [ ! -f go.mod ]; then
+                printf '%s\n' "container"
+                return 0
+              fi
+
+              # Container-maintenance guard: an existing repo without AGENTS.md whose
+              # PROMPT.md is a targeted sanitization/repo-maintenance job without
+              # codebase build/feature/test-suite intent stays in container mode.
+              if [ -f PROMPT.md ] && [ ! -f AGENTS.md ]; then
+                MAINT_PROMPT=0
+                if grep -Eiq '(sanitize[[:space:]_-]+(the[[:space:]]+|this[[:space:]]+|a[[:space:]]+)?(git|repo|repository|history|commit)|git[[:space:]]+(filter-repo|filter-branch|reflog|fsck|gc)|rewrite[[:space:]]+(the[[:space:]]+|this[[:space:]]+)?(git[[:space:]]+)?history|bfg[[:space:]]+repo|scrub[[:space:]]+(the[[:space:]]+|this[[:space:]]+)?(git|repo|repository|history|secret|key|token|credential)|purge[[:space:]]+(from[[:space:]]+)?(git[[:space:]]+)?history|redact[[:space:]]+(secret|key|token|credential|pii))' PROMPT.md; then
+                  MAINT_PROMPT=1
+                elif grep -Eiq '(remove|strip|redact|scrub|purge|clean|delete|replace|sanitize)' PROMPT.md \
+                  && grep -Eiq '(leaked|exposed|api[[:space:]_-]*key|secret[[:space:]_-]*key|access[[:space:]_-]*key|aws_access_key|aws_secret|huggingface|hf_token|(api|auth|access|bearer|secret|private|hf)[[:space:]_-]*token|private[[:space:]]+key|credential|sensitive[[:space:]]+(data|info|key|token|secret))' PROMPT.md \
+                  && grep -Eiq '(git[[:space:]]+(repo|repository|history|commit|log|branch)|commit[[:space:]]+history|working[[:space:]]+tree|repository)' PROMPT.md; then
+                  MAINT_PROMPT=1
+                fi
+
+                if [ "$MAINT_PROMPT" -eq 1 ]; then
+                  if ! grep -Eiq '(cargo[[:space:]]+(test|check|clippy|build)|npm[[:space:]]+test|node[[:space:]]+--test|pytest|unittest|go[[:space:]]+(test|vet)|(unit|integration|regression)[[:space:]]+test|(add|write|run|fix)[[:space:]]+([[:alpha:]]+[[:space:]]+)?tests|test[[:space:]]+suite|(all|failing)[[:space:]]+tests|tests[[:space:]]+pass|AGENTS\.md|milestone|endpoint|rest[[:space:]]+api|graphql|sql[[:space:]]+injection|sqli|(^|[^[:alnum:]_])xss([^[:alnum:]_]|$)|middleware|database|schema|migration|implement[[:space:]]+|build[[:space:]]+(a|an|the)[[:space:]]+(app|api|server|service|cli|web|tool|library|crate|package))' PROMPT.md; then
+                    printf '%s\n' "container"
+                    return 0
+                  fi
+                fi
+              fi
+
+              printf '%s\n' "codebase"
+            }
+
+            MODE="$(detect_factory_mode)"
 
             if [ "$MODE" = "container" ]; then
-              SCRIPT="/tmp/factory-verify.sh"
+              SCRIPT="${RALPH_FACTORY_VERIFY_SCRIPT:-/tmp/factory-verify.sh}"
               if [ ! -f "$SCRIPT" ] || [ ! -s "$SCRIPT" ]; then
                 echo "GATE FAIL (container): missing or empty $SCRIPT" >&2
                 exit 1
@@ -445,11 +483,44 @@ hats:
         printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
       }
 
-      if [ -e .git ] || [ -f package.json ] || [ -f Cargo.toml ] || [ -f pyproject.toml ] || [ -f go.mod ]; then
-        MODE="codebase"
-      else
-        MODE="container"
-      fi
+      detect_factory_mode() {
+        if [ "${RALPH_FACTORY_MODE:-}" = "container" ] || [ "${RALPH_FACTORY_MODE:-}" = "codebase" ]; then
+          printf '%s\n' "$RALPH_FACTORY_MODE"
+          return 0
+        fi
+
+        # Root-only repository/manifest check: nested repos (e.g. ./dclm/.git)
+        # inside a non-repo container stay in container mode.
+        if [ ! -e .git ] && [ ! -f package.json ] && [ ! -f Cargo.toml ] && [ ! -f pyproject.toml ] && [ ! -f go.mod ]; then
+          printf '%s\n' "container"
+          return 0
+        fi
+
+        # Container-maintenance guard: an existing repo without AGENTS.md whose
+        # PROMPT.md is a targeted sanitization/repo-maintenance job without
+        # codebase build/feature/test-suite intent stays in container mode.
+        if [ -f PROMPT.md ] && [ ! -f AGENTS.md ]; then
+          MAINT_PROMPT=0
+          if grep -Eiq '(sanitize[[:space:]_-]+(the[[:space:]]+|this[[:space:]]+|a[[:space:]]+)?(git|repo|repository|history|commit)|git[[:space:]]+(filter-repo|filter-branch|reflog|fsck|gc)|rewrite[[:space:]]+(the[[:space:]]+|this[[:space:]]+)?(git[[:space:]]+)?history|bfg[[:space:]]+repo|scrub[[:space:]]+(the[[:space:]]+|this[[:space:]]+)?(git|repo|repository|history|secret|key|token|credential)|purge[[:space:]]+(from[[:space:]]+)?(git[[:space:]]+)?history|redact[[:space:]]+(secret|key|token|credential|pii))' PROMPT.md; then
+            MAINT_PROMPT=1
+          elif grep -Eiq '(remove|strip|redact|scrub|purge|clean|delete|replace|sanitize)' PROMPT.md \
+            && grep -Eiq '(leaked|exposed|api[[:space:]_-]*key|secret[[:space:]_-]*key|access[[:space:]_-]*key|aws_access_key|aws_secret|huggingface|hf_token|(api|auth|access|bearer|secret|private|hf)[[:space:]_-]*token|private[[:space:]]+key|credential|sensitive[[:space:]]+(data|info|key|token|secret))' PROMPT.md \
+            && grep -Eiq '(git[[:space:]]+(repo|repository|history|commit|log|branch)|commit[[:space:]]+history|working[[:space:]]+tree|repository)' PROMPT.md; then
+            MAINT_PROMPT=1
+          fi
+
+          if [ "$MAINT_PROMPT" -eq 1 ]; then
+            if ! grep -Eiq '(cargo[[:space:]]+(test|check|clippy|build)|npm[[:space:]]+test|node[[:space:]]+--test|pytest|unittest|go[[:space:]]+(test|vet)|(unit|integration|regression)[[:space:]]+test|(add|write|run|fix)[[:space:]]+([[:alpha:]]+[[:space:]]+)?tests|test[[:space:]]+suite|(all|failing)[[:space:]]+tests|tests[[:space:]]+pass|AGENTS\.md|milestone|endpoint|rest[[:space:]]+api|graphql|sql[[:space:]]+injection|sqli|(^|[^[:alnum:]_])xss([^[:alnum:]_]|$)|middleware|database|schema|migration|implement[[:space:]]+|build[[:space:]]+(a|an|the)[[:space:]]+(app|api|server|service|cli|web|tool|library|crate|package))' PROMPT.md; then
+              printf '%s\n' "container"
+              return 0
+            fi
+          fi
+        fi
+
+        printf '%s\n' "codebase"
+      }
+
+      MODE="$(detect_factory_mode)"
 
       if [ "$MODE" = "container" ]; then
         TOOLS=""
@@ -773,7 +844,7 @@ hats:
       If triggered by `probe.failed` (or if an external tool/missing optional dependency outside PROMPT.md scope makes the probe script itself impossible to run):
       - Do not stall; emit: ralph emit "upgrade.skip" "<exact blocker/reason>" so `builder` proceeds immediately.
 
-      If `"mode": "container"` (single-task non-git container without a repo manifest):
+      If `"mode": "container"` (non-repo container, nested-repo task container, or single-task repo-maintenance/sanitization job):
       - Keep the task workspace spotless: do NOT create `.gitignore`, `AGENTS.md`, or test files inside `/app`.
       - Create an executable POSIX `sh` script at `/tmp/factory-verify.sh` (`#!/bin/sh`, `chmod +x`) with at least 2 non-comment executable lines verifying baseline environment readiness, run it to confirm exit `0` with non-empty output, then emit `upgrade.ready`.
 
@@ -828,7 +899,7 @@ hats:
       - On `verify_gate.timeout`, `verify_gate.failed`, `verify_gate.exhausted`, `verifier.timeout`, or `verifier.exhausted`: make your checks/verification script fast, deterministic, and bounded (no full-repo scans or hangs; finish well under 60s), verify directly, and emit `verify.ready`.
       - On `*.scope_violation`: inspect workspace/git state, revert any stray edits if needed, and re-emit only `verify.ready` (or `loop.cancel`).
 
-      In container mode (no root `.git`/`package.json`/`Cargo.toml`/`pyproject.toml`/`go.mod`):
+      In container mode (check `"mode": "container"` in the probe payload — covers non-repo containers, nested-repo task containers like `dclm/.git`, and single-task repo-maintenance/sanitization jobs without build/test intent):
       - Do NOT drop stray `.gitignore`, `AGENTS.md`, logs, or scratch files into `/app` unless PROMPT.md asks for them.
       - Create/update `/tmp/factory-verify.sh` (`#!/bin/sh`, `chmod +x`) with thorough, fast (<60s), non-vacuous end-to-end and edge-case checks covering every requirement in PROMPT.md (store temp fixtures in `/tmp` and clean them up inside the script).
       - Run `/tmp/factory-verify.sh` and verify exit `0` with non-empty output before emitting `verify.ready`.
@@ -855,14 +926,47 @@ hats:
         printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
       }
 
-      if [ -e .git ] || [ -f package.json ] || [ -f Cargo.toml ] || [ -f pyproject.toml ] || [ -f go.mod ]; then
-        MODE="codebase"
-      else
-        MODE="container"
-      fi
+      detect_factory_mode() {
+        if [ "${RALPH_FACTORY_MODE:-}" = "container" ] || [ "${RALPH_FACTORY_MODE:-}" = "codebase" ]; then
+          printf '%s\n' "$RALPH_FACTORY_MODE"
+          return 0
+        fi
+
+        # Root-only repository/manifest check: nested repos (e.g. ./dclm/.git)
+        # inside a non-repo container stay in container mode.
+        if [ ! -e .git ] && [ ! -f package.json ] && [ ! -f Cargo.toml ] && [ ! -f pyproject.toml ] && [ ! -f go.mod ]; then
+          printf '%s\n' "container"
+          return 0
+        fi
+
+        # Container-maintenance guard: an existing repo without AGENTS.md whose
+        # PROMPT.md is a targeted sanitization/repo-maintenance job without
+        # codebase build/feature/test-suite intent stays in container mode.
+        if [ -f PROMPT.md ] && [ ! -f AGENTS.md ]; then
+          MAINT_PROMPT=0
+          if grep -Eiq '(sanitize[[:space:]_-]+(the[[:space:]]+|this[[:space:]]+|a[[:space:]]+)?(git|repo|repository|history|commit)|git[[:space:]]+(filter-repo|filter-branch|reflog|fsck|gc)|rewrite[[:space:]]+(the[[:space:]]+|this[[:space:]]+)?(git[[:space:]]+)?history|bfg[[:space:]]+repo|scrub[[:space:]]+(the[[:space:]]+|this[[:space:]]+)?(git|repo|repository|history|secret|key|token|credential)|purge[[:space:]]+(from[[:space:]]+)?(git[[:space:]]+)?history|redact[[:space:]]+(secret|key|token|credential|pii))' PROMPT.md; then
+            MAINT_PROMPT=1
+          elif grep -Eiq '(remove|strip|redact|scrub|purge|clean|delete|replace|sanitize)' PROMPT.md \
+            && grep -Eiq '(leaked|exposed|api[[:space:]_-]*key|secret[[:space:]_-]*key|access[[:space:]_-]*key|aws_access_key|aws_secret|huggingface|hf_token|(api|auth|access|bearer|secret|private|hf)[[:space:]_-]*token|private[[:space:]]+key|credential|sensitive[[:space:]]+(data|info|key|token|secret))' PROMPT.md \
+            && grep -Eiq '(git[[:space:]]+(repo|repository|history|commit|log|branch)|commit[[:space:]]+history|working[[:space:]]+tree|repository)' PROMPT.md; then
+            MAINT_PROMPT=1
+          fi
+
+          if [ "$MAINT_PROMPT" -eq 1 ]; then
+            if ! grep -Eiq '(cargo[[:space:]]+(test|check|clippy|build)|npm[[:space:]]+test|node[[:space:]]+--test|pytest|unittest|go[[:space:]]+(test|vet)|(unit|integration|regression)[[:space:]]+test|(add|write|run|fix)[[:space:]]+([[:alpha:]]+[[:space:]]+)?tests|test[[:space:]]+suite|(all|failing)[[:space:]]+tests|tests[[:space:]]+pass|AGENTS\.md|milestone|endpoint|rest[[:space:]]+api|graphql|sql[[:space:]]+injection|sqli|(^|[^[:alnum:]_])xss([^[:alnum:]_]|$)|middleware|database|schema|migration|implement[[:space:]]+|build[[:space:]]+(a|an|the)[[:space:]]+(app|api|server|service|cli|web|tool|library|crate|package))' PROMPT.md; then
+              printf '%s\n' "container"
+              return 0
+            fi
+          fi
+        fi
+
+        printf '%s\n' "codebase"
+      }
+
+      MODE="$(detect_factory_mode)"
 
       if [ "$MODE" = "container" ]; then
-        SCRIPT="/tmp/factory-verify.sh"
+        SCRIPT="${RALPH_FACTORY_VERIFY_SCRIPT:-/tmp/factory-verify.sh}"
         FAIL=""
         if [ ! -f "$SCRIPT" ] || [ ! -s "$SCRIPT" ]; then
           FAIL="missing or empty /tmp/factory-verify.sh"
