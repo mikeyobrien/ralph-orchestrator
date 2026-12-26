@@ -1110,24 +1110,48 @@ impl EventLoop {
     /// Returns true if a fallback event was injected, false if recovery is not possible.
     pub fn inject_fallback_event(&mut self) -> bool {
         // If a custom hat was last executing, target the fallback back to it
-        // This preserves hat context instead of always falling back to Ralph
-        let fallback_event = match &self.state.last_hat {
-            Some(hat_id) if hat_id.as_str() != "ralph" => {
-                let publishes = self.get_hat_publishes(hat_id);
+        // This preserves hat context instead of always falling back to Ralph.
+        // In multi-hat mode `state.last_hat` is `"ralph"` (the constant coordinator),
+        // so fall back to `last_active_hat_ids` to keep recovery scoped to the
+        // actual non-script hat that ran and avoid catch-all `ralph` leaks.
+        let target_hat = self
+            .state
+            .last_hat
+            .as_ref()
+            .filter(|hat_id| hat_id.as_str() != "ralph")
+            .or_else(|| {
+                self.state.last_active_hat_ids.iter().find(|hat_id| {
+                    hat_id.as_str() != "ralph"
+                        && self.registry.get(hat_id).is_some()
+                        && !self.is_script_hat(hat_id)
+                })
+            })
+            .cloned();
+
+        let fallback_event = match target_hat {
+            Some(hat_id) => {
+                let publishes = self.get_hat_publishes(&hat_id);
+                let failure_note = if self.state.consecutive_failures > 0 {
+                    " Note: the previous backend execution exited non-zero; inspect workspace state before continuing."
+                } else {
+                    ""
+                };
                 let payload = if publishes.is_empty() {
                     format!(
-                        "RECOVERY: Previous iteration by hat `{}` did not publish an event. \
+                        "RECOVERY: Previous iteration by hat `{}` did not publish an event.{} \
                          Emit exactly one valid next event via `ralph emit`, or stop only after \
                          publishing the configured completion event.",
-                        hat_id.as_str()
+                        hat_id.as_str(),
+                        failure_note
                     )
                 } else {
                     format!(
-                        "RECOVERY: Previous iteration by hat `{}` did not publish an event. \
+                        "RECOVERY: Previous iteration by hat `{}` did not publish an event.{} \
                          This failed because no event was emitted. Emit exactly ONE valid next \
                          event via `ralph emit`. Allowed topics: `{}`. Do not only write prose \
                          or update files. Stop immediately after emitting.",
                         hat_id.as_str(),
+                        failure_note,
                         publishes.join("`, `")
                     )
                 };
@@ -1136,9 +1160,9 @@ impl EventLoop {
                     hat = %hat_id.as_str(),
                     "Injecting fallback event to recover - targeting last hat with task.resume"
                 );
-                Event::new("task.resume", payload).with_target(hat_id.clone())
+                Event::new("task.resume", payload).with_target(hat_id)
             }
-            _ => {
+            None => {
                 debug!("Injecting fallback event to recover - triggering Ralph with task.resume");
                 Event::new(
                     "task.resume",

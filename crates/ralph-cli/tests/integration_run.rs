@@ -654,3 +654,421 @@ hats:
         "termination hook must report the executed hat, got: {payload}"
     );
 }
+
+#[cfg(unix)]
+fn write_default_publishes_factory_config(
+    temp_path: &Path,
+    backend_name: &str,
+    gate_counter_path: &Path,
+    max_consecutive_failures: u32,
+    extra_cli_yaml: &str,
+) {
+    let config = format!(
+        r#"
+cli:
+  backend: custom
+  command: "./{backend_name}"
+  prompt_mode: stdin
+{extra_cli_yaml}
+event_loop:
+  starting_event: "work.start"
+  completion_promise: LOOP_COMPLETE
+  required_events: ["checks.green"]
+  enforce_hat_scope: true
+  max_iterations: 8
+  max_runtime_seconds: 60
+  max_consecutive_failures: {max_consecutive_failures}
+core:
+  scratchpad:
+    enabled: false
+hats:
+  builder:
+    name: "Builder"
+    description: "Builds work"
+    triggers: ["work.start"]
+    publishes: ["verify.ready"]
+    default_publishes: "verify.ready"
+    max_activations: 5
+    instructions: "MARKER_BUILDER_HAT"
+  verify_gate:
+    name: "Verify Gate"
+    description: "Deterministic script gate"
+    triggers: ["verify.ready"]
+    publishes: ["checks.green"]
+    max_activations: 5
+    run: |
+      set -eu
+      c=0
+      if [ -f "{gate_counter}" ]; then
+        c=$(cat "{gate_counter}")
+      fi
+      c=$((c + 1))
+      printf '%s\n' "$c" > "{gate_counter}"
+      "$RALPH_BIN" emit "checks.green" "gate-pass-$c"
+  verifier:
+    name: "Verifier"
+    description: "Final verifier"
+    triggers: ["checks.green"]
+    publishes: ["LOOP_COMPLETE"]
+    max_activations: 3
+    instructions: "MARKER_VERIFIER_HAT"
+"#,
+        gate_counter = gate_counter_path.display()
+    );
+    std::fs::write(temp_path.join("ralph.yml"), config).expect("write ralph.yml");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_nonzero_backend_exit_suppresses_default_publishes_and_retries_same_hat() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let home_dir = TempDir::new().expect("temp home");
+    let temp_path = temp_dir.path();
+    let backend_script = temp_path.join("transient-fail-backend.sh");
+    let call_counter = temp_path.join("calls");
+    let gate_counter = temp_path.join("gate-runs");
+    let hat_log = temp_path.join("hat-log");
+
+    std::fs::write(
+        &backend_script,
+        format!(
+            r#"#!/bin/sh
+set -eu
+prompt=$(cat)
+n=0
+if [ -f "{calls}" ]; then
+  n=$(cat "{calls}")
+fi
+n=$((n + 1))
+printf '%s\n' "$n" > "{calls}"
+
+hat="unknown"
+case "$prompt" in
+  *MARKER_BUILDER_HAT*) hat="builder" ;;
+  *MARKER_VERIFIER_HAT*) hat="verifier" ;;
+esac
+gate_so_far=0
+if [ -f "{gate}" ]; then
+  gate_so_far=$(cat "{gate}")
+fi
+printf '%s:%s:gate=%s\n' "$n" "$hat" "$gate_so_far" >> "{hat_log}"
+
+case "$n" in
+  1)
+    # Simulate transient exit 75 (e.g. 503/502) without emitting any event.
+    exit 75
+    ;;
+  2)
+    # Retry of builder: emit verify.ready and succeed.
+    "{ralph}" emit "verify.ready" "built-after-retry"
+    ;;
+  *)
+    "{ralph}" emit "LOOP_COMPLETE" "verified"
+    ;;
+esac
+"#,
+            calls = call_counter.display(),
+            gate = gate_counter.display(),
+            hat_log = hat_log.display(),
+            ralph = env!("CARGO_BIN_EXE_ralph"),
+        ),
+    )
+    .expect("write backend script");
+    make_executable(&backend_script);
+
+    write_default_publishes_factory_config(
+        temp_path,
+        "transient-fail-backend.sh",
+        &gate_counter,
+        3,
+        "",
+    );
+
+    let output = run_ralph_with_home(
+        temp_path,
+        home_dir.path(),
+        &["run", "--no-tui", "--skip-preflight", "--prompt", "task"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "loop should recover and complete after transient exit 75.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let gate_runs = std::fs::read_to_string(&gate_counter).expect("read gate counter");
+    assert_eq!(
+        gate_runs.trim(),
+        "1",
+        "verify_gate must run only once (never after the exit-75 failure)"
+    );
+
+    let logged_hats = std::fs::read_to_string(&hat_log).expect("read hat log");
+    let lines: Vec<&str> = logged_hats.lines().collect();
+    assert_eq!(
+        lines,
+        vec!["1:builder:gate=0", "2:builder:gate=0", "3:verifier:gate=1"],
+        "retry must stay scoped to builder (zero catch-all ralph leak) before verify_gate runs"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_repeated_nonzero_backend_exits_trip_consecutive_failures_without_default_publishes() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let home_dir = TempDir::new().expect("temp home");
+    let temp_path = temp_dir.path();
+    let backend_script = temp_path.join("always-fail-backend.sh");
+    let call_counter = temp_path.join("calls");
+    let gate_counter = temp_path.join("gate-runs");
+    let hat_log = temp_path.join("hat-log");
+
+    std::fs::write(
+        &backend_script,
+        format!(
+            r#"#!/bin/sh
+set -eu
+prompt=$(cat)
+n=0
+if [ -f "{calls}" ]; then
+  n=$(cat "{calls}")
+fi
+n=$((n + 1))
+printf '%s\n' "$n" > "{calls}"
+
+hat="unknown"
+case "$prompt" in
+  *MARKER_BUILDER_HAT*) hat="builder" ;;
+  *MARKER_VERIFIER_HAT*) hat="verifier" ;;
+esac
+printf '%s:%s\n' "$n" "$hat" >> "{hat_log}"
+exit 75
+"#,
+            calls = call_counter.display(),
+            hat_log = hat_log.display(),
+        ),
+    )
+    .expect("write backend script");
+    make_executable(&backend_script);
+
+    write_default_publishes_factory_config(
+        temp_path,
+        "always-fail-backend.sh",
+        &gate_counter,
+        2,
+        "",
+    );
+
+    let output = run_ralph_with_home(
+        temp_path,
+        home_dir.path(),
+        &["run", "--no-tui", "--skip-preflight", "--prompt", "task"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "repeated non-zero exits must terminate via consecutive_failures.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !gate_counter.exists(),
+        "verify_gate must never be activated via default_publishes on failing turns"
+    );
+    let logged_hats = std::fs::read_to_string(&hat_log).expect("read hat log");
+    let lines: Vec<&str> = logged_hats.lines().collect();
+    assert_eq!(
+        lines,
+        vec!["1:builder", "2:builder"],
+        "both attempts must stay on builder with zero catch-all ralph leaks"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_zero_exit_without_events_still_injects_default_publishes() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let home_dir = TempDir::new().expect("temp home");
+    let temp_path = temp_dir.path();
+    let backend_script = temp_path.join("silent-zero-backend.sh");
+    let call_counter = temp_path.join("calls");
+    let gate_counter = temp_path.join("gate-runs");
+
+    std::fs::write(
+        &backend_script,
+        format!(
+            r#"#!/bin/sh
+set -eu
+cat >/dev/null
+n=0
+if [ -f "{calls}" ]; then
+  n=$(cat "{calls}")
+fi
+n=$((n + 1))
+printf '%s\n' "$n" > "{calls}"
+if [ "$n" -eq 1 ]; then
+  # Exit 0 without emitting: default_publishes ("verify.ready") must fire.
+  exit 0
+fi
+"{ralph}" emit "LOOP_COMPLETE" "done"
+"#,
+            calls = call_counter.display(),
+            ralph = env!("CARGO_BIN_EXE_ralph"),
+        ),
+    )
+    .expect("write backend script");
+    make_executable(&backend_script);
+
+    write_default_publishes_factory_config(
+        temp_path,
+        "silent-zero-backend.sh",
+        &gate_counter,
+        3,
+        "",
+    );
+
+    let output = run_ralph_with_home(
+        temp_path,
+        home_dir.path(),
+        &["run", "--no-tui", "--skip-preflight", "--prompt", "task"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "exit 0 without events must still route via default_publishes.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let gate_runs = std::fs::read_to_string(&gate_counter).expect("read gate counter");
+    assert_eq!(gate_runs.trim(), "1");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_nonzero_exit_with_valid_durable_event_still_routes_normally() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let home_dir = TempDir::new().expect("temp home");
+    let temp_path = temp_dir.path();
+    let backend_script = temp_path.join("emit-then-fail-backend.sh");
+    let call_counter = temp_path.join("calls");
+    let gate_counter = temp_path.join("gate-runs");
+
+    std::fs::write(
+        &backend_script,
+        format!(
+            r#"#!/bin/sh
+set -eu
+cat >/dev/null
+n=0
+if [ -f "{calls}" ]; then
+  n=$(cat "{calls}")
+fi
+n=$((n + 1))
+printf '%s\n' "$n" > "{calls}"
+if [ "$n" -eq 1 ]; then
+  "{ralph}" emit "verify.ready" "durable-event-before-crash"
+  exit 75
+fi
+"{ralph}" emit "LOOP_COMPLETE" "verified"
+"#,
+            calls = call_counter.display(),
+            ralph = env!("CARGO_BIN_EXE_ralph"),
+        ),
+    )
+    .expect("write backend script");
+    make_executable(&backend_script);
+
+    write_default_publishes_factory_config(
+        temp_path,
+        "emit-then-fail-backend.sh",
+        &gate_counter,
+        3,
+        "",
+    );
+
+    let output = run_ralph_with_home(
+        temp_path,
+        home_dir.path(),
+        &["run", "--no-tui", "--skip-preflight", "--prompt", "task"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "valid durable event written before non-zero exit must route normally.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let gate_runs = std::fs::read_to_string(&gate_counter).expect("read gate counter");
+    assert_eq!(gate_runs.trim(), "1");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_post_event_grace_expired_honors_durable_event_and_suppresses_default_without_event() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let home_dir = TempDir::new().expect("temp home");
+    let temp_path = temp_dir.path();
+    let backend_script = temp_path.join("grace-backend.sh");
+    let call_counter = temp_path.join("calls");
+    let gate_counter = temp_path.join("gate-runs");
+
+    std::fs::write(
+        &backend_script,
+        format!(
+            r#"#!/bin/sh
+set -eu
+cat >/dev/null
+n=0
+if [ -f "{calls}" ]; then
+  n=$(cat "{calls}")
+fi
+n=$((n + 1))
+printf '%s\n' "$n" > "{calls}"
+case "$n" in
+  1)
+    # Fake emit text only -> post-event grace expires with NO durable JSONL event.
+    # default_publishes must be suppressed; verify_gate must NOT run yet.
+    printf 'Event emitted: verify.ready\n'
+    sleep 30
+    ;;
+  2)
+    # Real durable event followed by hang -> post-event grace expires, durable event
+    # is honored and consecutive_failures reconciles to 0.
+    "{ralph}" emit "verify.ready" "durable-before-grace"
+    sleep 30
+    ;;
+  *)
+    "{ralph}" emit "LOOP_COMPLETE" "verified"
+    ;;
+esac
+"#,
+            calls = call_counter.display(),
+            ralph = env!("CARGO_BIN_EXE_ralph"),
+        ),
+    )
+    .expect("write backend script");
+    make_executable(&backend_script);
+
+    write_default_publishes_factory_config(
+        temp_path,
+        "grace-backend.sh",
+        &gate_counter,
+        2,
+        "  post_event_grace_seconds: 1\n",
+    );
+
+    let output = run_ralph_with_home(
+        temp_path,
+        home_dir.path(),
+        &["run", "--no-tui", "--skip-preflight", "--prompt", "task"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "post-event grace should suppress default_publishes without durable event and honor durable event on retry.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let gate_runs = std::fs::read_to_string(&gate_counter).expect("read gate counter");
+    assert_eq!(
+        gate_runs.trim(),
+        "1",
+        "verify_gate must run exactly once (only for the durable event, never for fake grace expiry)"
+    );
+}

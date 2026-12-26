@@ -3611,6 +3611,57 @@ hats:
 }
 
 #[test]
+fn test_inject_fallback_event_targets_last_active_hat_in_multi_hat_mode() {
+    let yaml = r#"
+event_loop:
+  starting_event: "work.start"
+  enforce_hat_scope: true
+hats:
+  builder:
+    name: "Builder"
+    triggers: ["work.start"]
+    publishes: ["verify.ready"]
+    default_publishes: "verify.ready"
+  verify_gate:
+    name: "Verify Gate"
+    triggers: ["verify.ready"]
+    publishes: ["checks.green"]
+    run: "true"
+"#;
+    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+    let mut event_loop = EventLoop::new(config);
+
+    // Simulate multi-hat execution where next_hat() returned "ralph" while
+    // `builder` was the active custom hat, and the backend exited non-zero.
+    event_loop.state.last_active_hat_ids = vec![HatId::new("builder")];
+    event_loop.process_output(&HatId::new("ralph"), "", false);
+
+    assert!(event_loop.inject_fallback_event());
+
+    let builder_id = HatId::new("builder");
+    let pending = event_loop
+        .bus
+        .peek_pending(&builder_id)
+        .expect("builder should receive targeted recovery event");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].topic.as_str(), "task.resume");
+    assert_eq!(
+        pending[0].target.as_ref().map(|id| id.as_str()),
+        Some("builder")
+    );
+    assert!(
+        pending[0].payload.contains("exited non-zero"),
+        "Fallback payload should note non-zero exit: {}",
+        pending[0].payload
+    );
+
+    // Active hat resolution stays scoped to builder — zero catch-all `ralph` leak.
+    assert_eq!(event_loop.get_active_hat_id().as_str(), "builder");
+    let ralph_pending = event_loop.bus.peek_pending(&HatId::new("ralph"));
+    assert!(ralph_pending.is_none_or(|events| events.is_empty()));
+}
+
+#[test]
 fn test_inject_fallback_event_defaults_to_ralph() {
     let mut event_loop = EventLoop::new(RalphConfig::default());
     event_loop.state.last_hat = None;

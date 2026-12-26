@@ -1646,26 +1646,14 @@ pub(crate) async fn run_loop_impl(
                 agent_wrote_events || emitted_promise || !wave_events.is_empty(),
                 script_discarded_events,
             );
-        } else if !agent_wrote_events && wave_events.is_empty() {
-            // Inject default_publishes for active hats only when agent wrote no events.
-            // Prefer the displayed execution hat first so a non-emitting turn still
-            // falls back to the hat the user actually saw in the banner.
-            let mut fallback_hats = Vec::new();
-            if display_hat.as_str() != "ralph" {
-                fallback_hats.push(display_hat.clone());
-            }
-            for active_hat_id in event_loop.state().last_active_hat_ids.clone() {
-                if !fallback_hats.contains(&active_hat_id) {
-                    fallback_hats.push(active_hat_id);
-                }
-            }
-
-            for active_hat_id in &fallback_hats {
-                event_loop.check_default_publishes(active_hat_id);
-                if event_loop.has_pending_events() {
-                    break; // One default is sufficient
-                }
-            }
+        } else {
+            maybe_inject_default_publishes(
+                &mut event_loop,
+                &display_hat,
+                success,
+                agent_wrote_events,
+                !wave_events.is_empty(),
+            );
         }
 
         // Check cancellation first (no chain validation) — takes priority over completion
@@ -2091,6 +2079,55 @@ fn show_script_output(
             println!("{line}");
         }
     }
+}
+
+/// Injects `default_publishes` for a non-script hat turn that succeeded
+/// (`exit 0`) without emitting any regular or wave events.
+///
+/// When a non-script backend exits non-zero (`!success`) without emitting valid
+/// events, `default_publishes` is suppressed so downstream hats do not spin on
+/// failed/empty work; Ralph's consecutive-failure and fallback recovery path
+/// handles retries and termination instead.
+fn maybe_inject_default_publishes(
+    event_loop: &mut EventLoop,
+    display_hat: &HatId,
+    success: bool,
+    agent_wrote_events: bool,
+    has_wave_events: bool,
+) -> bool {
+    if agent_wrote_events || has_wave_events {
+        return false;
+    }
+
+    if !success {
+        warn!(
+            hat = %display_hat.as_str(),
+            consecutive_failures = event_loop.state().consecutive_failures,
+            "Backend exited non-zero without emitting events; suppressing default_publishes"
+        );
+        return false;
+    }
+
+    // Prefer the displayed execution hat first so a non-emitting turn still
+    // falls back to the hat the user actually saw in the banner.
+    let mut fallback_hats = Vec::new();
+    if display_hat.as_str() != "ralph" {
+        fallback_hats.push(display_hat.clone());
+    }
+    for active_hat_id in event_loop.state().last_active_hat_ids.clone() {
+        if !fallback_hats.contains(&active_hat_id) {
+            fallback_hats.push(active_hat_id);
+        }
+    }
+
+    for active_hat_id in &fallback_hats {
+        event_loop.check_default_publishes(active_hat_id);
+        if event_loop.has_pending_events() {
+            return true; // One default is sufficient
+        }
+    }
+
+    false
 }
 
 /// Publishes what a script hat run leads to, once its emitted events have
@@ -12685,5 +12722,81 @@ hats:
                 captured.args
             );
         }
+    }
+
+    fn make_default_publishes_test_loop() -> EventLoop {
+        let yaml = r#"
+event_loop:
+  starting_event: "work.start"
+  enforce_hat_scope: true
+hats:
+  builder:
+    name: "Builder"
+    triggers: ["work.start"]
+    publishes: ["verify.ready"]
+    default_publishes: "verify.ready"
+  verify_gate:
+    name: "Verify Gate"
+    triggers: ["verify.ready"]
+    publishes: ["checks.green"]
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).expect("parse yaml");
+        EventLoop::new(config)
+    }
+
+    #[test]
+    fn test_maybe_inject_default_publishes_suppresses_on_nonzero_exit() {
+        let mut event_loop = make_default_publishes_test_loop();
+        let builder = HatId::new("builder");
+        event_loop.process_output(&HatId::new("ralph"), "", false);
+
+        let injected =
+            maybe_inject_default_publishes(&mut event_loop, &builder, false, false, false);
+        assert!(
+            !injected,
+            "non-zero backend exit without events must suppress default_publishes"
+        );
+        assert!(
+            !event_loop.has_pending_events(),
+            "suppressed default_publishes must not enqueue verify.ready"
+        );
+    }
+
+    #[test]
+    fn test_maybe_inject_default_publishes_injects_on_zero_exit_without_events() {
+        let mut event_loop = make_default_publishes_test_loop();
+        let builder = HatId::new("builder");
+        event_loop.process_output(&HatId::new("ralph"), "", true);
+
+        let injected =
+            maybe_inject_default_publishes(&mut event_loop, &builder, true, false, false);
+        assert!(
+            injected,
+            "exit 0 without events should still inject default_publishes"
+        );
+        assert!(event_loop.has_pending_events());
+        assert_eq!(event_loop.get_active_hat_id().as_str(), "verify_gate");
+    }
+
+    #[test]
+    fn test_maybe_inject_default_publishes_skips_when_events_or_waves_present() {
+        let mut event_loop = make_default_publishes_test_loop();
+        let builder = HatId::new("builder");
+
+        assert!(!maybe_inject_default_publishes(
+            &mut event_loop,
+            &builder,
+            true,
+            true,
+            false
+        ));
+        assert!(!maybe_inject_default_publishes(
+            &mut event_loop,
+            &builder,
+            true,
+            false,
+            true
+        ));
+        assert!(!event_loop.has_pending_events());
     }
 }
