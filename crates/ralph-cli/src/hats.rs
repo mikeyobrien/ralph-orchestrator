@@ -52,11 +52,10 @@ pub enum HatsCommands {
     },
     /// Display hat topology graph
     Graph {
-        /// Output format (unicode, ascii, compact, mermaid)
+        /// Render unicode, ascii, compact or mermaid locally. Only ai calls a model and uses tokens.
         #[arg(long, default_value = "unicode")]
         format: GraphFormat,
-        /// Backend for AI-generated diagrams (a catalogued backend id or `custom`;
-        /// run `ralph doctor` for the full list)
+        /// Backend for --format ai (ignored for local formats)
         #[arg(short = 'b', long = "backend")]
         backend: Option<String>,
     },
@@ -89,15 +88,17 @@ pub enum HatsCommands {
 
 #[derive(ValueEnum, Clone, Debug, Default)]
 pub enum GraphFormat {
-    /// Unicode box-drawing characters (┌─┐│└┘▶) - best appearance
+    /// Local graph with Unicode branches and arrows
     #[default]
     Unicode,
-    /// Pure ASCII characters (+--| chars) - maximum compatibility
+    /// Local graph with ASCII branches and arrows
     Ascii,
-    /// Compact single-glyph nodes - minimal output
+    /// Local compact text graph
     Compact,
-    /// Raw Mermaid syntax - for external rendering tools
+    /// Local Mermaid syntax for external rendering tools
     Mermaid,
+    /// Generate a diagram with a model (uses tokens)
+    Ai,
 }
 
 #[derive(ValueEnum, Clone, Debug, Default)]
@@ -935,9 +936,59 @@ fn graph_hats<W: Write>(
             write!(writer, "{}", generate_compact_graph(registry))?;
         }
         GraphFormat::Unicode | GraphFormat::Ascii => {
-            // Generate diagram via AI backend
+            write_hat_tree(writer, registry, matches!(format, GraphFormat::Unicode))?;
+        }
+        GraphFormat::Ai => {
             let rendered = render_hat_dag_via_ai(config, registry, backend_override)?;
             write!(writer, "{}", rendered)?;
+        }
+    }
+    Ok(())
+}
+
+fn graph_label(hat: &ralph_proto::Hat) -> &str {
+    if hat.name.is_empty() {
+        hat.id.as_str()
+    } else {
+        &hat.name
+    }
+}
+
+fn write_hat_tree<W: Write>(writer: &mut W, registry: &HatRegistry, unicode: bool) -> Result<()> {
+    if registry.is_empty() {
+        writeln!(writer, "No hats configured.")?;
+        return Ok(());
+    }
+    let (branch, last, stem, incoming, outgoing) = if unicode {
+        ("├──", "└──", "│", "←", "→")
+    } else {
+        ("+--", "\\--", "|", "<-", "->")
+    };
+    writeln!(writer, "task.start {outgoing} Ralph")?;
+    let mut hats = registry.all().peekable();
+    while let Some(hat) = hats.next() {
+        let (fork, prefix) = if hats.peek().is_some() {
+            (branch, stem)
+        } else {
+            (last, " ")
+        };
+        writeln!(writer, "{fork} {}", graph_label(hat))?;
+        for trigger in &hat.subscriptions {
+            writeln!(writer, "{prefix}   {incoming} {}", trigger.as_str())?;
+        }
+        for event in &hat.publishes {
+            write!(writer, "{prefix}   {outgoing} {}", event.as_str())?;
+            let mut targets = registry
+                .all()
+                .filter(|target| target.id != hat.id && target.is_subscribed(event))
+                .map(graph_label);
+            if let Some(first) = targets.next() {
+                write!(writer, " {outgoing} {first}")?;
+                for other in targets {
+                    write!(writer, ", {other}")?;
+                }
+            }
+            writeln!(writer)?;
         }
     }
     Ok(())
@@ -1393,10 +1444,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires live AI backend"]
     fn test_graph_hats_ascii() {
         let mut registry = HatRegistry::new();
         registry.register(mock_hat("Builder", &["build.task"], &["build.done"]));
+        registry.register(mock_hat("Reviewer", &["build.*"], &["build.task"]));
 
         let config = RalphConfig::default();
         let mut buf = Vec::new();
@@ -1404,24 +1455,30 @@ mod tests {
         graph_hats(&mut buf, &config, &registry, GraphFormat::Ascii, None).unwrap();
         let output = String::from_utf8(buf).unwrap();
 
-        // AI-generated output should contain the node names
-        assert!(output.contains("Builder") || output.contains("Ralph"));
+        assert!(output.is_ascii());
+        assert!(output.contains("task.start -> Ralph"));
+        assert!(output.contains("+-- Builder\n|   <- build.task\n|   -> build.done -> Reviewer"));
+        assert!(output.contains("\\-- Reviewer\n    <- build.*\n    -> build.task -> Builder"));
     }
 
     #[test]
-    #[ignore = "requires live AI backend"]
     fn test_graph_hats_unicode() {
         let mut registry = HatRegistry::new();
-        registry.register(mock_hat("Coder", &["code.task"], &["code.done"]));
-
-        let config = RalphConfig::default();
         let mut buf = Vec::new();
+        write_hat_tree(&mut buf, &registry, true).unwrap();
+        assert_eq!(buf, b"No hats configured.\n");
 
-        graph_hats(&mut buf, &config, &registry, GraphFormat::Unicode, None).unwrap();
-        let output = String::from_utf8(buf).unwrap();
-
-        // AI-generated output should contain node names
-        assert!(output.contains("Coder") || output.contains("Ralph"));
+        registry.register(Hat::new("coder", "開発"));
+        registry.register(Hat::new("reviewer", ""));
+        buf.clear();
+        write_hat_tree(&mut buf, &registry, true).unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "task.start → Ralph\n├── 開発\n└── reviewer\n"
+        );
+        let mut ascii = Vec::new();
+        write_hat_tree(&mut ascii, &registry, false).unwrap();
+        assert!(String::from_utf8(ascii).unwrap().contains("+-- 開発"));
     }
 
     #[test]

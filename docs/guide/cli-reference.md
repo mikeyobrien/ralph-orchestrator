@@ -323,7 +323,12 @@ ralph hats [OPTIONS] [COMMAND]
 - `list [--format table|json]`
 - `show <name>`
 - `validate [-i|--instructions]`
-- `graph [--format unicode|ascii|compact|mermaid] [--backend <backend>]`
+- `graph [--format unicode|ascii|compact|mermaid|ai] [--backend <backend>]`
+
+`graph` renders `unicode` (default), `ascii`, `compact`, and `mermaid` locally.
+In Unicode and ASCII graphs, incoming arrows show triggers and outgoing arrows
+show published events and their subscribers. Only `--format ai` calls a model
+and uses tokens. Use `--backend` to select the model backend for that format.
 
 `validate` checks topology only: starting event has a subscriber, published
 events have subscribers, dead ends. `-i/--instructions` adds instruction sanity
