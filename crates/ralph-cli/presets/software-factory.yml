@@ -6,7 +6,7 @@
 #   - -21.2% median effective tokens and -27.8% median wall time vs lever-first v2
 #   - +26.8% more tests written (12.3 vs 9.7 avg), 0 rework events
 #
-# Hardening over v1 (TB2 hard-subset A/B timeout-cascade fix & v2.2 maintenance guard):
+# Hardening over v1 (TB2 hard-subset A/B timeout-cascade fix & v2.2 mature-repo polish):
 #   - Scaled per-hat timeouts for real engineering tasks: builder.timeout 720s
 #     (180s headroom inside 900s-native tasks), upgrader.timeout 300s,
 #     verifier.timeout 300s (probe 120s, verify_gate 180s)
@@ -20,6 +20,18 @@
 #     emit `upgrade.passed` immediately (0 LLM tokens) and verify via
 #     `/tmp/factory-verify.sh`. Real software repositories (`M0`/`M1`/`M2`
 #     Node/Python/Go/Rust crates) keep full Phase 1 empirical upgrades intact.
+#   - Mature-repo polish in `probe`, `verify_gate`, and `gates.LOOP_COMPLETE`:
+#       * Polyglot manifest ordering: `Cargo.toml` and `go.mod` take precedence
+#         over auxiliary `package.json`; TypeScript/Node/Pi-Roam plugins support
+#         `.ts`/`.tsx`/`.jsx` tests, `tsc --noEmit -p .`, and `esbuild` builds.
+#       * Diff-scoped skip-marker checks: in git repos with `HEAD`, flag only
+#         newly added skip/ignore markers in `git diff HEAD` (plus untracked test
+#         files) so pre-existing opt-in `#[ignore]` live tests do not false-fail.
+#       * Static-ternary HTML exclusion: allow pure static string ternaries like
+#         `${cond ? 'a' : 'b'}` while keeping `${userInput}` XSS fail-closed.
+#       * Mature-repo `AGENTS.md` policy: warn instead of failing when an existing
+#         tracked `HEAD:AGENTS.md` already exceeded 50 lines (without runaway
+#         growth), while keeping new/greenfield `AGENTS.md` bounded to 1..50 lines.
 #   - Shallow, targeted `upgrader` (only fixes probe JSON `failures`) and concise
 #     read-only `verifier` (1-2 fast probes without duplicating `verify_gate`).
 #   - Multi-milestone budgets: builder.max_activations 8, verifier.max_activations 4,
@@ -183,12 +195,20 @@ gates:
             skip_dirs = {".git", "node_modules", "data", "target", ".ralph", ".venv", "venv", "__pycache__", "dist", "build"}
             src_exts = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".rs", ".go", ".sh"}
             js_exts = {".js", ".mjs", ".cjs"}
+            node_test_exts = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
             failures = []
+            warnings = []
 
             def is_test_path(p: pathlib.Path) -> bool:
                 parts = set(p.relative_to(root).parts)
                 name = p.name.lower()
                 return bool(parts & {"test", "tests", "__tests__"}) or ".test." in name or "_test." in name or (name.startswith("test_") and p.suffix == ".py")
+
+            def find_node_bin(name: str):
+                local = root / "node_modules" / ".bin" / name
+                if local.is_file() and os.access(local, os.X_OK):
+                    return str(local)
+                return shutil.which(name)
 
             def iter_files():
                 for dirpath, dirnames, filenames in os.walk(root):
@@ -201,6 +221,12 @@ gates:
             prod_files = [p for p in src_files if not is_test_path(p)]
             test_files = [p for p in src_files if is_test_path(p)]
 
+            has_git_head = False
+            if shutil.which("git"):
+                in_git = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=root, capture_output=True).returncode == 0
+                if in_git:
+                    has_git_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=root, capture_output=True).returncode == 0
+
             gi = root / ".gitignore"
             if not gi.is_file() or not gi.read_text(encoding="utf-8", errors="replace").strip():
                 failures.append("missing or empty .gitignore")
@@ -210,8 +236,18 @@ gates:
                 failures.append("missing AGENTS.md")
             else:
                 am_lines = len(am.read_text(encoding="utf-8", errors="replace").rstrip("\n").splitlines())
-                if am_lines == 0 or am_lines > 50:
-                    failures.append(f"AGENTS.md has {am_lines} lines (must be 1..50)")
+                if am_lines == 0:
+                    failures.append("AGENTS.md is empty (must be 1..50 lines for new repos)")
+                elif am_lines > 50:
+                    head_am_lines = 0
+                    if has_git_head:
+                        r_am = subprocess.run(["git", "show", "HEAD:AGENTS.md"], cwd=root, capture_output=True, text=True)
+                        if r_am.returncode == 0:
+                            head_am_lines = len(r_am.stdout.rstrip("\n").splitlines())
+                    if head_am_lines > 50 and am_lines <= head_am_lines + 20:
+                        warnings.append(f"AGENTS.md has {am_lines} lines (allowed for mature repo; HEAD had {head_am_lines} lines)")
+                    else:
+                        failures.append(f"AGENTS.md has {am_lines} lines (must be 1..50)")
 
             for p in all_files:
                 rel = p.relative_to(root).as_posix()
@@ -230,6 +266,9 @@ gates:
             ]
             sqli_re = re.compile(r"\b(?:db|conn|client|sqlite)\.(?:exec|prepare|query)\(\s*`[^`]*\$\{", re.S)
             interp_re = re.compile(r"\$\{([^}]+)\}")
+            static_ternary_re = re.compile(
+                r"^[^?]+\?\s*(?:'[A-Za-z0-9_=:.,\s/-]*'|\"[A-Za-z0-9_=:.,\s/-]*\")\s*:\s*(?:'[A-Za-z0-9_=:.,\s/-]*'|\"[A-Za-z0-9_=:.,\s/-]*\")$"
+            )
             safe_expr_re = re.compile(
                 r"^(?:\s*(?:escapeHtml|escapeHTML|htmlEscape|escape|esc|encodeURIComponent|format\w+|Number|Boolean|Math\.\w+)\s*\(|"
                 r"\s*[\w$.]*Html\b|\s*[\w$.]*HTML\b|\s*(?:\w+\.)*(?:quantity|qty|count|index|length|statusCode|port)\b)"
@@ -250,27 +289,60 @@ gates:
                     for m in html_tpl_re.finditer(txt):
                         for im in interp_re.finditer(m.group(0)):
                             expr = im.group(1).strip()
-                            if expr in safe_vars:
+                            if expr in safe_vars or static_ternary_re.match(expr):
                                 continue
                             if not safe_expr_re.match(expr):
                                 failures.append(f"possible unescaped HTML interpolation ${{{expr[:40]}}} in {rel}")
                                 break
 
-            skip_re = re.compile(r"(?:\b(?:it|test|describe)\.(?:skip|only)\s*\(|pytest\.mark\.(?:skip|xfail)|#\[ignore\b|\bt\.Skip\s*\()")
-            for p in test_files:
-                rel = p.relative_to(root).as_posix()
-                txt = p.read_text(encoding="utf-8", errors="replace")
-                if skip_re.search(txt):
-                    failures.append(f"skipped/focused test marker in {rel}")
-
-            if shutil.which("git"):
-                in_git = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=root, capture_output=True).returncode == 0
-                if in_git:
-                    diff = subprocess.run(["git", "diff", "HEAD", "--unified=0"], cwd=root, capture_output=True, text=True)
-                    if diff.returncode == 0:
-                        added = "\n".join(ln[1:] for ln in diff.stdout.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
-                        if re.search(r"(?:@ts-ignore|@ts-nocheck|eslint-disable|#\s*noqa\b|#\s*type:\s*ignore\b)", added):
-                            failures.append("newly added lint/type suppression in git diff")
+            skip_re = re.compile(r"(?:\b(?:it|test|describe)\.(?:skip|only)\s*\(|pytest\.mark\.(?:skip|xfail)|#\[ignore\b|\bt\.[Ss]kip\s*\()")
+            added_skip_marker = False
+            if has_git_head:
+                diff = subprocess.run(["git", "diff", "HEAD", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0"], cwd=root, capture_output=True, text=True)
+                if diff.returncode == 0:
+                    cur_file = None
+                    added_all = []
+                    flagged_skip_files = set()
+                    for ln in diff.stdout.splitlines():
+                        if ln.startswith("+++ b/"):
+                            cur_file = ln[6:]
+                            continue
+                        if ln.startswith("+++ "):
+                            cur_file = None
+                            continue
+                        if ln.startswith("+") and not ln.startswith("+++"):
+                            content = ln[1:]
+                            added_all.append(content)
+                            if cur_file:
+                                p_cur = root / cur_file
+                                if (is_test_path(p_cur) or p_cur.suffix == ".rs") and skip_re.search(content):
+                                    added_skip_marker = True
+                                    if cur_file not in flagged_skip_files:
+                                        flagged_skip_files.add(cur_file)
+                                        failures.append(f"newly added skipped/focused test marker in {cur_file}")
+                    if re.search(r"(?:@ts-ignore|@ts-nocheck|eslint-disable|#\s*noqa\b|#\s*type:\s*ignore\b)", "\n".join(added_all)):
+                        failures.append("newly added lint/type suppression in git diff")
+                untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=root, capture_output=True, text=True)
+                if untracked.returncode == 0:
+                    for rel_u in untracked.stdout.splitlines():
+                        p_u = root / rel_u
+                        if (
+                            p_u.is_file()
+                            and not (set(p_u.relative_to(root).parts) & skip_dirs)
+                            and p_u.suffix in src_exts
+                            and is_test_path(p_u)
+                        ):
+                            txt_u = p_u.read_text(encoding="utf-8", errors="replace")
+                            if skip_re.search(txt_u):
+                                added_skip_marker = True
+                                failures.append(f"skipped/focused test marker in untracked test file {rel_u}")
+            else:
+                for p in test_files:
+                    rel = p.relative_to(root).as_posix()
+                    txt = p.read_text(encoding="utf-8", errors="replace")
+                    if skip_re.search(txt):
+                        added_skip_marker = True
+                        failures.append(f"skipped/focused test marker in {rel}")
 
             if not src_files:
                 failures.append("no source files found")
@@ -289,42 +361,103 @@ gates:
                         ast.parse(p.read_text(encoding="utf-8", errors="replace"), filename=str(p))
                     except SyntaxError as exc:
                         failures.append(f"python syntax error in {p.relative_to(root).as_posix()}: {exc.msg}")
-            if (root / "Cargo.toml").is_file() and shutil.which("cargo"):
+            has_cargo = (root / "Cargo.toml").is_file() and bool(shutil.which("cargo"))
+            has_go = (root / "go.mod").is_file() and bool(shutil.which("go"))
+            has_py_tests = any(p.suffix == ".py" for p in test_files)
+            has_node_tests = any(p.suffix in node_test_exts for p in test_files)
+            pkg_json = root / "package.json"
+            pkg = {}
+            pkg_valid = False
+            if pkg_json.is_file():
+                try:
+                    pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+                    pkg_valid = True
+                except Exception as exc:
+                    if not has_cargo and not has_go:
+                        failures.append(f"invalid package.json: {exc}")
+            pkg_scripts = (pkg.get("scripts") or {}) if pkg_valid else {}
+
+            if has_cargo:
                 try:
                     r = subprocess.run(["cargo", "check", "--offline"], cwd=root, capture_output=True, text=True, timeout=120)
                     if r.returncode != 0:
                         failures.append(f"cargo check failed: {(r.stderr or r.stdout).strip()[-250:]}")
                 except subprocess.TimeoutExpired:
                     failures.append("cargo check timed out after 120s")
-            if (root / "go.mod").is_file() and shutil.which("go"):
+            if has_go:
                 try:
                     r = subprocess.run(["go", "vet", "./..."], cwd=root, capture_output=True, text=True, timeout=120)
                     if r.returncode != 0:
                         failures.append(f"go vet failed: {(r.stderr or r.stdout).strip()[-250:]}")
                 except subprocess.TimeoutExpired:
                     failures.append("go vet timed out after 120s")
+            if not has_cargo and not has_go and (root / "tsconfig.json").is_file():
+                tsc_bin = find_node_bin("tsc")
+                if tsc_bin:
+                    try:
+                        r = subprocess.run([tsc_bin, "--noEmit", "-p", "."], cwd=root, capture_output=True, text=True, timeout=60)
+                        if r.returncode != 0:
+                            failures.append(f"tsc --noEmit failed: {(r.stderr or r.stdout).strip()[-250:]}")
+                    except subprocess.TimeoutExpired:
+                        failures.append("tsc --noEmit timed out after 60s")
+            if not has_cargo and not has_go and pkg_valid and shutil.which("npm"):
+                build_script = str(pkg_scripts.get("build") or "").strip()
+                if build_script and re.search(r"\besbuild\b", build_script) and find_node_bin("esbuild"):
+                    try:
+                        r = subprocess.run(["npm", "run", "build", "--silent"], cwd=root, capture_output=True, text=True, timeout=60)
+                        if r.returncode != 0:
+                            failures.append(f"esbuild build failed: {(r.stderr or r.stdout).strip()[-250:]}")
+                    except subprocess.TimeoutExpired:
+                        failures.append("esbuild build timed out after 60s")
 
             ran_tests = False
             passed_tests = 0
-            pkg_json = root / "package.json"
             verify_sh = root / "scripts" / "verify.sh"
-            if pkg_json.is_file() and shutil.which("node"):
+            if has_cargo:
+                ran_tests = True
                 try:
-                    pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
-                except Exception as exc:
-                    pkg = {}
-                    failures.append(f"invalid package.json: {exc}")
-                test_script = str((pkg.get("scripts") or {}).get("test") or "").strip()
-                has_node_tests = any(p.suffix in js_exts for p in test_files)
-                if not test_script or "no test specified" in test_script.lower():
+                    r = subprocess.run(["cargo", "test", "--offline"], cwd=root, capture_output=True, text=True, timeout=120)
+                    out = (r.stdout or "") + "\n" + (r.stderr or "")
+                    passed = sum(int(x) for x in re.findall(r"test result: ok\.\s+(\d+)\s+passed", out))
+                    ignored = sum(int(x) for x in re.findall(r"(\d+)\s+ignored", out))
+                    if r.returncode != 0:
+                        failures.append(f"cargo test failed: {out.strip()[-300:]}")
+                    elif passed < 1:
+                        failures.append("vacuous cargo test run (0 passed)")
+                    elif ignored > 0 and (not has_git_head or added_skip_marker):
+                        failures.append(f"ignored cargo tests detected ({ignored})")
+                    else:
+                        passed_tests += passed
+                except subprocess.TimeoutExpired:
+                    failures.append("cargo test timed out after 120s")
+            elif has_go:
+                ran_tests = True
+                try:
+                    r = subprocess.run(["go", "test", "-v", "./..."], cwd=root, capture_output=True, text=True, timeout=120)
+                    out = (r.stdout or "") + "\n" + (r.stderr or "")
+                    passed = len(re.findall(r"^--- PASS:", out, re.M))
+                    skipped = len(re.findall(r"^--- SKIP:", out, re.M))
+                    if r.returncode != 0 or passed < 1:
+                        failures.append(f"go test failed or empty (rc={r.returncode}, passed={passed}): {out.strip()[-300:]}")
+                    elif skipped > 0 and (not has_git_head or added_skip_marker):
+                        failures.append(f"skipped go tests detected ({skipped})")
+                    else:
+                        passed_tests += passed
+                except subprocess.TimeoutExpired:
+                    failures.append("go test timed out after 120s")
+            elif pkg_json.is_file() and shutil.which("node") and (has_node_tests or not has_py_tests):
+                test_script = str(pkg_scripts.get("test") or "").strip()
+                if not pkg_valid:
+                    pass
+                elif not test_script or "no test specified" in test_script.lower():
                     failures.append("package.json missing runnable test script")
                 elif not has_node_tests:
-                    failures.append("no JS/MJS test files found")
+                    failures.append("no JS/TS test files found")
                 else:
                     ran_tests = True
                     cmd = ["node", "--test", "--test-reporter=tap"] if test_script == "node --test" else ["npm", "test", "--silent"]
                     try:
-                        r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
+                        r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=120)
                         out = (r.stdout or "") + "\n" + (r.stderr or "")
                         m_tests = re.findall(r"(?:#|ℹ)\s*tests\s+(\d+)", out)
                         m_pass = re.findall(r"(?:#|ℹ)\s*pass\s+(\d+)", out)
@@ -338,45 +471,13 @@ gates:
                             failures.append(f"tests failed (rc={r.returncode}, pass={p_cnt}, fail={f_cnt}): {out.strip()[-300:]}")
                         elif t_cnt < 1 or p_cnt < 1:
                             failures.append(f"vacuous test run (tests={t_cnt}, pass={p_cnt})")
-                        elif s_cnt > 0:
+                        elif s_cnt > 0 and (not has_git_head or added_skip_marker):
                             failures.append(f"skipped tests detected (skipped={s_cnt})")
                         else:
                             passed_tests += p_cnt
                     except subprocess.TimeoutExpired:
-                        failures.append("node test run timed out after 60s")
-            elif (root / "Cargo.toml").is_file() and shutil.which("cargo"):
-                ran_tests = True
-                try:
-                    r = subprocess.run(["cargo", "test", "--offline"], cwd=root, capture_output=True, text=True, timeout=120)
-                    out = (r.stdout or "") + "\n" + (r.stderr or "")
-                    passed = sum(int(x) for x in re.findall(r"test result: ok\.\s+(\d+)\s+passed", out))
-                    ignored = sum(int(x) for x in re.findall(r"(\d+)\s+ignored", out))
-                    if r.returncode != 0:
-                        failures.append(f"cargo test failed: {out.strip()[-300:]}")
-                    elif passed < 1:
-                        failures.append("vacuous cargo test run (0 passed)")
-                    elif ignored > 0:
-                        failures.append(f"ignored cargo tests detected ({ignored})")
-                    else:
-                        passed_tests += passed
-                except subprocess.TimeoutExpired:
-                    failures.append("cargo test timed out after 120s")
-            elif (root / "go.mod").is_file() and shutil.which("go"):
-                ran_tests = True
-                try:
-                    r = subprocess.run(["go", "test", "-v", "./..."], cwd=root, capture_output=True, text=True, timeout=120)
-                    out = (r.stdout or "") + "\n" + (r.stderr or "")
-                    passed = len(re.findall(r"^--- PASS:", out, re.M))
-                    skipped = len(re.findall(r"^--- SKIP:", out, re.M))
-                    if r.returncode != 0 or passed < 1:
-                        failures.append(f"go test failed or empty (rc={r.returncode}, passed={passed}): {out.strip()[-300:]}")
-                    elif skipped > 0:
-                        failures.append(f"skipped go tests detected ({skipped})")
-                    else:
-                        passed_tests += passed
-                except subprocess.TimeoutExpired:
-                    failures.append("go test timed out after 120s")
-            elif any(p.suffix == ".py" for p in test_files) and shutil.which("pytest"):
+                        failures.append("node test run timed out after 120s")
+            elif has_py_tests and shutil.which("pytest"):
                 ran_tests = True
                 try:
                     r = subprocess.run(["pytest", "-q"], cwd=root, capture_output=True, text=True, timeout=60)
@@ -387,13 +488,13 @@ gates:
                     skipped = int(ms.group(1)) if ms else 0
                     if r.returncode != 0 or passed < 1:
                         failures.append(f"pytest failed or empty (rc={r.returncode}, passed={passed}): {out.strip()[-300:]}")
-                    elif skipped > 0:
+                    elif skipped > 0 and (not has_git_head or added_skip_marker):
                         failures.append(f"skipped pytest tests ({skipped})")
                     else:
                         passed_tests += passed
                 except subprocess.TimeoutExpired:
                     failures.append("pytest timed out after 60s")
-            elif any(p.suffix == ".py" for p in test_files):
+            elif has_py_tests:
                 ran_tests = True
                 try:
                     r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-q"], cwd=root, capture_output=True, text=True, timeout=60)
@@ -404,7 +505,7 @@ gates:
                     skipped = int(ms.group(1)) if ms else 0
                     if r.returncode != 0 or ran < 1:
                         failures.append(f"unittest failed or empty (rc={r.returncode}, ran={ran}): {out.strip()[-300:]}")
-                    elif skipped > 0:
+                    elif skipped > 0 and (not has_git_head or added_skip_marker):
                         failures.append(f"skipped unittest tests ({skipped})")
                     else:
                         passed_tests += ran
@@ -429,7 +530,10 @@ gates:
                 for f in failures:
                     print(" - " + f, file=sys.stderr)
                 sys.exit(1)
-            print(f"GATE PASS (codebase): hygiene, security, AGENTS.md, syntax, tests ({passed_tests} passed)")
+            warn_note = f", {len(warnings)} warning(s)" if warnings else ""
+            for w in warnings:
+                print("GATE WARN: " + w, file=sys.stderr)
+            print(f"GATE PASS (codebase): hygiene, security, AGENTS.md, syntax, tests ({passed_tests} passed{warn_note})")
             PY
               exit $?
             fi
@@ -441,22 +545,32 @@ gates:
               FAIL="${FAIL} missing AGENTS.md;"
             else
               AM_LINES="$(wc -l < AGENTS.md | tr -d '[:space:]')"
-              if [ "${AM_LINES:-0}" -lt 1 ] || [ "$AM_LINES" -gt 50 ]; then
-                FAIL="${FAIL} AGENTS.md has ${AM_LINES} lines (must be 1..50);"
+              if [ "${AM_LINES:-0}" -lt 1 ]; then
+                FAIL="${FAIL} AGENTS.md is empty (must be 1..50 lines for new repos);"
+              elif [ "$AM_LINES" -gt 50 ]; then
+                HEAD_AM_LINES=0
+                if command -v git >/dev/null 2>&1 && git rev-parse --verify HEAD >/dev/null 2>&1; then
+                  if HEAD_AM="$(git show HEAD:AGENTS.md 2>/dev/null)"; then
+                    HEAD_AM_LINES="$(printf '%s\n' "$HEAD_AM" | wc -l | tr -d '[:space:]')"
+                  fi
+                fi
+                if [ "${HEAD_AM_LINES:-0}" -le 50 ] || [ "$AM_LINES" -gt $((HEAD_AM_LINES + 20)) ]; then
+                  FAIL="${FAIL} AGENTS.md has ${AM_LINES} lines (must be 1..50);"
+                fi
               fi
             fi
             STRAY="$(find . -maxdepth 4 \( -name .git -o -name node_modules -o -name target -o -name .ralph -o -name dist -o -name build \) -prune -o -type f \( -name '*.log' -o -name '*.tmp' -o -name '*.bak' \) -print | head -n 5 | tr '\n' ' ')"
             [ -z "$STRAY" ] || FAIL="${FAIL} stray artifacts: ${STRAY};"
             RAN=0
-            if [ -f package.json ] && command -v npm >/dev/null 2>&1; then
-              RAN=1
-              npm test --silent || FAIL="${FAIL} npm test failed;"
-            elif [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+            if [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
               RAN=1
               cargo test --offline || FAIL="${FAIL} cargo test failed;"
             elif [ -f go.mod ] && command -v go >/dev/null 2>&1; then
               RAN=1
               go test ./... || FAIL="${FAIL} go test failed;"
+            elif [ -f package.json ] && command -v npm >/dev/null 2>&1; then
+              RAN=1
+              npm test --silent || FAIL="${FAIL} npm test failed;"
             elif [ -x scripts/verify.sh ]; then
               RAN=1
               scripts/verify.sh || FAIL="${FAIL} scripts/verify.sh failed;"
@@ -546,12 +660,20 @@ hats:
       skip_dirs = {".git", "node_modules", "data", "target", ".ralph", ".venv", "venv", "__pycache__", "dist", "build"}
       src_exts = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".rs", ".go", ".sh"}
       js_exts = {".js", ".mjs", ".cjs"}
+      node_test_exts = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
       failures = []
+      warnings = []
 
       def is_test_path(p: pathlib.Path) -> bool:
           parts = set(p.relative_to(root).parts)
           name = p.name.lower()
           return bool(parts & {"test", "tests", "__tests__"}) or ".test." in name or "_test." in name or (name.startswith("test_") and p.suffix == ".py")
+
+      def find_node_bin(name: str):
+          local = root / "node_modules" / ".bin" / name
+          if local.is_file() and os.access(local, os.X_OK):
+              return str(local)
+          return shutil.which(name)
 
       def iter_files():
           for dirpath, dirnames, filenames in os.walk(root):
@@ -564,6 +686,12 @@ hats:
       prod_files = [p for p in src_files if not is_test_path(p)]
       test_files = [p for p in src_files if is_test_path(p)]
 
+      has_git_head = False
+      if shutil.which("git"):
+          in_git = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=root, capture_output=True).returncode == 0
+          if in_git:
+              has_git_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=root, capture_output=True).returncode == 0
+
       gi = root / ".gitignore"
       if not gi.is_file() or not gi.read_text(encoding="utf-8", errors="replace").strip():
           failures.append("missing or empty .gitignore")
@@ -573,8 +701,18 @@ hats:
           failures.append("missing AGENTS.md")
       else:
           am_lines = len(am.read_text(encoding="utf-8", errors="replace").rstrip("\n").splitlines())
-          if am_lines == 0 or am_lines > 50:
-              failures.append(f"AGENTS.md has {am_lines} lines (must be 1..50; aim <=40)")
+          if am_lines == 0:
+              failures.append("AGENTS.md is empty (must be 1..50 lines for new repos; aim <=40)")
+          elif am_lines > 50:
+              head_am_lines = 0
+              if has_git_head:
+                  r_am = subprocess.run(["git", "show", "HEAD:AGENTS.md"], cwd=root, capture_output=True, text=True)
+                  if r_am.returncode == 0:
+                      head_am_lines = len(r_am.stdout.rstrip("\n").splitlines())
+              if head_am_lines > 50 and am_lines <= head_am_lines + 20:
+                  warnings.append(f"AGENTS.md has {am_lines} lines (allowed for mature repo; HEAD had {head_am_lines} lines)")
+              else:
+                  failures.append(f"AGENTS.md has {am_lines} lines (must be 1..50; aim <=40)")
 
       for p in all_files:
           rel = p.relative_to(root).as_posix()
@@ -593,6 +731,9 @@ hats:
       ]
       sqli_re = re.compile(r"\b(?:db|conn|client|sqlite)\.(?:exec|prepare|query)\(\s*`[^`]*\$\{", re.S)
       interp_re = re.compile(r"\$\{([^}]+)\}")
+      static_ternary_re = re.compile(
+          r"^[^?]+\?\s*(?:'[A-Za-z0-9_=:.,\s/-]*'|\"[A-Za-z0-9_=:.,\s/-]*\")\s*:\s*(?:'[A-Za-z0-9_=:.,\s/-]*'|\"[A-Za-z0-9_=:.,\s/-]*\")$"
+      )
       safe_expr_re = re.compile(
           r"^(?:\s*(?:escapeHtml|escapeHTML|htmlEscape|escape|esc|encodeURIComponent|format\w+|Number|Boolean|Math\.\w+)\s*\(|"
           r"\s*[\w$.]*Html\b|\s*[\w$.]*HTML\b|\s*(?:\w+\.)*(?:quantity|qty|count|index|length|statusCode|port)\b)"
@@ -613,18 +754,60 @@ hats:
               for m in html_tpl_re.finditer(txt):
                   for im in interp_re.finditer(m.group(0)):
                       expr = im.group(1).strip()
-                      if expr in safe_vars:
+                      if expr in safe_vars or static_ternary_re.match(expr):
                           continue
                       if not safe_expr_re.match(expr):
                           failures.append(f"possible unescaped HTML interpolation ${{{expr[:40]}}} in {rel}")
                           break
 
-      skip_re = re.compile(r"(?:\b(?:it|test|describe)\.(?:skip|only)\s*\(|pytest\.mark\.(?:skip|xfail)|#\[ignore\b|\bt\.Skip\s*\()")
-      for p in test_files:
-          rel = p.relative_to(root).as_posix()
-          txt = p.read_text(encoding="utf-8", errors="replace")
-          if skip_re.search(txt):
-              failures.append(f"skipped/focused test marker in {rel}")
+      skip_re = re.compile(r"(?:\b(?:it|test|describe)\.(?:skip|only)\s*\(|pytest\.mark\.(?:skip|xfail)|#\[ignore\b|\bt\.[Ss]kip\s*\()")
+      added_skip_marker = False
+      if has_git_head:
+          diff = subprocess.run(["git", "diff", "HEAD", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0"], cwd=root, capture_output=True, text=True)
+          if diff.returncode == 0:
+              cur_file = None
+              added_all = []
+              flagged_skip_files = set()
+              for ln in diff.stdout.splitlines():
+                  if ln.startswith("+++ b/"):
+                      cur_file = ln[6:]
+                      continue
+                  if ln.startswith("+++ "):
+                      cur_file = None
+                      continue
+                  if ln.startswith("+") and not ln.startswith("+++"):
+                      content = ln[1:]
+                      added_all.append(content)
+                      if cur_file:
+                          p_cur = root / cur_file
+                          if (is_test_path(p_cur) or p_cur.suffix == ".rs") and skip_re.search(content):
+                              added_skip_marker = True
+                              if cur_file not in flagged_skip_files:
+                                  flagged_skip_files.add(cur_file)
+                                  failures.append(f"newly added skipped/focused test marker in {cur_file}")
+              if re.search(r"(?:@ts-ignore|@ts-nocheck|eslint-disable|#\s*noqa\b|#\s*type:\s*ignore\b)", "\n".join(added_all)):
+                  failures.append("newly added lint/type suppression in git diff")
+          untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=root, capture_output=True, text=True)
+          if untracked.returncode == 0:
+              for rel_u in untracked.stdout.splitlines():
+                  p_u = root / rel_u
+                  if (
+                      p_u.is_file()
+                      and not (set(p_u.relative_to(root).parts) & skip_dirs)
+                      and p_u.suffix in src_exts
+                      and is_test_path(p_u)
+                  ):
+                      txt_u = p_u.read_text(encoding="utf-8", errors="replace")
+                      if skip_re.search(txt_u):
+                          added_skip_marker = True
+                          failures.append(f"skipped/focused test marker in untracked test file {rel_u}")
+      else:
+          for p in test_files:
+              rel = p.relative_to(root).as_posix()
+              txt = p.read_text(encoding="utf-8", errors="replace")
+              if skip_re.search(txt):
+                  added_skip_marker = True
+                  failures.append(f"skipped/focused test marker in {rel}")
 
       if not src_files:
           failures.append("greenfield: no source files yet")
@@ -643,42 +826,101 @@ hats:
                   ast.parse(p.read_text(encoding="utf-8", errors="replace"), filename=str(p))
               except SyntaxError as exc:
                   failures.append(f"python syntax error in {p.relative_to(root).as_posix()}: {exc.msg}")
-      if (root / "Cargo.toml").is_file() and shutil.which("cargo"):
+      has_cargo = (root / "Cargo.toml").is_file() and bool(shutil.which("cargo"))
+      has_go = (root / "go.mod").is_file() and bool(shutil.which("go"))
+      has_py_tests = any(p.suffix == ".py" for p in test_files)
+      has_node_tests = any(p.suffix in node_test_exts for p in test_files)
+      pkg_json = root / "package.json"
+      pkg = {}
+      pkg_valid = False
+      if pkg_json.is_file():
           try:
-              r = subprocess.run(["cargo", "check", "--offline"], cwd=root, capture_output=True, text=True, timeout=120)
+              pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+              pkg_valid = True
+          except Exception as exc:
+              if not has_cargo and not has_go:
+                  failures.append(f"invalid package.json: {exc}")
+      pkg_scripts = (pkg.get("scripts") or {}) if pkg_valid else {}
+
+      if has_cargo:
+          try:
+              r = subprocess.run(["cargo", "check", "--offline"], cwd=root, capture_output=True, text=True, timeout=60)
               if r.returncode != 0:
                   failures.append(f"cargo check failed: {(r.stderr or r.stdout).strip()[-250:]}")
           except subprocess.TimeoutExpired:
-              failures.append("cargo check timed out after 120s")
-      if (root / "go.mod").is_file() and shutil.which("go"):
+              failures.append("cargo check timed out after 60s")
+      if has_go:
           try:
-              r = subprocess.run(["go", "vet", "./..."], cwd=root, capture_output=True, text=True, timeout=120)
+              r = subprocess.run(["go", "vet", "./..."], cwd=root, capture_output=True, text=True, timeout=60)
               if r.returncode != 0:
                   failures.append(f"go vet failed: {(r.stderr or r.stdout).strip()[-250:]}")
           except subprocess.TimeoutExpired:
-              failures.append("go vet timed out after 120s")
+              failures.append("go vet timed out after 60s")
+      if not has_cargo and not has_go and (root / "tsconfig.json").is_file():
+          tsc_bin = find_node_bin("tsc")
+          if tsc_bin:
+              try:
+                  r = subprocess.run([tsc_bin, "--noEmit", "-p", "."], cwd=root, capture_output=True, text=True, timeout=45)
+                  if r.returncode != 0:
+                      failures.append(f"tsc --noEmit failed: {(r.stderr or r.stdout).strip()[-250:]}")
+              except subprocess.TimeoutExpired:
+                  failures.append("tsc --noEmit timed out after 45s")
+      if not has_cargo and not has_go and pkg_valid and shutil.which("npm"):
+          build_script = str(pkg_scripts.get("build") or "").strip()
+          if build_script and re.search(r"\besbuild\b", build_script) and find_node_bin("esbuild"):
+              try:
+                  r = subprocess.run(["npm", "run", "build", "--silent"], cwd=root, capture_output=True, text=True, timeout=45)
+                  if r.returncode != 0:
+                      failures.append(f"esbuild build failed: {(r.stderr or r.stdout).strip()[-250:]}")
+              except subprocess.TimeoutExpired:
+                  failures.append("esbuild build timed out after 45s")
 
       ran_tests = False
       passed_tests = 0
-      pkg_json = root / "package.json"
       verify_sh = root / "scripts" / "verify.sh"
-      if pkg_json.is_file() and shutil.which("node"):
+      if has_cargo:
+          ran_tests = True
           try:
-              pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
-          except Exception as exc:
-              pkg = {}
-              failures.append(f"invalid package.json: {exc}")
-          test_script = str((pkg.get("scripts") or {}).get("test") or "").strip()
-          has_node_tests = any(p.suffix in js_exts for p in test_files)
-          if not test_script or "no test specified" in test_script.lower():
+              r = subprocess.run(["cargo", "test", "--offline"], cwd=root, capture_output=True, text=True, timeout=90)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              passed = sum(int(x) for x in re.findall(r"test result: ok\.\s+(\d+)\s+passed", out))
+              ignored = sum(int(x) for x in re.findall(r"(\d+)\s+ignored", out))
+              if r.returncode != 0 or passed < 1:
+                  failures.append(f"cargo test failed or empty (passed={passed}): {out.strip()[-300:]}")
+              elif ignored > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"ignored cargo tests detected ({ignored})")
+              else:
+                  passed_tests += passed
+          except subprocess.TimeoutExpired:
+              failures.append("cargo test timed out after 90s")
+      elif has_go:
+          ran_tests = True
+          try:
+              r = subprocess.run(["go", "test", "-v", "./..."], cwd=root, capture_output=True, text=True, timeout=90)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              passed = len(re.findall(r"^--- PASS:", out, re.M))
+              skipped = len(re.findall(r"^--- SKIP:", out, re.M))
+              if r.returncode != 0 or passed < 1:
+                  failures.append(f"go test failed or empty (rc={r.returncode}, passed={passed}): {out.strip()[-300:]}")
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"skipped go tests detected ({skipped})")
+              else:
+                  passed_tests += passed
+          except subprocess.TimeoutExpired:
+              failures.append("go test timed out after 90s")
+      elif pkg_json.is_file() and shutil.which("node") and (has_node_tests or not has_py_tests):
+          test_script = str(pkg_scripts.get("test") or "").strip()
+          if not pkg_valid:
+              pass
+          elif not test_script or "no test specified" in test_script.lower():
               failures.append("package.json missing runnable test script")
           elif not has_node_tests:
-              failures.append("no JS/MJS test files found")
+              failures.append("no JS/TS test files found")
           else:
               ran_tests = True
               cmd = ["node", "--test", "--test-reporter=tap"] if test_script == "node --test" else ["npm", "test", "--silent"]
               try:
-                  r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
+                  r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=90)
                   out = (r.stdout or "") + "\n" + (r.stderr or "")
                   m_tests = re.findall(r"(?:#|ℹ)\s*tests\s+(\d+)", out)
                   m_pass = re.findall(r"(?:#|ℹ)\s*pass\s+(\d+)", out)
@@ -692,43 +934,13 @@ hats:
                       failures.append(f"tests failed (rc={r.returncode}, pass={p_cnt}, fail={f_cnt}): {out.strip()[-300:]}")
                   elif t_cnt < 1 or p_cnt < 1:
                       failures.append(f"vacuous test run (tests={t_cnt}, pass={p_cnt})")
-                  elif s_cnt > 0:
+                  elif s_cnt > 0 and (not has_git_head or added_skip_marker):
                       failures.append(f"skipped tests detected (skipped={s_cnt})")
                   else:
                       passed_tests += p_cnt
               except subprocess.TimeoutExpired:
-                  failures.append("node test run timed out after 60s")
-      elif (root / "Cargo.toml").is_file() and shutil.which("cargo"):
-          ran_tests = True
-          try:
-              r = subprocess.run(["cargo", "test", "--offline"], cwd=root, capture_output=True, text=True, timeout=120)
-              out = (r.stdout or "") + "\n" + (r.stderr or "")
-              passed = sum(int(x) for x in re.findall(r"test result: ok\.\s+(\d+)\s+passed", out))
-              ignored = sum(int(x) for x in re.findall(r"(\d+)\s+ignored", out))
-              if r.returncode != 0 or passed < 1:
-                  failures.append(f"cargo test failed or empty (passed={passed}): {out.strip()[-300:]}")
-              elif ignored > 0:
-                  failures.append(f"ignored cargo tests detected ({ignored})")
-              else:
-                  passed_tests += passed
-          except subprocess.TimeoutExpired:
-              failures.append("cargo test timed out after 120s")
-      elif (root / "go.mod").is_file() and shutil.which("go"):
-          ran_tests = True
-          try:
-              r = subprocess.run(["go", "test", "-v", "./..."], cwd=root, capture_output=True, text=True, timeout=120)
-              out = (r.stdout or "") + "\n" + (r.stderr or "")
-              passed = len(re.findall(r"^--- PASS:", out, re.M))
-              skipped = len(re.findall(r"^--- SKIP:", out, re.M))
-              if r.returncode != 0 or passed < 1:
-                  failures.append(f"go test failed or empty (rc={r.returncode}, passed={passed}): {out.strip()[-300:]}")
-              elif skipped > 0:
-                  failures.append(f"skipped go tests detected ({skipped})")
-              else:
-                  passed_tests += passed
-          except subprocess.TimeoutExpired:
-              failures.append("go test timed out after 120s")
-      elif any(p.suffix == ".py" for p in test_files) and shutil.which("pytest"):
+                  failures.append("node test run timed out after 90s")
+      elif has_py_tests and shutil.which("pytest"):
           ran_tests = True
           try:
               r = subprocess.run(["pytest", "-q"], cwd=root, capture_output=True, text=True, timeout=60)
@@ -739,13 +951,13 @@ hats:
               skipped = int(ms.group(1)) if ms else 0
               if r.returncode != 0 or passed < 1:
                   failures.append(f"pytest failed or empty (passed={passed}): {out.strip()[-300:]}")
-              elif skipped > 0:
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
                   failures.append(f"skipped pytest tests ({skipped})")
               else:
                   passed_tests += passed
           except subprocess.TimeoutExpired:
               failures.append("pytest timed out after 60s")
-      elif any(p.suffix == ".py" for p in test_files):
+      elif has_py_tests:
           ran_tests = True
           try:
               r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-q"], cwd=root, capture_output=True, text=True, timeout=60)
@@ -756,7 +968,7 @@ hats:
               skipped = int(ms.group(1)) if ms else 0
               if r.returncode != 0 or ran < 1:
                   failures.append(f"unittest failed or empty (rc={r.returncode}, ran={ran}): {out.strip()[-300:]}")
-              elif skipped > 0:
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
                   failures.append(f"skipped unittest tests ({skipped})")
               else:
                   passed_tests += ran
@@ -765,19 +977,22 @@ hats:
       elif verify_sh.is_file() and os.access(verify_sh, os.X_OK):
           ran_tests = True
           try:
-              r = subprocess.run([str(verify_sh)], cwd=root, capture_output=True, text=True, timeout=120)
+              r = subprocess.run([str(verify_sh)], cwd=root, capture_output=True, text=True, timeout=90)
               if r.returncode != 0 or not ((r.stdout or "").strip()):
                   failures.append(f"scripts/verify.sh failed or vacuous (rc={r.returncode}): {(r.stderr or r.stdout).strip()[-300:]}")
               else:
                   passed_tests += 1
           except subprocess.TimeoutExpired:
-              failures.append("scripts/verify.sh timed out after 120s")
+              failures.append("scripts/verify.sh timed out after 90s")
 
       if not ran_tests:
           failures.append("no runnable automated test suite detected")
 
       status = "PASS" if not failures else "FAIL"
-      print(json.dumps({"mode": "codebase", "status": status, "passed_tests": passed_tests, "failures": failures}))
+      payload = {"mode": "codebase", "status": status, "passed_tests": passed_tests, "failures": failures}
+      if warnings:
+          payload["warnings"] = warnings
+      print(json.dumps(payload))
       PY
         )"
       else
@@ -787,22 +1002,32 @@ hats:
           FAIL="${FAIL} missing AGENTS.md;"
         else
           AM_LINES="$(wc -l < AGENTS.md | tr -d '[:space:]')"
-          if [ "${AM_LINES:-0}" -lt 1 ] || [ "$AM_LINES" -gt 50 ]; then
-            FAIL="${FAIL} AGENTS.md has ${AM_LINES} lines (must be 1..50);"
+          if [ "${AM_LINES:-0}" -lt 1 ]; then
+            FAIL="${FAIL} AGENTS.md is empty (must be 1..50 lines for new repos);"
+          elif [ "$AM_LINES" -gt 50 ]; then
+            HEAD_AM_LINES=0
+            if command -v git >/dev/null 2>&1 && git rev-parse --verify HEAD >/dev/null 2>&1; then
+              if HEAD_AM="$(git show HEAD:AGENTS.md 2>/dev/null)"; then
+                HEAD_AM_LINES="$(printf '%s\n' "$HEAD_AM" | wc -l | tr -d '[:space:]')"
+              fi
+            fi
+            if [ "${HEAD_AM_LINES:-0}" -le 50 ] || [ "$AM_LINES" -gt $((HEAD_AM_LINES + 20)) ]; then
+              FAIL="${FAIL} AGENTS.md has ${AM_LINES} lines (must be 1..50);"
+            fi
           fi
         fi
         STRAY="$(find . -maxdepth 4 \( -name .git -o -name node_modules -o -name target -o -name .ralph -o -name dist -o -name build \) -prune -o -type f \( -name '*.log' -o -name '*.tmp' -o -name '*.bak' \) -print | head -n 5 | tr '\n' ' ')"
         [ -z "$STRAY" ] || FAIL="${FAIL} stray artifacts: ${STRAY};"
         RAN=0
-        if [ -f package.json ] && command -v npm >/dev/null 2>&1; then
-          RAN=1
-          npm test --silent >/dev/null 2>&1 || FAIL="${FAIL} npm test failed;"
-        elif [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+        if [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
           RAN=1
           cargo test --offline >/dev/null 2>&1 || FAIL="${FAIL} cargo test failed;"
         elif [ -f go.mod ] && command -v go >/dev/null 2>&1; then
           RAN=1
           go test ./... >/dev/null 2>&1 || FAIL="${FAIL} go test failed;"
+        elif [ -f package.json ] && command -v npm >/dev/null 2>&1; then
+          RAN=1
+          npm test --silent >/dev/null 2>&1 || FAIL="${FAIL} npm test failed;"
         elif [ -x scripts/verify.sh ]; then
           RAN=1
           scripts/verify.sh >/dev/null 2>&1 || FAIL="${FAIL} scripts/verify.sh failed;"
@@ -853,7 +1078,7 @@ hats:
         - If existing tests fail, fix the root cause in source code (never weaken or skip tests).
         - Remove hardcoded secrets/fallbacks (read secrets strictly from env, fail closed with 401/503), replace SQL template interpolation in exec/prepare/query with static parameterized `?` queries, and HTML-escape all dynamic values in HTML responses (with CSP/nosniff).
         - Delete stray debug logs/artifacts and merge conflict markers; ensure `.gitignore` ignores data/DB/logs/env/node_modules.
-        - Create or trim `AGENTS.md` to a concise accurate map (<= 40 lines: stack, entrypoint, env vars, test command).
+        - Create `AGENTS.md` as a concise accurate map (<= 40 lines: stack, entrypoint, env vars, test command); if a mature repo already has an intentional tracked `AGENTS.md` > 50 lines (reported as a warning, not a failure), preserve it rather than destructively truncating it.
         - Ensure a deterministic test runner exists (`package.json` `"test": "node --test"` / `pytest` / `unittest` / `cargo test` / `go test` / executable `scripts/verify.sh`) with >= 1 real passing test.
         - If the repo is greenfield (no source files yet), create only the minimal manifest, `.gitignore`, `<=40`-line `AGENTS.md`, minimal runnable entrypoint matching PROMPT.md, and >= 1 real passing smoke test so the probe turns green.
       - Run the test suite, verify zero failures, then run:
@@ -1020,12 +1245,20 @@ hats:
       skip_dirs = {".git", "node_modules", "data", "target", ".ralph", ".venv", "venv", "__pycache__", "dist", "build"}
       src_exts = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".rs", ".go", ".sh"}
       js_exts = {".js", ".mjs", ".cjs"}
+      node_test_exts = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
       failures = []
+      warnings = []
 
       def is_test_path(p: pathlib.Path) -> bool:
           parts = set(p.relative_to(root).parts)
           name = p.name.lower()
           return bool(parts & {"test", "tests", "__tests__"}) or ".test." in name or "_test." in name or (name.startswith("test_") and p.suffix == ".py")
+
+      def find_node_bin(name: str):
+          local = root / "node_modules" / ".bin" / name
+          if local.is_file() and os.access(local, os.X_OK):
+              return str(local)
+          return shutil.which(name)
 
       def iter_files():
           for dirpath, dirnames, filenames in os.walk(root):
@@ -1038,6 +1271,12 @@ hats:
       prod_files = [p for p in src_files if not is_test_path(p)]
       test_files = [p for p in src_files if is_test_path(p)]
 
+      has_git_head = False
+      if shutil.which("git"):
+          in_git = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=root, capture_output=True).returncode == 0
+          if in_git:
+              has_git_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=root, capture_output=True).returncode == 0
+
       gi = root / ".gitignore"
       if not gi.is_file() or not gi.read_text(encoding="utf-8", errors="replace").strip():
           failures.append("missing or empty .gitignore")
@@ -1047,8 +1286,18 @@ hats:
           failures.append("missing AGENTS.md")
       else:
           am_lines = len(am.read_text(encoding="utf-8", errors="replace").rstrip("\n").splitlines())
-          if am_lines == 0 or am_lines > 50:
-              failures.append(f"AGENTS.md has {am_lines} lines (must be 1..50; aim <=40)")
+          if am_lines == 0:
+              failures.append("AGENTS.md is empty (must be 1..50 lines for new repos; aim <=40)")
+          elif am_lines > 50:
+              head_am_lines = 0
+              if has_git_head:
+                  r_am = subprocess.run(["git", "show", "HEAD:AGENTS.md"], cwd=root, capture_output=True, text=True)
+                  if r_am.returncode == 0:
+                      head_am_lines = len(r_am.stdout.rstrip("\n").splitlines())
+              if head_am_lines > 50 and am_lines <= head_am_lines + 20:
+                  warnings.append(f"AGENTS.md has {am_lines} lines (allowed for mature repo; HEAD had {head_am_lines} lines)")
+              else:
+                  failures.append(f"AGENTS.md has {am_lines} lines (must be 1..50; aim <=40)")
 
       for p in all_files:
           rel = p.relative_to(root).as_posix()
@@ -1067,6 +1316,9 @@ hats:
       ]
       sqli_re = re.compile(r"\b(?:db|conn|client|sqlite)\.(?:exec|prepare|query)\(\s*`[^`]*\$\{", re.S)
       interp_re = re.compile(r"\$\{([^}]+)\}")
+      static_ternary_re = re.compile(
+          r"^[^?]+\?\s*(?:'[A-Za-z0-9_=:.,\s/-]*'|\"[A-Za-z0-9_=:.,\s/-]*\")\s*:\s*(?:'[A-Za-z0-9_=:.,\s/-]*'|\"[A-Za-z0-9_=:.,\s/-]*\")$"
+      )
       safe_expr_re = re.compile(
           r"^(?:\s*(?:escapeHtml|escapeHTML|htmlEscape|escape|esc|encodeURIComponent|format\w+|Number|Boolean|Math\.\w+)\s*\(|"
           r"\s*[\w$.]*Html\b|\s*[\w$.]*HTML\b|\s*(?:\w+\.)*(?:quantity|qty|count|index|length|statusCode|port)\b)"
@@ -1087,27 +1339,60 @@ hats:
               for m in html_tpl_re.finditer(txt):
                   for im in interp_re.finditer(m.group(0)):
                       expr = im.group(1).strip()
-                      if expr in safe_vars:
+                      if expr in safe_vars or static_ternary_re.match(expr):
                           continue
                       if not safe_expr_re.match(expr):
                           failures.append(f"possible unescaped HTML interpolation ${{{expr[:40]}}} in {rel}")
                           break
 
-      skip_re = re.compile(r"(?:\b(?:it|test|describe)\.(?:skip|only)\s*\(|pytest\.mark\.(?:skip|xfail)|#\[ignore\b|\bt\.Skip\s*\()")
-      for p in test_files:
-          rel = p.relative_to(root).as_posix()
-          txt = p.read_text(encoding="utf-8", errors="replace")
-          if skip_re.search(txt):
-              failures.append(f"skipped/focused test marker in {rel}")
-
-      if shutil.which("git"):
-          in_git = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=root, capture_output=True).returncode == 0
-          if in_git:
-              diff = subprocess.run(["git", "diff", "HEAD", "--unified=0"], cwd=root, capture_output=True, text=True)
-              if diff.returncode == 0:
-                  added = "\n".join(ln[1:] for ln in diff.stdout.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
-                  if re.search(r"(?:@ts-ignore|@ts-nocheck|eslint-disable|#\s*noqa\b|#\s*type:\s*ignore\b)", added):
-                      failures.append("newly added lint/type suppression in git diff")
+      skip_re = re.compile(r"(?:\b(?:it|test|describe)\.(?:skip|only)\s*\(|pytest\.mark\.(?:skip|xfail)|#\[ignore\b|\bt\.[Ss]kip\s*\()")
+      added_skip_marker = False
+      if has_git_head:
+          diff = subprocess.run(["git", "diff", "HEAD", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0"], cwd=root, capture_output=True, text=True)
+          if diff.returncode == 0:
+              cur_file = None
+              added_all = []
+              flagged_skip_files = set()
+              for ln in diff.stdout.splitlines():
+                  if ln.startswith("+++ b/"):
+                      cur_file = ln[6:]
+                      continue
+                  if ln.startswith("+++ "):
+                      cur_file = None
+                      continue
+                  if ln.startswith("+") and not ln.startswith("+++"):
+                      content = ln[1:]
+                      added_all.append(content)
+                      if cur_file:
+                          p_cur = root / cur_file
+                          if (is_test_path(p_cur) or p_cur.suffix == ".rs") and skip_re.search(content):
+                              added_skip_marker = True
+                              if cur_file not in flagged_skip_files:
+                                  flagged_skip_files.add(cur_file)
+                                  failures.append(f"newly added skipped/focused test marker in {cur_file}")
+              if re.search(r"(?:@ts-ignore|@ts-nocheck|eslint-disable|#\s*noqa\b|#\s*type:\s*ignore\b)", "\n".join(added_all)):
+                  failures.append("newly added lint/type suppression in git diff")
+          untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=root, capture_output=True, text=True)
+          if untracked.returncode == 0:
+              for rel_u in untracked.stdout.splitlines():
+                  p_u = root / rel_u
+                  if (
+                      p_u.is_file()
+                      and not (set(p_u.relative_to(root).parts) & skip_dirs)
+                      and p_u.suffix in src_exts
+                      and is_test_path(p_u)
+                  ):
+                      txt_u = p_u.read_text(encoding="utf-8", errors="replace")
+                      if skip_re.search(txt_u):
+                          added_skip_marker = True
+                          failures.append(f"skipped/focused test marker in untracked test file {rel_u}")
+      else:
+          for p in test_files:
+              rel = p.relative_to(root).as_posix()
+              txt = p.read_text(encoding="utf-8", errors="replace")
+              if skip_re.search(txt):
+                  added_skip_marker = True
+                  failures.append(f"skipped/focused test marker in {rel}")
 
       if not src_files:
           failures.append("no source files found")
@@ -1126,42 +1411,101 @@ hats:
                   ast.parse(p.read_text(encoding="utf-8", errors="replace"), filename=str(p))
               except SyntaxError as exc:
                   failures.append(f"python syntax error in {p.relative_to(root).as_posix()}: {exc.msg}")
-      if (root / "Cargo.toml").is_file() and shutil.which("cargo"):
+      has_cargo = (root / "Cargo.toml").is_file() and bool(shutil.which("cargo"))
+      has_go = (root / "go.mod").is_file() and bool(shutil.which("go"))
+      has_py_tests = any(p.suffix == ".py" for p in test_files)
+      has_node_tests = any(p.suffix in node_test_exts for p in test_files)
+      pkg_json = root / "package.json"
+      pkg = {}
+      pkg_valid = False
+      if pkg_json.is_file():
+          try:
+              pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+              pkg_valid = True
+          except Exception as exc:
+              if not has_cargo and not has_go:
+                  failures.append(f"invalid package.json: {exc}")
+      pkg_scripts = (pkg.get("scripts") or {}) if pkg_valid else {}
+
+      if has_cargo:
           try:
               r = subprocess.run(["cargo", "check", "--offline"], cwd=root, capture_output=True, text=True, timeout=120)
               if r.returncode != 0:
                   failures.append(f"cargo check failed: {(r.stderr or r.stdout).strip()[-250:]}")
           except subprocess.TimeoutExpired:
               failures.append("cargo check timed out after 120s")
-      if (root / "go.mod").is_file() and shutil.which("go"):
+      if has_go:
           try:
               r = subprocess.run(["go", "vet", "./..."], cwd=root, capture_output=True, text=True, timeout=120)
               if r.returncode != 0:
                   failures.append(f"go vet failed: {(r.stderr or r.stdout).strip()[-250:]}")
           except subprocess.TimeoutExpired:
               failures.append("go vet timed out after 120s")
+      if not has_cargo and not has_go and (root / "tsconfig.json").is_file():
+          tsc_bin = find_node_bin("tsc")
+          if tsc_bin:
+              try:
+                  r = subprocess.run([tsc_bin, "--noEmit", "-p", "."], cwd=root, capture_output=True, text=True, timeout=60)
+                  if r.returncode != 0:
+                      failures.append(f"tsc --noEmit failed: {(r.stderr or r.stdout).strip()[-250:]}")
+              except subprocess.TimeoutExpired:
+                  failures.append("tsc --noEmit timed out after 60s")
+      if not has_cargo and not has_go and pkg_valid and shutil.which("npm"):
+          build_script = str(pkg_scripts.get("build") or "").strip()
+          if build_script and re.search(r"\besbuild\b", build_script) and find_node_bin("esbuild"):
+              try:
+                  r = subprocess.run(["npm", "run", "build", "--silent"], cwd=root, capture_output=True, text=True, timeout=60)
+                  if r.returncode != 0:
+                      failures.append(f"esbuild build failed: {(r.stderr or r.stdout).strip()[-250:]}")
+              except subprocess.TimeoutExpired:
+                  failures.append("esbuild build timed out after 60s")
 
       ran_tests = False
       passed_tests = 0
-      pkg_json = root / "package.json"
       verify_sh = root / "scripts" / "verify.sh"
-      if pkg_json.is_file() and shutil.which("node"):
+      if has_cargo:
+          ran_tests = True
           try:
-              pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
-          except Exception as exc:
-              pkg = {}
-              failures.append(f"invalid package.json: {exc}")
-          test_script = str((pkg.get("scripts") or {}).get("test") or "").strip()
-          has_node_tests = any(p.suffix in js_exts for p in test_files)
-          if not test_script or "no test specified" in test_script.lower():
+              r = subprocess.run(["cargo", "test", "--offline"], cwd=root, capture_output=True, text=True, timeout=120)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              passed = sum(int(x) for x in re.findall(r"test result: ok\.\s+(\d+)\s+passed", out))
+              ignored = sum(int(x) for x in re.findall(r"(\d+)\s+ignored", out))
+              if r.returncode != 0 or passed < 1:
+                  failures.append(f"cargo test failed or empty (passed={passed}): {out.strip()[-300:]}")
+              elif ignored > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"ignored cargo tests detected ({ignored})")
+              else:
+                  passed_tests += passed
+          except subprocess.TimeoutExpired:
+              failures.append("cargo test timed out after 120s")
+      elif has_go:
+          ran_tests = True
+          try:
+              r = subprocess.run(["go", "test", "-v", "./..."], cwd=root, capture_output=True, text=True, timeout=120)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              passed = len(re.findall(r"^--- PASS:", out, re.M))
+              skipped = len(re.findall(r"^--- SKIP:", out, re.M))
+              if r.returncode != 0 or passed < 1:
+                  failures.append(f"go test failed or empty (rc={r.returncode}, passed={passed}): {out.strip()[-300:]}")
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"skipped go tests detected ({skipped})")
+              else:
+                  passed_tests += passed
+          except subprocess.TimeoutExpired:
+              failures.append("go test timed out after 120s")
+      elif pkg_json.is_file() and shutil.which("node") and (has_node_tests or not has_py_tests):
+          test_script = str(pkg_scripts.get("test") or "").strip()
+          if not pkg_valid:
+              pass
+          elif not test_script or "no test specified" in test_script.lower():
               failures.append("package.json missing runnable test script")
           elif not has_node_tests:
-              failures.append("no JS/MJS test files found")
+              failures.append("no JS/TS test files found")
           else:
               ran_tests = True
               cmd = ["node", "--test", "--test-reporter=tap"] if test_script == "node --test" else ["npm", "test", "--silent"]
               try:
-                  r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
+                  r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=120)
                   out = (r.stdout or "") + "\n" + (r.stderr or "")
                   m_tests = re.findall(r"(?:#|ℹ)\s*tests\s+(\d+)", out)
                   m_pass = re.findall(r"(?:#|ℹ)\s*pass\s+(\d+)", out)
@@ -1175,43 +1519,13 @@ hats:
                       failures.append(f"tests failed (rc={r.returncode}, pass={p_cnt}, fail={f_cnt}): {out.strip()[-300:]}")
                   elif t_cnt < 1 or p_cnt < 1:
                       failures.append(f"vacuous test run (tests={t_cnt}, pass={p_cnt})")
-                  elif s_cnt > 0:
+                  elif s_cnt > 0 and (not has_git_head or added_skip_marker):
                       failures.append(f"skipped tests detected (skipped={s_cnt})")
                   else:
                       passed_tests += p_cnt
               except subprocess.TimeoutExpired:
-                  failures.append("node test run timed out after 60s")
-      elif (root / "Cargo.toml").is_file() and shutil.which("cargo"):
-          ran_tests = True
-          try:
-              r = subprocess.run(["cargo", "test", "--offline"], cwd=root, capture_output=True, text=True, timeout=120)
-              out = (r.stdout or "") + "\n" + (r.stderr or "")
-              passed = sum(int(x) for x in re.findall(r"test result: ok\.\s+(\d+)\s+passed", out))
-              ignored = sum(int(x) for x in re.findall(r"(\d+)\s+ignored", out))
-              if r.returncode != 0 or passed < 1:
-                  failures.append(f"cargo test failed or empty (passed={passed}): {out.strip()[-300:]}")
-              elif ignored > 0:
-                  failures.append(f"ignored cargo tests detected ({ignored})")
-              else:
-                  passed_tests += passed
-          except subprocess.TimeoutExpired:
-              failures.append("cargo test timed out after 120s")
-      elif (root / "go.mod").is_file() and shutil.which("go"):
-          ran_tests = True
-          try:
-              r = subprocess.run(["go", "test", "-v", "./..."], cwd=root, capture_output=True, text=True, timeout=120)
-              out = (r.stdout or "") + "\n" + (r.stderr or "")
-              passed = len(re.findall(r"^--- PASS:", out, re.M))
-              skipped = len(re.findall(r"^--- SKIP:", out, re.M))
-              if r.returncode != 0 or passed < 1:
-                  failures.append(f"go test failed or empty (rc={r.returncode}, passed={passed}): {out.strip()[-300:]}")
-              elif skipped > 0:
-                  failures.append(f"skipped go tests detected ({skipped})")
-              else:
-                  passed_tests += passed
-          except subprocess.TimeoutExpired:
-              failures.append("go test timed out after 120s")
-      elif any(p.suffix == ".py" for p in test_files) and shutil.which("pytest"):
+                  failures.append("node test run timed out after 120s")
+      elif has_py_tests and shutil.which("pytest"):
           ran_tests = True
           try:
               r = subprocess.run(["pytest", "-q"], cwd=root, capture_output=True, text=True, timeout=60)
@@ -1222,13 +1536,13 @@ hats:
               skipped = int(ms.group(1)) if ms else 0
               if r.returncode != 0 or passed < 1:
                   failures.append(f"pytest failed or empty (passed={passed}): {out.strip()[-300:]}")
-              elif skipped > 0:
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
                   failures.append(f"skipped pytest tests ({skipped})")
               else:
                   passed_tests += passed
           except subprocess.TimeoutExpired:
               failures.append("pytest timed out after 60s")
-      elif any(p.suffix == ".py" for p in test_files):
+      elif has_py_tests:
           ran_tests = True
           try:
               r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-q"], cwd=root, capture_output=True, text=True, timeout=60)
@@ -1239,7 +1553,7 @@ hats:
               skipped = int(ms.group(1)) if ms else 0
               if r.returncode != 0 or ran < 1:
                   failures.append(f"unittest failed or empty (rc={r.returncode}, ran={ran}): {out.strip()[-300:]}")
-              elif skipped > 0:
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
                   failures.append(f"skipped unittest tests ({skipped})")
               else:
                   passed_tests += ran
@@ -1260,7 +1574,10 @@ hats:
           failures.append("no runnable automated test suite detected")
 
       status = "PASS" if not failures else "FAIL"
-      print(json.dumps({"mode": "codebase", "status": status, "passed_tests": passed_tests, "failures": failures}))
+      payload = {"mode": "codebase", "status": status, "passed_tests": passed_tests, "failures": failures}
+      if warnings:
+          payload["warnings"] = warnings
+      print(json.dumps(payload))
       PY
         )"
       else
@@ -1270,22 +1587,32 @@ hats:
           FAIL="${FAIL} missing AGENTS.md;"
         else
           AM_LINES="$(wc -l < AGENTS.md | tr -d '[:space:]')"
-          if [ "${AM_LINES:-0}" -lt 1 ] || [ "$AM_LINES" -gt 50 ]; then
-            FAIL="${FAIL} AGENTS.md has ${AM_LINES} lines (must be 1..50);"
+          if [ "${AM_LINES:-0}" -lt 1 ]; then
+            FAIL="${FAIL} AGENTS.md is empty (must be 1..50 lines for new repos);"
+          elif [ "$AM_LINES" -gt 50 ]; then
+            HEAD_AM_LINES=0
+            if command -v git >/dev/null 2>&1 && git rev-parse --verify HEAD >/dev/null 2>&1; then
+              if HEAD_AM="$(git show HEAD:AGENTS.md 2>/dev/null)"; then
+                HEAD_AM_LINES="$(printf '%s\n' "$HEAD_AM" | wc -l | tr -d '[:space:]')"
+              fi
+            fi
+            if [ "${HEAD_AM_LINES:-0}" -le 50 ] || [ "$AM_LINES" -gt $((HEAD_AM_LINES + 20)) ]; then
+              FAIL="${FAIL} AGENTS.md has ${AM_LINES} lines (must be 1..50);"
+            fi
           fi
         fi
         STRAY="$(find . -maxdepth 4 \( -name .git -o -name node_modules -o -name target -o -name .ralph -o -name dist -o -name build \) -prune -o -type f \( -name '*.log' -o -name '*.tmp' -o -name '*.bak' \) -print | head -n 5 | tr '\n' ' ')"
         [ -z "$STRAY" ] || FAIL="${FAIL} stray artifacts: ${STRAY};"
         RAN=0
-        if [ -f package.json ] && command -v npm >/dev/null 2>&1; then
-          RAN=1
-          npm test --silent >/dev/null 2>&1 || FAIL="${FAIL} npm test failed;"
-        elif [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+        if [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
           RAN=1
           cargo test --offline >/dev/null 2>&1 || FAIL="${FAIL} cargo test failed;"
         elif [ -f go.mod ] && command -v go >/dev/null 2>&1; then
           RAN=1
           go test ./... >/dev/null 2>&1 || FAIL="${FAIL} go test failed;"
+        elif [ -f package.json ] && command -v npm >/dev/null 2>&1; then
+          RAN=1
+          npm test --silent >/dev/null 2>&1 || FAIL="${FAIL} npm test failed;"
         elif [ -x scripts/verify.sh ]; then
           RAN=1
           scripts/verify.sh >/dev/null 2>&1 || FAIL="${FAIL} scripts/verify.sh failed;"

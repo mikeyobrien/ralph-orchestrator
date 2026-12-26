@@ -1285,4 +1285,342 @@ mod tests {
             assert_eq!(report["mode"], "codebase");
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_software_factory_v22_mature_repo_polish_fixtures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let preset = get_preset("software-factory").expect("software-factory should exist");
+        let config =
+            RalphConfig::parse_yaml(preset.content).expect("embedded preset YAML should parse");
+        let (probe_script, verify_gate_script, gate_script) =
+            extract_software_factory_scripts(&config);
+
+        let stub_dir = tempfile::tempdir().expect("stub dir");
+        let fake_ralph = stub_dir.path().join("fake-ralph.sh");
+        std::fs::write(
+            &fake_ralph,
+            "#!/bin/sh\nset -eu\nprintf '%s\\t%s\\n' \"$2\" \"$3\" >> \"$FAKE_EMIT_LOG\"\n",
+        )
+        .expect("write fake ralph");
+        let mut perms = std::fs::metadata(&fake_ralph).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ralph, perms).unwrap();
+
+        let make_exec = |path: &std::path::Path, body: &str| {
+            std::fs::write(path, body).expect("write script");
+            let mut p = std::fs::metadata(path).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(path, p).unwrap();
+        };
+
+        let git_init_commit = |dir: &std::path::Path| {
+            for args in [
+                vec!["init", "-q"],
+                vec!["config", "user.email", "test@example.com"],
+                vec!["config", "user.name", "Test User"],
+                vec!["add", "."],
+                vec!["commit", "-q", "-m", "initial"],
+            ] {
+                let status = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .status()
+                    .expect("run git");
+                assert!(status.success(), "git setup failed");
+            }
+        };
+
+        let run_hat_script = |dir: &std::path::Path, script: &str| {
+            let emit_log = dir.join(".emit-log");
+            let _ = std::fs::remove_file(&emit_log);
+            let out = std::process::Command::new("sh")
+                .args(["-eu", "-c", script])
+                .current_dir(dir)
+                .env_remove("RALPH_FACTORY_MODE")
+                .env("RALPH_BIN", &fake_ralph)
+                .env("FAKE_EMIT_LOG", &emit_log)
+                .output()
+                .expect("run script");
+            assert!(
+                out.status.success(),
+                "script exited {:?}\nstdout:\n{}\nstderr:\n{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let emitted = std::fs::read_to_string(&emit_log).unwrap_or_default();
+            let _ = std::fs::remove_file(&emit_log);
+            let (topic, payload) = emitted
+                .trim()
+                .split_once('\t')
+                .expect("expected emitted topic and payload");
+            let json: serde_json::Value =
+                serde_json::from_str(payload).expect("emitted payload should be valid JSON");
+            (topic.to_string(), json)
+        };
+
+        let run_gate_script = |dir: &std::path::Path| {
+            std::process::Command::new("sh")
+                .args(["-eu", "-c", gate_script])
+                .current_dir(dir)
+                .env_remove("RALPH_FACTORY_MODE")
+                .output()
+                .expect("run gate script")
+        };
+
+        // 1. Polyglot Rust + auxiliary package.json + pre-existing #[ignore] + mature AGENTS.md (>50 lines):
+        // must run cargo (never shadow with npm), tolerate pre-existing ignored test, warn on HEAD AGENTS.md.
+        {
+            let dir = tempfile::tempdir().expect("polyglot rust");
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+            std::fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+            let mature_agents = "line\n".repeat(65);
+            std::fs::write(dir.path().join("AGENTS.md"), &mature_agents).unwrap();
+            std::fs::write(
+                dir.path().join("Cargo.toml"),
+                "[package]\nname = \"poly\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("package.json"),
+                r#"{"name":"aux-web","scripts":{"test":"missing_vitest_runner"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("src/lib.rs"),
+                "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("tests/live.rs"),
+                "#[test]\n#[ignore = \"requires live API\"]\nfn live_check() {}\n#[test]\nfn unit_ok() { assert_eq!(poly::add(1, 2), 3); }\n",
+            )
+            .unwrap();
+            git_init_commit(dir.path());
+
+            let (topic, report) = run_hat_script(dir.path(), probe_script);
+            assert_eq!(
+                topic, "upgrade.passed",
+                "probe should pass polyglot rust fixture: {report}"
+            );
+            assert!(
+                report["warnings"].as_array().is_some_and(|w| !w.is_empty()),
+                "expected mature-repo AGENTS.md warning: {report}"
+            );
+
+            let (vg_topic, vg_report) = run_hat_script(dir.path(), verify_gate_script);
+            assert_eq!(
+                vg_topic, "checks.green",
+                "verify_gate should pass polyglot rust fixture: {vg_report}"
+            );
+            let gate_out = run_gate_script(dir.path());
+            assert!(
+                gate_out.status.success(),
+                "gate failed: {}",
+                String::from_utf8_lossy(&gate_out.stderr)
+            );
+
+            // Adding a NEW #[ignore] inside git diff MUST fail closed.
+            std::fs::write(
+                dir.path().join("tests/live.rs"),
+                "#[test]\n#[ignore = \"requires live API\"]\nfn live_check() {}\n#[test]\n#[ignore]\nfn new_skip() {}\n#[test]\nfn unit_ok() { assert_eq!(poly::add(1, 2), 3); }\n",
+            )
+            .unwrap();
+            let (vg_topic, vg_report) = run_hat_script(dir.path(), verify_gate_script);
+            assert_eq!(
+                vg_topic, "verify.blocked",
+                "new #[ignore] in diff must fail: {vg_report}"
+            );
+            assert!(
+                vg_report["failures"]
+                    .to_string()
+                    .contains("newly added skipped/focused test marker"),
+                "expected diff-scoped skip failure: {vg_report}"
+            );
+
+            // Revert tracked file and drop an untracked test file containing #[ignore]: MUST fail closed.
+            let _ = std::process::Command::new("git")
+                .args(["checkout", "--", "tests/live.rs"])
+                .current_dir(dir.path())
+                .status()
+                .expect("git checkout");
+            std::fs::write(
+                dir.path().join("tests/new_skipped.rs"),
+                "#[test]\n#[ignore]\nfn sneak() {}\n",
+            )
+            .unwrap();
+            let (vg_topic, vg_report) = run_hat_script(dir.path(), verify_gate_script);
+            assert_eq!(
+                vg_topic, "verify.blocked",
+                "untracked #[ignore] test must fail: {vg_report}"
+            );
+            let _ = std::fs::remove_file(dir.path().join("tests/new_skipped.rs"));
+
+            // Growing mature AGENTS.md far past HEAD (+25 lines) MUST fail closed.
+            let bloated_agents = "line\n".repeat(90);
+            std::fs::write(dir.path().join("AGENTS.md"), &bloated_agents).unwrap();
+            let (vg_topic, vg_report) = run_hat_script(dir.path(), verify_gate_script);
+            assert_eq!(
+                vg_topic, "verify.blocked",
+                "runaway AGENTS.md growth must fail: {vg_report}"
+            );
+        }
+
+        // 2. Greenfield/new repo with >50-line AGENTS.md MUST still fail.
+        {
+            let dir = tempfile::tempdir().expect("greenfield agents");
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::create_dir_all(dir.path().join("test")).unwrap();
+            std::fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
+            let long_agents = "line\n".repeat(55);
+            std::fs::write(dir.path().join("AGENTS.md"), &long_agents).unwrap();
+            std::fs::write(
+                dir.path().join("package.json"),
+                r#"{"type":"module","scripts":{"test":"node --test"}}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("src/app.js"), "export const x = 1;\n").unwrap();
+            std::fs::write(
+                dir.path().join("test/app.test.js"),
+                "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n",
+            )
+            .unwrap();
+            let (topic, report) = run_hat_script(dir.path(), probe_script);
+            assert_eq!(
+                topic, "upgrade.needed",
+                "greenfield >50 AGENTS.md must fail: {report}"
+            );
+            assert!(
+                report["failures"]
+                    .to_string()
+                    .contains("AGENTS.md has 55 lines")
+            );
+        }
+
+        // 3. Static-ternary HTML exclusion passes safe static ternaries while failing real XSS.
+        {
+            let dir = tempfile::tempdir().expect("html ternary");
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::create_dir_all(dir.path().join("test")).unwrap();
+            std::fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
+            std::fs::write(dir.path().join("AGENTS.md"), "# app\n").unwrap();
+            std::fs::write(
+                dir.path().join("package.json"),
+                r#"{"type":"module","scripts":{"test":"node --test"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("test/app.test.js"),
+                "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("src/view.js"),
+                "export const view = (cond, i) => `<p ${i === 0 ? 'open' : ''} ${cond ? 'a' : 'b'}>ok</p>`;\n",
+            )
+            .unwrap();
+            let (topic, report) = run_hat_script(dir.path(), probe_script);
+            assert_eq!(
+                topic, "upgrade.passed",
+                "static ternary should not false-positive: {report}"
+            );
+
+            std::fs::write(
+                dir.path().join("src/view.js"),
+                "export const view = (cond, userInput) => `<p ${cond ? userInput : 'b'}>ok</p>`;\n",
+            )
+            .unwrap();
+            let (topic, report) = run_hat_script(dir.path(), verify_gate_script);
+            assert_eq!(
+                topic, "verify.blocked",
+                "dynamic ternary XSS must fail closed: {report}"
+            );
+
+            std::fs::write(
+                dir.path().join("src/view.js"),
+                "export const view = (userInput) => `<p>${userInput}</p>`;\n",
+            )
+            .unwrap();
+            let (topic, report) = run_hat_script(dir.path(), verify_gate_script);
+            assert_eq!(
+                topic, "verify.blocked",
+                "direct userInput XSS must fail closed: {report}"
+            );
+        }
+
+        // 4. TypeScript/Node/Pi-Roam plugin support: `.ts` test files + local `tsc` + `esbuild` build script.
+        {
+            let dir = tempfile::tempdir().expect("ts plugin");
+            std::fs::create_dir_all(dir.path().join("node_modules/.bin")).unwrap();
+            std::fs::create_dir_all(dir.path().join("test")).unwrap();
+            std::fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
+            std::fs::write(dir.path().join("AGENTS.md"), "# ts-plugin\n").unwrap();
+            std::fs::write(dir.path().join("tsconfig.json"), "{}\n").unwrap();
+            std::fs::write(
+                dir.path().join("plugin.ts"),
+                "export const name = 'demo';\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("test/smoke.test.mjs"),
+                "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("test/server.test.ts"),
+                "// ts test file recognized by node_test_exts\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("package.json"),
+                r#"{"type":"module","scripts":{"build":"esbuild plugin.ts --outfile=dist/plugin.js","test":"node --disable-warning=ExperimentalWarning --test \"test/*.test.mjs\""}}"#,
+            )
+            .unwrap();
+            let tsc_marker = dir.path().join(".tsc-ran");
+            let esbuild_marker = dir.path().join(".esbuild-ran");
+            make_exec(
+                &dir.path().join("node_modules/.bin/tsc"),
+                &format!(
+                    "#!/bin/sh\nset -eu\necho \"$*\" > '{}'\n",
+                    tsc_marker.display()
+                ),
+            );
+            make_exec(
+                &dir.path().join("node_modules/.bin/esbuild"),
+                &format!(
+                    "#!/bin/sh\nset -eu\necho \"$*\" > '{}'\n",
+                    esbuild_marker.display()
+                ),
+            );
+            let (topic, report) = run_hat_script(dir.path(), probe_script);
+            assert_eq!(
+                topic, "upgrade.passed",
+                "ts plugin fixture should pass: {report}"
+            );
+            assert!(tsc_marker.is_file(), "expected local tsc --noEmit to run");
+            assert!(
+                esbuild_marker.is_file(),
+                "expected esbuild build script to run"
+            );
+
+            // Failing tsc must block verify_gate.
+            make_exec(
+                &dir.path().join("node_modules/.bin/tsc"),
+                "#!/bin/sh\necho 'TS2322 type mismatch' >&2\nexit 2\n",
+            );
+            let (vg_topic, vg_report) = run_hat_script(dir.path(), verify_gate_script);
+            assert_eq!(
+                vg_topic, "verify.blocked",
+                "failing tsc must fail closed: {vg_report}"
+            );
+            assert!(
+                vg_report["failures"]
+                    .to_string()
+                    .contains("tsc --noEmit failed")
+            );
+        }
+    }
 }
