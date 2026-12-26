@@ -257,6 +257,9 @@ pub struct RalphConfig {
     /// Feature flags for optional capabilities.
     pub features: FeaturesConfig,
 
+    /// Git behavior on successful loop completion.
+    pub landing: LandingSettings,
+
     /// RObot (Ralph-Orchestrator bot) configuration for Telegram-based interaction.
     #[serde(rename = "RObot")]
     pub robot: RobotConfig,
@@ -304,9 +307,24 @@ impl Default for RalphConfig {
             skills: SkillsConfig::default(),
             // Features
             features: FeaturesConfig::default(),
+            landing: LandingSettings::default(),
             // RObot (Ralph-Orchestrator bot)
             robot: RobotConfig::default(),
         }
+    }
+}
+
+/// User-configurable behavior for loop landing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LandingSettings {
+    /// Stage and commit changes when the loop completes.
+    pub auto_commit: bool,
+}
+
+impl Default for LandingSettings {
+    fn default() -> Self {
+        Self { auto_commit: true }
     }
 }
 

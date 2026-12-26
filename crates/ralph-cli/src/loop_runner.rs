@@ -1710,7 +1710,13 @@ pub(crate) async fn run_loop_impl(
         if matches!(reason, TerminationReason::CompletionPromise) {
             // Merge loops must never enqueue themselves.
             if merge_loop.is_none() {
-                land_loop(context, &prompt_content, auto_merge, loop_history.as_ref());
+                land_loop(
+                    context,
+                    &prompt_content,
+                    auto_merge,
+                    config.landing.auto_commit,
+                    loop_history.as_ref(),
+                );
             }
             if context.is_primary() {
                 process_pending_merges(context.repo_root());
@@ -1826,8 +1832,17 @@ fn finish_merge_loop(queue: &MergeQueue, loop_id: &str, reason: &TerminationReas
     }
 }
 
-fn land_loop(ctx: &LoopContext, prompt: &str, auto_merge: bool, history: Option<&LoopHistory>) {
-    match LoopCompletionHandler::new(auto_merge).handle_completion(ctx, prompt) {
+fn land_loop(
+    ctx: &LoopContext,
+    prompt: &str,
+    auto_merge: bool,
+    auto_commit: bool,
+    history: Option<&LoopHistory>,
+) {
+    match LoopCompletionHandler::new(auto_merge)
+        .with_auto_commit(auto_commit)
+        .handle_completion(ctx, prompt)
+    {
         Ok(CompletionAction::None) => {
             debug!("Loop completed, no action needed");
         }

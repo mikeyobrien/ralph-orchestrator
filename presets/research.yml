@@ -15,6 +15,9 @@
 # Per-hat `effort` maps to the backend's reasoning-effort setting (Claude: --effort).
 # Tune it per hat against your own runs; backends without an effort control ignore it.
 
+landing:
+  auto_commit: false
+
 event_loop:
   prompt_file: "PROMPT.md"
   completion_promise: "RESEARCH_COMPLETE"

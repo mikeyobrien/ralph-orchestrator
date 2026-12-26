@@ -163,6 +163,7 @@ pub(crate) async fn load_config_for_preflight(
     validate_core_config_shape(&core_value, &core_label)?;
 
     let mut preset_gates = Vec::<String>::new();
+    let mut preset_landing = ralph_core::LandingSettings::default();
     if let Some(source) = hats_source {
         if let Some(mapping) = core_value.as_mapping()
             && (mapping_get(mapping, "hats").is_some() || mapping_get(mapping, "events").is_some())
@@ -192,12 +193,18 @@ pub(crate) async fn load_config_for_preflight(
             preset_gates =
                 serde_yaml::from_value(hats_value["event_loop"]["required_events"].clone())?;
         }
+        if let Some(landing) = hats_value.get("landing") {
+            preset_landing = serde_yaml::from_value(landing.clone())
+                .context("Failed to parse hats landing settings")?;
+        }
         core_value = merge_hats_overlay(core_value, hats_value)?;
     }
 
     let mut config: RalphConfig = serde_yaml::from_value(core_value)
         .with_context(|| format!("Failed to parse merged core config from {}", core_label))?;
 
+    // A hat collection can opt out of commits, but cannot re-enable them for a project.
+    config.landing.auto_commit &= preset_landing.auto_commit;
     for gate in preset_gates {
         if !config.event_loop.required_events.contains(&gate) {
             config.event_loop.required_events.push(gate);
@@ -483,7 +490,7 @@ fn normalize_hats_source_value(value: Value, label: &str) -> Result<Value> {
 
     if has_hat_keys {
         warn!(
-            "Hats source '{}' contains core/runtime keys [{}]; ignoring them and using hats/events/event_loop only",
+            "Hats source '{}' contains core/runtime keys [{}]; ignoring these keys",
             label,
             disallowed.join(", ")
         );
@@ -716,6 +723,7 @@ fn validate_core_config_shape(value: &Value, label: &str) -> Result<()> {
 
 const ALLOWED_HATS_TOP_LEVEL: &[&str] = &[
     "hats",
+    "landing",
     "events",
     "event_loop",
     "fragments",
@@ -764,14 +772,7 @@ fn extract_hat_overlay_from_preset(preset_value: Value) -> Result<Value> {
         .ok_or_else(|| anyhow::anyhow!("Builtin hat collection must be a YAML mapping"))?;
 
     let mut overlay = Mapping::new();
-    for key in [
-        "name",
-        "description",
-        "event_loop",
-        "events",
-        "hats",
-        "fragments",
-    ] {
+    for &key in ALLOWED_HATS_TOP_LEVEL {
         if let Some(value) = mapping_get(mapping, key) {
             mapping_insert(&mut overlay, key, value.clone());
         }
@@ -1391,6 +1392,51 @@ hats:
             config.event_loop.starting_event.as_deref(),
             Some("build.start")
         );
+    }
+
+    #[tokio::test]
+    async fn research_disables_landing_auto_commit_as_config_and_overlay() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../presets/research.yml");
+        let sources = [ConfigSource::File(path.clone())];
+        let config = load_config_for_preflight(&sources, None).await.unwrap();
+        assert!(!config.landing.auto_commit);
+
+        for source in [
+            HatsSource::Builtin("research".into()),
+            HatsSource::File(path),
+        ] {
+            let config = load_config_for_preflight(&[], Some(&source)).await.unwrap();
+            assert!(!config.landing.auto_commit);
+        }
+    }
+
+    #[tokio::test]
+    async fn hats_cannot_reenable_landing_auto_commit_or_set_internal_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = dir.path().join("core.yml");
+        let hats = dir.path().join("hats.yml");
+        std::fs::write(&core, "landing: {auto_commit: false}").unwrap();
+        let sources = [ConfigSource::File(core)];
+        let overlay = HatsSource::File(hats.clone());
+        std::fs::write(&hats, "landing: {auto_commit: true, clear_stashes: true}").unwrap();
+        let config = load_config_for_preflight(&sources, Some(&overlay))
+            .await
+            .unwrap();
+        assert!(!config.landing.auto_commit);
+        let landing = serde_yaml::to_value(config.landing).unwrap();
+        assert_eq!(
+            landing,
+            serde_yaml::from_str::<Value>("auto_commit: false").unwrap()
+        );
+
+        for invalid in ["landing: false", "landing: {auto_commit: typo}"] {
+            std::fs::write(&hats, invalid).unwrap();
+            assert!(
+                load_config_for_preflight(&sources, Some(&overlay))
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]
