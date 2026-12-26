@@ -353,6 +353,20 @@ Runtime work tracking.
 |--------|------|---------|-------------|
 | `enabled` | boolean | `true` | Enable task system |
 
+### landing
+
+By default, Ralph stages and commits changes when a loop completes successfully.
+To leave the working tree and index uncommitted, use the same setting as the research preset:
+
+~~~yaml
+landing:
+  auto_commit: false
+~~~
+
+This also skips the commit before a worktree enters the merge queue. The merge
+policy stays unchanged. A hat collection loaded with `-H` can disable automatic
+commits, but cannot enable them when the project has disabled them.
+
 ### features
 
 Optional runtime capabilities.
