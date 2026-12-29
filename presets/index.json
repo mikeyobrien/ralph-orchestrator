@@ -43,5 +43,15 @@
     "name": "software-factory-invariants",
     "description": "Risk-tiered software factory v2.5-invariants (native Rust `ralph factory` gates): adds pre-build black-box invariant verifiers, 1-shot dispute gate, and safe lock promotion",
     "category": "development"
+  },
+  {
+    "name": "software-factory-swarm",
+    "description": "Opt-in v3.0 bounded swarm software factory: parallel read_only verifier (veto_on_fail) and adaptive worktree-isolated builder",
+    "category": "development"
+  },
+  {
+    "name": "software-factory-invariants-swarm",
+    "description": "Opt-in v3.0 bounded swarm software factory with parallel build_planner || invariant_author overlap and veto_on_fail aspect verifier",
+    "category": "development"
   }
 ]

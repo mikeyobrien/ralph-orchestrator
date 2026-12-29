@@ -60,8 +60,8 @@ pub use auto_detect::{
     NoBackendError, default_priority, detect_backend, detect_backend_default, is_backend_available,
 };
 pub use claude_stream::{
-    AssistantMessage, ClaudeStreamEvent, ClaudeStreamParser, ContentBlock, Usage, UserContentBlock,
-    UserMessage,
+    AssistantMessage, ClaudeSessionMetrics, ClaudeStreamEvent, ClaudeStreamParser, ContentBlock,
+    Usage, UserContentBlock, UserMessage,
 };
 pub use cli_backend::{BackendConstructError, CliBackend, OutputFormat, PromptMode};
 pub use cli_executor::{CliExecutor, ExecutionResult};

@@ -726,6 +726,7 @@ const ALLOWED_HATS_EVENT_LOOP_OVERLAY_KEYS: &[&str] = &[
     "completion_promise",
     "starting_event",
     "cancellation_promise",
+    "swarm",
 ];
 
 fn hats_disallowed_keys(mapping: &Mapping) -> Vec<String> {
@@ -1650,6 +1651,25 @@ hats:
         assert_eq!(config.event_loop.completion_promise, "REVIEW_COMPLETE");
         assert!(config.hats.contains_key("reviewer"));
         assert!(!config.hats.contains_key("builder"));
+    }
+
+    #[tokio::test]
+    async fn load_config_for_preflight_preserves_builtin_swarm_overlay() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("ralph.yml");
+        std::fs::write(&cfg_path, "cli:\n  backend: claude\n").unwrap();
+        let cfg = load_config_for_preflight(
+            &[ConfigSource::File(cfg_path)],
+            Some(&HatsSource::Builtin(
+                "software-factory-invariants-swarm".to_string(),
+            )),
+        )
+        .await
+        .expect("merged swarm invariants preset should load");
+        assert!(cfg.event_loop.swarm.allow_parallel_hats);
+        assert_eq!(cfg.event_loop.swarm.max_parallel_workers, 3);
+        let warnings = cfg.validate().expect("merged config should validate");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
     }
 
     #[test]

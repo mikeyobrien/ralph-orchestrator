@@ -777,7 +777,24 @@ impl RalphConfig {
             }
         }
 
-        // Check wave config validity
+        // Validate Tier 1 global swarm cap
+        let swarm = &self.event_loop.swarm;
+        if swarm.max_parallel_workers == 0 {
+            return Err(ConfigError::InvalidSwarmConfig {
+                field: "event_loop.swarm.max_parallel_workers".to_string(),
+                message: "must be >= 1".to_string(),
+            });
+        }
+        if swarm.max_tokens == Some(0) {
+            return Err(ConfigError::InvalidSwarmConfig {
+                field: "event_loop.swarm.max_tokens".to_string(),
+                message: "must be >= 1 when set".to_string(),
+            });
+        }
+        let max_hat_concurrency = self.hats.values().map(|h| h.concurrency).max().unwrap_or(1);
+        let effective_global_cap = swarm.effective_max_parallel_workers(max_hat_concurrency);
+
+        // Check wave / swarm config validity
         for (hat_id, hat_config) in &self.hats {
             if hat_config.concurrency == 0 {
                 return Err(ConfigError::InvalidConcurrency {
@@ -789,6 +806,100 @@ impl RalphConfig {
                 return Err(ConfigError::AggregateOnConcurrentHat {
                     hat: hat_id.clone(),
                 });
+            }
+            if hat_config.max_in_flight == Some(0) {
+                return Err(ConfigError::InvalidSwarmConfig {
+                    field: format!("hats.{hat_id}.max_in_flight"),
+                    message: "must be >= 1 when set".to_string(),
+                });
+            }
+            if hat_config.token_budget == Some(0) {
+                return Err(ConfigError::InvalidSwarmConfig {
+                    field: format!("hats.{hat_id}.token_budget"),
+                    message: "must be >= 1 when set".to_string(),
+                });
+            }
+            if hat_config.wall_budget_secs == Some(0) {
+                return Err(ConfigError::InvalidSwarmConfig {
+                    field: format!("hats.{hat_id}.wall_budget_secs"),
+                    message: "must be >= 1 when set".to_string(),
+                });
+            }
+            if swarm.max_parallel_workers_is_explicit()
+                && hat_config.concurrency > swarm.max_parallel_workers
+            {
+                return Err(ConfigError::InvalidSwarmConfig {
+                    field: format!("hats.{hat_id}.concurrency"),
+                    message: format!(
+                        "({}) exceeds event_loop.swarm.max_parallel_workers ({})",
+                        hat_config.concurrency, swarm.max_parallel_workers
+                    ),
+                });
+            }
+            if let Some(scale) = &hat_config.scale {
+                if scale.min == 0 || scale.min > scale.max || scale.max > hat_config.concurrency {
+                    return Err(ConfigError::InvalidSwarmConfig {
+                        field: format!("hats.{hat_id}.scale"),
+                        message: format!(
+                            "must satisfy 1 <= min ({}) <= max ({}) <= concurrency ({})",
+                            scale.min, scale.max, hat_config.concurrency
+                        ),
+                    });
+                }
+                if scale.max > effective_global_cap {
+                    return Err(ConfigError::InvalidSwarmConfig {
+                        field: format!("hats.{hat_id}.scale.max"),
+                        message: format!(
+                            "({}) exceeds effective event_loop.swarm.max_parallel_workers ({})",
+                            scale.max, effective_global_cap
+                        ),
+                    });
+                }
+            }
+            if hat_config.concurrency > 1 && !hat_config.is_read_only_tools() {
+                match hat_config.isolation {
+                    IsolationMode::ReadOnly => {
+                        return Err(ConfigError::ReadOnlyConcurrentWriter {
+                            hat: hat_id.clone(),
+                        });
+                    }
+                    IsolationMode::Auto => {
+                        warnings.push(ConfigWarning::InvalidValue {
+                            field: format!("hats.{hat_id}.isolation"),
+                            message: "concurrent hat allows Edit/Write with isolation: auto; set isolation: worktree for safe parallel writes".to_string(),
+                        });
+                    }
+                    IsolationMode::Worktree => {}
+                }
+            }
+            if let Some(aggregate) = &hat_config.aggregate {
+                match &aggregate.mode {
+                    AggregateMode::WaitForAll => {}
+                    AggregateMode::Quorum { min, .. } => {
+                        if *min == 0 {
+                            return Err(ConfigError::InvalidSwarmConfig {
+                                field: format!("hats.{hat_id}.aggregate.min"),
+                                message: "quorum min must be >= 1".to_string(),
+                            });
+                        }
+                    }
+                    AggregateMode::FirstVerified { gate, .. } => {
+                        if gate.first().is_none_or(|exe| exe.trim().is_empty()) {
+                            return Err(ConfigError::InvalidSwarmConfig {
+                                field: format!("hats.{hat_id}.aggregate.gate"),
+                                message: "first_verified gate must be a non-empty argv list"
+                                    .to_string(),
+                            });
+                        }
+                        if gate.iter().any(|arg| arg.contains('\0')) {
+                            return Err(ConfigError::InvalidSwarmConfig {
+                                field: format!("hats.{hat_id}.aggregate.gate"),
+                                message: "gate argv must not contain NUL bytes".to_string(),
+                            });
+                        }
+                    }
+                    AggregateMode::VetoOnFail { .. } => {}
+                }
             }
         }
 
@@ -845,19 +956,47 @@ impl RalphConfig {
         }
 
         // Check for ambiguous routing: each trigger topic must map to exactly one hat
-        // Per spec: "Every trigger maps to exactly one hat | No ambiguous routing"
+        // unless `event_loop.swarm.allow_parallel_hats: true` explicitly opts into
+        // isolation-safe heterogeneous parallel stage overlap.
         if !self.hats.is_empty() {
-            let mut trigger_to_hat: HashMap<&str, &str> = HashMap::new();
+            let mut trigger_to_hats: HashMap<&str, Vec<&str>> = HashMap::new();
             for (hat_id, hat_config) in &self.hats {
                 for trigger in &hat_config.triggers {
-                    if let Some(existing_hat) = trigger_to_hat.get(trigger.as_str()) {
-                        return Err(ConfigError::AmbiguousRouting {
-                            trigger: trigger.clone(),
-                            hat1: (*existing_hat).to_string(),
-                            hat2: hat_id.clone(),
-                        });
-                    }
-                    trigger_to_hat.insert(trigger.as_str(), hat_id.as_str());
+                    trigger_to_hats
+                        .entry(trigger.as_str())
+                        .or_default()
+                        .push(hat_id.as_str());
+                }
+            }
+            let mut triggers: Vec<&str> = trigger_to_hats.keys().copied().collect();
+            triggers.sort_unstable();
+            for trigger in triggers {
+                let mut mapped = trigger_to_hats.remove(trigger).unwrap_or_default();
+                mapped.sort_unstable();
+                if mapped.len() <= 1 {
+                    continue;
+                }
+                if !self.event_loop.swarm.allow_parallel_hats {
+                    return Err(ConfigError::AmbiguousRouting {
+                        trigger: trigger.to_string(),
+                        hat1: mapped[0].to_string(),
+                        hat2: mapped[1].to_string(),
+                    });
+                }
+                let shared_writers: Vec<&str> = mapped
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        let cfg = &self.hats[*id];
+                        let iso = cfg.effective_isolation();
+                        iso != IsolationMode::ReadOnly && iso != IsolationMode::Worktree
+                    })
+                    .collect();
+                if shared_writers.len() > 1 {
+                    return Err(ConfigError::UnsafeParallelHatOverlap {
+                        trigger: trigger.to_string(),
+                        hats: shared_writers.join(", "),
+                    });
                 }
             }
         }
@@ -1387,6 +1526,96 @@ pub struct EventLoopConfig {
     /// Native engine intra-iteration stall detection configuration.
     #[serde(default)]
     pub stall_detection: StallDetectionConfig,
+
+    /// Opt-in bounded swarm caps, trail TTL, and heterogeneous parallel stage settings.
+    #[serde(default)]
+    pub swarm: SwarmConfig,
+}
+
+/// Tier 1 global swarm configuration (`event_loop.swarm`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SwarmConfig {
+    /// Hard global ceiling on concurrent workers across the loop.
+    /// Defaults to `2` for local thermal/PTY safety.
+    pub max_parallel_workers: u32,
+
+    /// Optional global effective-token ceiling across the loop run.
+    pub max_tokens: Option<u64>,
+
+    /// Default evaporation TTL (seconds) for `.ralph/swarm-trails.jsonl` records.
+    pub trail_ttl_secs: u64,
+
+    /// Opt-in heterogeneous parallel stage execution: simultaneously triggered
+    /// distinct hats run concurrently under `max_parallel_workers` when isolation-safe.
+    pub allow_parallel_hats: bool,
+
+    #[serde(skip)]
+    max_parallel_workers_explicit: bool,
+}
+
+fn default_max_parallel_workers() -> u32 {
+    2
+}
+
+fn default_trail_ttl_secs() -> u64 {
+    600
+}
+
+impl Default for SwarmConfig {
+    fn default() -> Self {
+        Self {
+            max_parallel_workers: default_max_parallel_workers(),
+            max_tokens: None,
+            trail_ttl_secs: default_trail_ttl_secs(),
+            allow_parallel_hats: false,
+            max_parallel_workers_explicit: false,
+        }
+    }
+}
+
+impl SwarmConfig {
+    /// True when `max_parallel_workers` was explicitly specified in config.
+    pub fn max_parallel_workers_is_explicit(&self) -> bool {
+        self.max_parallel_workers_explicit
+    }
+
+    /// Returns the effective global worker ceiling: the explicit value when set,
+    /// or `max(default=2, max_hat_concurrency)` when omitted so legacy `v2.x`
+    /// configs with `concurrency: 3..4` stay backwards-compatible.
+    pub fn effective_max_parallel_workers(&self, max_hat_concurrency: u32) -> u32 {
+        if self.max_parallel_workers_explicit {
+            self.max_parallel_workers.max(1)
+        } else {
+            self.max_parallel_workers.max(max_hat_concurrency).max(1)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SwarmConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct RawSwarmConfig {
+            max_parallel_workers: Option<u32>,
+            max_tokens: Option<u64>,
+            trail_ttl_secs: Option<u64>,
+            allow_parallel_hats: bool,
+        }
+
+        let raw = RawSwarmConfig::deserialize(deserializer)?;
+        Ok(Self {
+            max_parallel_workers: raw
+                .max_parallel_workers
+                .unwrap_or_else(default_max_parallel_workers),
+            max_tokens: raw.max_tokens,
+            trail_ttl_secs: raw.trail_ttl_secs.unwrap_or_else(default_trail_ttl_secs),
+            allow_parallel_hats: raw.allow_parallel_hats,
+            max_parallel_workers_explicit: raw.max_parallel_workers.is_some(),
+        })
+    }
 }
 
 /// Configuration for native engine intra-iteration stall detection.
@@ -1507,6 +1736,7 @@ impl Default for EventLoopConfig {
             context_window_tokens: None,
             max_script_runs: default_max_script_runs(),
             stall_detection: StallDetectionConfig::default(),
+            swarm: SwarmConfig::default(),
         }
     }
 }
@@ -2461,6 +2691,31 @@ pub struct HatConfig {
     #[serde(default = "default_concurrency")]
     pub concurrency: u32,
 
+    /// Optional Tier 2 cap on wave items dispatched in a single wave activation.
+    #[serde(default)]
+    pub max_in_flight: Option<u32>,
+
+    /// Optional Tier 2 per-stage effective token ceiling across wave workers.
+    #[serde(default)]
+    pub token_budget: Option<u64>,
+
+    /// Optional Tier 2 per-stage wall-clock cap (seconds) for wave execution.
+    #[serde(default)]
+    pub wall_budget_secs: Option<u32>,
+
+    /// Optional Tier 3 adaptive recruitment policy (`min` -> `max` on trigger).
+    #[serde(default)]
+    pub scale: Option<ScaleConfig>,
+
+    /// Worker filesystem isolation mode (`auto`, `read_only`, `worktree`).
+    #[serde(default)]
+    pub isolation: IsolationMode,
+
+    /// Topics that must have been seen before pending events for this hat
+    /// dispatch it (fork-join barrier for parallel stages).
+    #[serde(default)]
+    pub requires_seen: Vec<String>,
+
     /// Aggregation configuration for this hat.
     ///
     /// When set, this hat acts as an aggregator — it buffers wave results and
@@ -2518,29 +2773,118 @@ impl HatRun {
     }
 }
 
+/// Worker isolation mode for parallel wave workers and parallel hats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationMode {
+    /// Resolves to `ReadOnly` when both `Edit` and `Write` are disallowed;
+    /// otherwise keeps legacy shared-dir behavior with a validation warning on
+    /// concurrent hats.
+    #[default]
+    Auto,
+    /// Shared workspace with hard post-run git-status mutation guard.
+    ReadOnly,
+    /// Ephemeral git worktree per worker (`.worktrees/wave-<id>-<idx>`) with
+    /// deterministic merge back and cleanup on completion or cancellation.
+    Worktree,
+}
+
+/// Tier 3 response-threshold adaptive recruitment configuration (`hats.<id>.scale`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScaleConfig {
+    /// Baseline active worker count.
+    pub min: u32,
+    /// Maximum active worker count when a recruitment trigger fires.
+    pub max: u32,
+    /// Integer thresholds that ramp workers from `min` to `max`.
+    #[serde(default)]
+    pub recruit_on: RecruitTrigger,
+}
+
+/// Recruitment triggers for [`ScaleConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecruitTrigger {
+    /// Ramp to `max` when pending wave items reach this count.
+    pub pending_items: Option<u32>,
+    /// Ramp to `max` when recent consecutive failures reach this count.
+    pub failures: Option<u32>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Configuration for wave result aggregation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AggregateConfig {
-    /// Aggregation mode.
+    /// Aggregation mode and mode-specific options.
+    #[serde(flatten)]
     pub mode: AggregateMode,
 
-    /// Timeout in seconds for waiting on all wave results.
-    /// After this timeout, the aggregator activates with whatever results are available.
+    /// Timeout in seconds for waiting on wave results.
+    /// After this timeout, the aggregator activates with completed results.
     pub timeout: u32,
 }
 
 /// Aggregation mode for wave results.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
 pub enum AggregateMode {
     /// Wait for all wave instances to complete before activating the aggregator.
     WaitForAll,
+    /// Complete as soon as `min` workers succeed or quorum becomes impossible.
+    Quorum {
+        /// Minimum successful workers required.
+        min: u32,
+        /// Immediately terminate remaining workers via group SIGKILL on early exit.
+        #[serde(default = "default_true")]
+        cancel_remaining: bool,
+    },
+    /// Run deterministic argv `gate` inside each completed worker's cwd/worktree
+    /// and accept the first exit-0 winner.
+    FirstVerified {
+        /// Argv list (no shell interpolation).
+        gate: Vec<String>,
+        /// Immediately terminate sibling workers once a verified winner is found.
+        #[serde(default = "default_true")]
+        cancel_remaining: bool,
+    },
+    /// Cross-inhibition stop-signal: the first rejection/veto or worker failure
+    /// immediately cancels remaining siblings and delivers the veto finding.
+    VetoOnFail {
+        /// Immediately terminate sibling workers on the first veto/failure.
+        #[serde(default = "default_true")]
+        cancel_remaining: bool,
+    },
 }
 
 impl HatConfig {
     /// True when this hat runs a command instead of a model.
     pub fn is_script(&self) -> bool {
         self.run.is_some()
+    }
+
+    /// True when `disallowed_tools` forbids both `Edit` and `Write`.
+    pub fn is_read_only_tools(&self) -> bool {
+        let has_edit = self
+            .disallowed_tools
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("edit"));
+        let has_write = self
+            .disallowed_tools
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("write"));
+        has_edit && has_write
+    }
+
+    /// Resolves `isolation: auto` into `ReadOnly` when `Edit` and `Write` are
+    /// disallowed; returns explicit `ReadOnly` / `Worktree` unchanged.
+    pub fn effective_isolation(&self) -> IsolationMode {
+        match self.isolation {
+            IsolationMode::Auto if self.is_read_only_tools() => IsolationMode::ReadOnly,
+            other => other,
+        }
     }
 
     /// Converts trigger strings to Topic objects.
@@ -2919,6 +3263,19 @@ pub enum ConfigError {
         "Hat '{hat}' has both 'aggregate' and 'concurrency > 1'. An aggregator hat cannot also be a concurrent worker.\nFix: remove 'aggregate' or set 'concurrency' to 1."
     )]
     AggregateOnConcurrentHat { hat: String },
+
+    #[error("Invalid swarm configuration for '{field}': {message}.")]
+    InvalidSwarmConfig { field: String, message: String },
+
+    #[error(
+        "Hat '{hat}' sets 'concurrency > 1' with 'isolation: read_only' without disallowing both Edit and Write.\nFix: add 'disallowed_tools: [Edit, Write]' or set 'isolation: worktree'."
+    )]
+    ReadOnlyConcurrentWriter { hat: String },
+
+    #[error(
+        "Trigger '{trigger}' is shared by multiple non-isolated writer hats ({hats}) under allow_parallel_hats.\nFix: keep at most one shared-directory writer per trigger, mark read-only hats with 'isolation: read_only' + 'disallowed_tools: [Edit, Write]', or set 'isolation: worktree'."
+    )]
+    UnsafeParallelHatOverlap { trigger: String, hats: String },
 
     #[error(
         "Unknown global backend '{backend}'. Valid backends: {valid_names}.\nFix: set 'cli.backend' to one of the listed names, 'auto', or 'custom'.\nSee: docs/guide/configuration.md"

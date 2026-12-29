@@ -525,6 +525,7 @@ fn format_termination_reason(reason: &TerminationReason) -> String {
         TerminationReason::MaxScriptRuns => "MaxScriptRuns".to_string(),
         TerminationReason::MaxRuntime => "MaxRuntime".to_string(),
         TerminationReason::MaxCost => "MaxCost".to_string(),
+        TerminationReason::MaxTokens => "MaxTokens".to_string(),
         TerminationReason::ConsecutiveFailures => "ConsecutiveFailures".to_string(),
         TerminationReason::LoopThrashing => "LoopThrashing".to_string(),
         TerminationReason::LoopStale => "LoopStale".to_string(),

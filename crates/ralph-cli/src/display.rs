@@ -236,6 +236,7 @@ pub fn print_termination(
         TerminationReason::MaxScriptRuns => (YELLOW, "?", "Maximum script runs reached"),
         TerminationReason::MaxRuntime => (YELLOW, "?", "Maximum runtime exceeded"),
         TerminationReason::MaxCost => (YELLOW, "?", "Maximum cost exceeded"),
+        TerminationReason::MaxTokens => (YELLOW, "?", "Maximum token budget exceeded"),
         TerminationReason::ConsecutiveFailures => (RED, "?", "Too many consecutive failures"),
         TerminationReason::LoopThrashing => (RED, "?", "Loop thrashing detected"),
         TerminationReason::LoopStale => (RED, "?", "Stale loop detected"),

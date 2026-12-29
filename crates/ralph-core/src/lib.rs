@@ -50,6 +50,7 @@ mod session_recorder;
 pub mod skill;
 pub mod skill_registry;
 mod summary_writer;
+pub mod swarm_trail;
 pub mod task;
 pub mod task_definition;
 pub mod task_store;
@@ -67,19 +68,20 @@ pub use backend::BackendMetadata;
 #[cfg(feature = "recording")]
 pub use cli_capture::{CliCapture, CliCapturePair};
 pub use config::{
-    CliConfig, CommandRequirement, CommitVerify, ConfigError, CoreConfig, EffortLevel,
-    EventLoopConfig, EventMetadata, FeaturesConfig, FieldRequirement, FieldVerify, FragmentConfig,
-    GateConfig, GateRequirement, HatBackend, HatConfig, HatRun, InjectMode, MemoriesConfig,
-    MemoriesFilter, RalphConfig, RobotMode, ScratchpadConfig, SkillOverride, SkillsConfig,
-    StallDetectionConfig, VerifyKeyword, resolve_context_window,
+    AggregateConfig, AggregateMode, CliConfig, CommandRequirement, CommitVerify, ConfigError,
+    ConfigWarning, CoreConfig, EffortLevel, EventLoopConfig, EventMetadata, FeaturesConfig,
+    FieldRequirement, FieldVerify, FragmentConfig, GateConfig, GateRequirement, HatBackend,
+    HatConfig, HatRun, InjectMode, IsolationMode, MemoriesConfig, MemoriesFilter, RalphConfig,
+    RecruitTrigger, RobotMode, ScaleConfig, ScratchpadConfig, SkillOverride, SkillsConfig,
+    StallDetectionConfig, SwarmConfig, VerifyKeyword, resolve_context_window,
     resolve_context_window_for_backend,
 };
 // Re-export loop_name types (also available via FeaturesConfig.loop_naming)
 pub use diagnostics::DiagnosticsCollector;
 pub use event_logger::{EventHistory, EventLogger, EventRecord};
 pub use event_loop::{
-    EventLoop, LoopState, ProcessedEvents, ProcessedEventsWithWaves, ReviewGate,
-    SCRIPT_STDERR_TAIL_BYTES, ScriptFailure, TerminationReason, UserPrompt,
+    EventLoop, LoopState, ParallelHatDispatch, ProcessedEvents, ProcessedEventsWithWaves,
+    ReviewGate, SCRIPT_STDERR_TAIL_BYTES, ScriptFailure, TerminationReason, UserPrompt,
 };
 pub use event_parser::EventParser;
 pub use event_reader::{Event, EventReader, MalformedLine, ParseResult};
@@ -137,6 +139,10 @@ pub use session_recorder::{Record, SessionRecorder};
 pub use skill::{SkillEntry, SkillFrontmatter, SkillSource, parse_frontmatter};
 pub use skill_registry::SkillRegistry;
 pub use summary_writer::SummaryWriter;
+pub use swarm_trail::{
+    DeduplicatedFinding, SwarmTrailStore, TrailKind, TrailRecord, compute_trail_fingerprint,
+    deduplicate_findings,
+};
 pub use task::{Task, TaskStatus};
 pub use task_definition::{
     TaskDefinition, TaskDefinitionError, TaskSetup, TaskSuite, Verification,
@@ -144,7 +150,10 @@ pub use task_definition::{
 pub use task_store::TaskStore;
 pub use text::{floor_char_boundary, sanitize_for_process, truncate_with_ellipsis};
 pub use urgent_steer::{UrgentSteerRecord, UrgentSteerStore};
-pub use wave_detection::{DetectedWave, detect_wave_events, resolve_aggregate_wait};
+pub use wave_detection::{
+    DetectedWave, detect_wave_events, effective_worker_limit, resolve_aggregate_config,
+    resolve_aggregate_wait,
+};
 pub use wave_prompt::{WaveWorkerContext, build_wave_worker_prompt};
 pub use wave_tracker::{CompletedWave, WaveFailure, WaveProgress, WaveResult, WaveTracker};
 pub use workspace::{

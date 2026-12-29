@@ -95,6 +95,18 @@ const PRESETS: &[EmbeddedPreset] = &[
         content: include_str!("../presets/software-factory-invariants.yml"),
         public: true,
     },
+    EmbeddedPreset {
+        name: "software-factory-swarm",
+        description: "Opt-in v3.0 bounded swarm software factory: parallel read_only verifier (veto_on_fail) and adaptive worktree-isolated builder",
+        content: include_str!("../presets/software-factory-swarm.yml"),
+        public: true,
+    },
+    EmbeddedPreset {
+        name: "software-factory-invariants-swarm",
+        description: "Opt-in v3.0 bounded swarm software factory with parallel build_planner || invariant_author overlap and veto_on_fail aspect verifier",
+        content: include_str!("../presets/software-factory-invariants-swarm.yml"),
+        public: true,
+    },
 ];
 
 /// Returns all embedded presets.
@@ -158,7 +170,7 @@ mod tests {
     #[test]
     fn test_list_presets_returns_all() {
         let presets = list_presets();
-        assert_eq!(presets.len(), 10, "Expected 10 public presets");
+        assert_eq!(presets.len(), 12, "Expected 12 public presets");
     }
 
     #[test]
@@ -232,7 +244,7 @@ mod tests {
     #[test]
     fn test_preset_names_returns_all_names() {
         let names = preset_names();
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 12);
         assert!(names.contains(&"code-assist-astra"));
         assert!(names.contains(&"code-assist-multimodel"));
         assert!(names.contains(&"autoresearch"));
@@ -243,6 +255,8 @@ mod tests {
         assert!(names.contains(&"pdd-to-code-assist"));
         assert!(names.contains(&"software-factory"));
         assert!(names.contains(&"software-factory-invariants"));
+        assert!(names.contains(&"software-factory-swarm"));
+        assert!(names.contains(&"software-factory-invariants-swarm"));
     }
 
     #[test]
@@ -1064,6 +1078,49 @@ mod tests {
                 ralph_core::GateRequirement::Field(_) => None,
             });
         assert_eq!(gate_cmd, Some(strings(&["ralph", "factory", "gate"])));
+    }
+
+    #[test]
+    fn test_software_factory_swarm_presets_topology_sync_and_line_caps() {
+        for (name, max_lines) in [
+            ("software-factory-swarm", 155usize),
+            ("software-factory-invariants-swarm", 175usize),
+        ] {
+            let preset = get_preset(name).unwrap_or_else(|| panic!("{name} should exist"));
+            let lines = preset.content.lines().count();
+            assert!(
+                lines <= max_lines,
+                "{name}.yml must be <= {max_lines} lines, got {lines}"
+            );
+            assert!(
+                !preset.content.contains("<<"),
+                "{name} must not contain inline heredocs"
+            );
+            assert!(
+                !preset.content.contains("sparks"),
+                "{name} must not mention sparks"
+            );
+
+            let canonical_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../../presets/{name}.yml"));
+            let canonical = std::fs::read_to_string(&canonical_path)
+                .unwrap_or_else(|_| panic!("canonical {name}.yml"));
+            assert_eq!(
+                preset.content, canonical,
+                "embedded {name}.yml must stay byte-for-byte synced with presets/"
+            );
+
+            let config = RalphConfig::parse_yaml(preset.content)
+                .unwrap_or_else(|e| panic!("{name} YAML parse failed: {e}"));
+            let warnings = config
+                .validate()
+                .unwrap_or_else(|e| panic!("{name} validation failed: {e}"));
+            assert!(
+                warnings.is_empty(),
+                "{name} should validate with 0 warnings, got: {warnings:?}"
+            );
+            assert_no_catch_all_and_all_events_routed(&config);
+        }
     }
 
     #[test]

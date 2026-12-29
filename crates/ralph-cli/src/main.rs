@@ -38,6 +38,7 @@ mod rpc_stdin;
 mod script_hat;
 mod skill_cli;
 mod sop_runner;
+mod swarm_runner;
 mod task_cli;
 #[cfg(test)]
 mod test_support;

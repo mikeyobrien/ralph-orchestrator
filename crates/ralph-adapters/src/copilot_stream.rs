@@ -96,7 +96,7 @@ pub struct CopilotToolExecutionComplete {
 }
 
 impl CopilotToolExecutionComplete {
-    pub(crate) fn output_text(&self) -> Option<String> {
+    pub fn output_text(&self) -> Option<String> {
         self.result.as_ref().and_then(|result| {
             result
                 .detailed_content
@@ -105,7 +105,7 @@ impl CopilotToolExecutionComplete {
         })
     }
 
-    pub(crate) fn error_text(&self) -> Option<String> {
+    pub fn error_text(&self) -> Option<String> {
         self.error
             .as_ref()
             .map(|error| error.message.clone())

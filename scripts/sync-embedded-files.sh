@@ -49,6 +49,8 @@ MIRRORED_FILES=(
     "presets/review.yml:crates/ralph-cli/presets/review.yml"
     "presets/software-factory.yml:crates/ralph-cli/presets/software-factory.yml"
     "presets/software-factory-invariants.yml:crates/ralph-cli/presets/software-factory-invariants.yml"
+    "presets/software-factory-swarm.yml:crates/ralph-cli/presets/software-factory-swarm.yml"
+    "presets/software-factory-invariants-swarm.yml:crates/ralph-cli/presets/software-factory-invariants-swarm.yml"
 )
 
 # Colors for output

@@ -91,6 +91,26 @@ pub struct PersistedLoopState {
     /// Trigger summary from the most recent stall, if any.
     #[serde(default)]
     pub last_stall_reason: Option<String>,
+    /// Cumulative effective tokens across sequential and parallel workers.
+    #[serde(default)]
+    pub cumulative_tokens: u64,
+    /// Per-hat cumulative effective tokens.
+    #[serde(default)]
+    pub hat_tokens: HashMap<String, u64>,
+}
+
+/// Dispatch payload for one hat in a heterogeneous parallel stage batch
+/// (`event_loop.swarm.allow_parallel_hats: true`).
+#[derive(Debug, Clone)]
+pub struct ParallelHatDispatch {
+    /// Hat identifier.
+    pub hat_id: HatId,
+    /// Hat configuration snapshot.
+    pub hat_config: crate::config::HatConfig,
+    /// Isolated prompt built for this hat alone.
+    pub prompt: String,
+    /// Events consumed to trigger this hat in the batch.
+    pub trigger_events: Vec<Event>,
 }
 
 /// Reason the event loop terminated.
@@ -106,6 +126,8 @@ pub enum TerminationReason {
     MaxRuntime,
     /// Maximum cost exceeded.
     MaxCost,
+    /// Maximum effective token budget exceeded (`event_loop.swarm.max_tokens`).
+    MaxTokens,
     /// Too many consecutive failures.
     ConsecutiveFailures,
     /// Loop thrashing detected (repeated blocked events).
@@ -149,7 +171,8 @@ impl TerminationReason {
             TerminationReason::MaxIterations
             | TerminationReason::MaxScriptRuns
             | TerminationReason::MaxRuntime
-            | TerminationReason::MaxCost => 2,
+            | TerminationReason::MaxCost
+            | TerminationReason::MaxTokens => 2,
             TerminationReason::Interrupted => 130,
             // Restart uses exit code 3 to signal the caller to exec-replace
             TerminationReason::RestartRequested => 3,
@@ -169,6 +192,7 @@ impl TerminationReason {
             TerminationReason::MaxScriptRuns => "max_script_runs",
             TerminationReason::MaxRuntime => "max_runtime",
             TerminationReason::MaxCost => "max_cost",
+            TerminationReason::MaxTokens => "max_tokens",
             TerminationReason::ConsecutiveFailures => "consecutive_failures",
             TerminationReason::LoopThrashing => "loop_thrashing",
             TerminationReason::LoopStale => "loop_stale",
@@ -510,6 +534,13 @@ impl EventLoop {
             script_runs: self.state.script_runs,
             consecutive_stalls: self.state.consecutive_stalls,
             last_stall_reason: self.state.last_stall_reason.clone(),
+            cumulative_tokens: self.state.cumulative_tokens,
+            hat_tokens: self
+                .state
+                .hat_tokens
+                .iter()
+                .map(|(hat, tokens)| (hat.as_str().to_string(), *tokens))
+                .collect(),
         }
     }
 
@@ -536,6 +567,12 @@ impl EventLoop {
         self.state.script_runs = persisted.script_runs;
         self.state.consecutive_stalls = persisted.consecutive_stalls;
         self.state.last_stall_reason = persisted.last_stall_reason;
+        self.state.cumulative_tokens = persisted.cumulative_tokens;
+        self.state.hat_tokens = persisted
+            .hat_tokens
+            .into_iter()
+            .map(|(hat, tokens)| (HatId::new(hat), tokens))
+            .collect();
         Ok(())
     }
 
@@ -793,6 +830,12 @@ impl EventLoop {
             && self.state.cumulative_cost >= max_cost
         {
             return Some(TerminationReason::MaxCost);
+        }
+
+        if let Some(max_tokens) = cfg.swarm.max_tokens
+            && self.state.cumulative_tokens >= max_tokens
+        {
+            return Some(TerminationReason::MaxTokens);
         }
 
         if cfg.stall_detection.enabled
@@ -1053,6 +1096,187 @@ impl EventLoop {
         debug!(topic = topic, "Published {} event", topic);
     }
 
+    /// Returns true if all `requires_seen` topics for `hat_id` have been observed.
+    fn hat_barrier_satisfied(&self, hat_id: &HatId) -> bool {
+        let Some(cfg) = self.registry.get_config(hat_id) else {
+            return true;
+        };
+        cfg.requires_seen
+            .iter()
+            .all(|topic| self.state.seen_topics.contains(topic))
+    }
+
+    /// Returns the first hat with pending events whose `requires_seen` barrier
+    /// is satisfied.
+    fn unblocked_pending_hat(&self) -> Option<&HatId> {
+        self.bus.hat_ids().find(|id| {
+            self.bus
+                .peek_pending(id)
+                .is_some_and(|events| !events.is_empty())
+                && self.hat_barrier_satisfied(id)
+        })
+    }
+
+    /// Records effective tokens consumed by `hat` for Tier 1/2 budget enforcement.
+    pub fn record_tokens(&mut self, hat: &HatId, tokens: u64) {
+        self.state.record_tokens(hat, tokens);
+    }
+
+    /// True if `event_loop.swarm.max_tokens` is configured and reached.
+    pub fn is_global_token_budget_exhausted(&self) -> bool {
+        self.config
+            .event_loop
+            .swarm
+            .max_tokens
+            .is_some_and(|limit| self.state.cumulative_tokens >= limit)
+    }
+
+    /// True if `hats.<hat>.token_budget` is configured and reached.
+    pub fn is_hat_token_budget_exhausted(&self, hat: &HatId) -> bool {
+        self.registry
+            .get_config(hat)
+            .and_then(|cfg| cfg.token_budget)
+            .is_some_and(|limit| self.state.tokens_for_hat(hat) >= limit)
+    }
+
+    /// Publishes an orchestrator-synthesized event onto the bus and marks it seen.
+    pub fn publish_system_event(&mut self, topic: &str, payload: &str) {
+        let event = Event::new(topic, payload);
+        self.state.seen_topics.insert(topic.to_string());
+        self.bus.publish(event);
+    }
+
+    /// When `event_loop.swarm.allow_parallel_hats: true` and `>= 2` distinct
+    /// unblocked non-script hats have pending events with safe isolation (at
+    /// most one non-`read_only`, non-`worktree` writer), drains those hats and
+    /// returns isolated dispatch prompts so the runner can execute them
+    /// concurrently under `max_parallel_workers`.
+    pub fn take_parallel_hat_batch(&mut self) -> Option<Vec<ParallelHatDispatch>> {
+        if !self.config.event_loop.swarm.allow_parallel_hats
+            || self.registry.is_empty()
+            || self.bus.has_human_pending()
+        {
+            return None;
+        }
+
+        let script_hat_ids = self.active_script_hat_ids();
+        let mut candidate_ids: Vec<HatId> = self.bus.hat_ids().cloned().collect();
+        candidate_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
+        let ready_ids: Vec<HatId> = candidate_ids
+            .into_iter()
+            .filter(|id| {
+                !script_hat_ids.contains(id)
+                    && self
+                        .bus
+                        .peek_pending(id)
+                        .is_some_and(|events| !events.is_empty())
+                    && self.hat_barrier_satisfied(id)
+                    && self.registry.get_config(id).is_some_and(|c| !c.is_script())
+            })
+            .collect();
+
+        if ready_ids.len() < 2 {
+            return None;
+        }
+
+        // Enforce write-isolation invariant at dispatch time: at most one
+        // shared-directory writer (non-ReadOnly, non-Worktree) may run in the batch.
+        let mut shared_writers = 0usize;
+        let mut selected_ids = Vec::new();
+        for id in ready_ids {
+            let Some(cfg) = self.registry.get_config(&id) else {
+                continue;
+            };
+            let iso = cfg.effective_isolation();
+            if iso != crate::config::IsolationMode::ReadOnly
+                && iso != crate::config::IsolationMode::Worktree
+            {
+                if shared_writers >= 1 {
+                    continue;
+                }
+                shared_writers += 1;
+            }
+            selected_ids.push(id);
+        }
+
+        if selected_ids.len() < 2 {
+            return None;
+        }
+
+        // Begin a single gated iteration for the parallel batch.
+        self.begin_gated_iteration();
+        self.state.script_iteration = false;
+        self.state.last_active_hat_ids = selected_ids.clone();
+
+        let mut dispatches = Vec::new();
+        let mut system_events = Vec::new();
+
+        for id in selected_ids {
+            let pending = self.bus.take_pending(&id);
+            if pending.is_empty() {
+                continue;
+            }
+            let (drop_pending, exhausted_event) = self.check_hat_exhaustion(&id, &pending);
+            if drop_pending {
+                if let Some(ev) = exhausted_event {
+                    system_events.push(ev);
+                }
+                continue;
+            }
+            if self.is_hat_token_budget_exhausted(&id) {
+                let topic = format!("{}.budget_exhausted", id.as_str());
+                let payload = format!(
+                    "Hat '{}' reached token_budget ({} tokens consumed)",
+                    id.as_str(),
+                    self.state.tokens_for_hat(&id)
+                );
+                system_events.push(Event::new(topic, payload));
+                continue;
+            }
+
+            let Some(hat) = self.registry.get(&id).cloned() else {
+                continue;
+            };
+            let Some(hat_config) = self.registry.get_config(&id).cloned() else {
+                continue;
+            };
+
+            self.record_hat_activations(std::slice::from_ref(&id));
+            let events_context = pending
+                .iter()
+                .map(|e| Self::format_event(e))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let resolved_scratchpad = ScratchpadConfig::resolve(
+                hat_config.scratchpad.as_ref(),
+                &self.config.core.scratchpad,
+            );
+            let prompt = self.apply_stall_feedback(self.instruction_builder.build_custom_hat(
+                &hat,
+                &events_context,
+                &resolved_scratchpad,
+            ));
+            dispatches.push(ParallelHatDispatch {
+                hat_id: id,
+                hat_config,
+                prompt,
+                trigger_events: pending,
+            });
+        }
+
+        for ev in system_events {
+            self.state.seen_topics.insert(ev.topic.as_str().to_string());
+            self.bus.publish(ev);
+        }
+
+        if dispatches.is_empty() {
+            None
+        } else {
+            Some(dispatches)
+        }
+    }
+
     /// Gets the next hat to execute (if any have pending events).
     ///
     /// Per "Hatless Ralph" architecture: When custom hats are defined, Ralph is
@@ -1062,7 +1286,7 @@ impl EventLoop {
     /// - Solo mode (no custom hats): Returns "ralph" if Ralph has pending events
     /// - Multi-hat mode (custom hats defined): Always returns "ralph" if ANY hat has pending events
     pub fn next_hat(&self) -> Option<&HatId> {
-        let next = self.bus.next_hat_with_pending();
+        let next = self.unblocked_pending_hat();
 
         // If no pending hat events but human interactions are pending, route to Ralph.
         if next.is_none() && self.bus.has_human_pending() {
@@ -1183,7 +1407,7 @@ impl EventLoop {
     /// Use this after `process_output` to detect if the LLM failed to publish an event.
     /// If false after processing, the loop will terminate on the next iteration.
     pub fn has_pending_events(&self) -> bool {
-        self.bus.next_hat_with_pending().is_some() || self.bus.has_human_pending()
+        self.unblocked_pending_hat().is_some() || self.bus.has_human_pending()
     }
 
     /// Checks if any pending events are human-related (human.response, human.guidance).
@@ -1391,6 +1615,10 @@ impl EventLoop {
                 for id in &all_hat_ids {
                     if script_hat_ids.contains(id) {
                         // Left for a script iteration.
+                        continue;
+                    }
+                    if !self.hat_barrier_satisfied(id) {
+                        // Keep pending events parked until requires_seen barrier clears.
                         continue;
                     }
                     let pending = self.bus.take_pending(id);
@@ -2167,7 +2395,7 @@ impl EventLoop {
         if let Some(active_hat_id) = self
             .determine_active_hat_ids(&pending_events)
             .into_iter()
-            .next()
+            .find(|id| self.hat_barrier_satisfied(id))
         {
             return active_hat_id;
         }
@@ -3672,6 +3900,7 @@ fn termination_status_text(reason: &TerminationReason) -> &'static str {
         TerminationReason::MaxScriptRuns => "Stopped at script run limit.",
         TerminationReason::MaxRuntime => "Stopped at runtime limit.",
         TerminationReason::MaxCost => "Stopped at cost limit.",
+        TerminationReason::MaxTokens => "Stopped at token limit.",
         TerminationReason::ConsecutiveFailures => "Too many consecutive failures.",
         TerminationReason::LoopThrashing => {
             "Loop thrashing detected - same hat repeatedly blocked."
