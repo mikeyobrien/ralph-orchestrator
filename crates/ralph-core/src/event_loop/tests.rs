@@ -3529,6 +3529,108 @@ fn test_termination_reason_strings_and_flags() {
 }
 
 #[test]
+fn test_stall_recovery_then_loop_stalled_multi_hat_and_reset() {
+    let yaml = r#"
+event_loop:
+  starting_event: "build.start"
+  max_consecutive_failures: 1
+  stall_detection:
+    enabled: true
+    max_stalls: 2
+hats:
+  builder:
+    name: "Builder"
+    triggers: ["build.start"]
+    publishes: ["verify.ready"]
+"#;
+    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+    let mut event_loop = EventLoop::new(config);
+    let builder = HatId::new("builder");
+    let ralph = HatId::new("ralph");
+
+    // 1st stall must NOT terminate (even though max_consecutive_failures=1).
+    let term1 =
+        event_loop.process_stalled_output(&builder, "identical read repeated 2x: read:a.rs:-:");
+    assert_eq!(term1, None);
+    assert_eq!(event_loop.state().consecutive_stalls, 1);
+
+    let event =
+        event_loop.publish_hat_stalled(&builder, "identical read repeated 2x: read:a.rs:-:", 2);
+    assert_eq!(event.topic.as_str(), "task.resume");
+    assert_eq!(event.target.as_ref(), Some(&builder));
+
+    let prompt = event_loop.build_prompt(&ralph).expect("recovery prompt");
+    assert!(
+        prompt.contains("[Engine stall detector] Previous iteration stopped (identical read repeated 2x: read:a.rs:-:). Change approach — do not repeat the same read/tool call — or emit loop.cancel if blocked."),
+        "prompt missing stall feedback line:\n{prompt}"
+    );
+
+    // A non-stalled iteration resets consecutive_stalls to 0.
+    assert_eq!(event_loop.process_output(&ralph, "ok", true), None);
+    assert_eq!(event_loop.state().consecutive_stalls, 0);
+    assert_eq!(event_loop.state().last_stall_reason, None);
+
+    // Two consecutive stalls terminate with LoopStalled.
+    assert_eq!(
+        event_loop.process_stalled_output(&builder, "8 tool calls without progress (limit 8)"),
+        None
+    );
+    assert_eq!(
+        event_loop.process_stalled_output(&builder, "8 tool calls without progress (limit 8)"),
+        Some(TerminationReason::LoopStalled)
+    );
+    assert_eq!(TerminationReason::LoopStalled.exit_code(), 1);
+    assert_eq!(TerminationReason::LoopStalled.as_str(), "loop_stalled");
+}
+
+#[test]
+fn test_stall_publishes_hat_stalled_when_subscribed_and_solo_recovery() {
+    let yaml = r#"
+event_loop:
+  starting_event: "build.start"
+  stall_detection:
+    enabled: true
+    max_stalls: 2
+hats:
+  builder:
+    name: "Builder"
+    triggers: ["build.start"]
+    publishes: ["verify.ready"]
+  recovery:
+    name: "Recovery"
+    triggers: ["builder.stalled"]
+    publishes: ["build.start"]
+"#;
+    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+    let mut event_loop = EventLoop::new(config);
+    let builder = HatId::new("builder");
+    assert_eq!(
+        event_loop.process_stalled_output(&builder, "identical read repeated 2x: read:x.rs:-:"),
+        None
+    );
+    let ev =
+        event_loop.publish_hat_stalled(&builder, "identical read repeated 2x: read:x.rs:-:", 1);
+    assert_eq!(ev.topic.as_str(), "builder.stalled");
+    let parsed: serde_json::Value = serde_json::from_str(&ev.payload).unwrap();
+    assert_eq!(parsed["hat"], "builder");
+    assert_eq!(parsed["discarded_events"], 1);
+    assert_eq!(parsed["consecutive_stalls"], 1);
+
+    // Solo mode recovery injects the feedback line cleanly.
+    let mut solo = EventLoop::new(RalphConfig::default());
+    let ralph = HatId::new("ralph");
+    assert_eq!(
+        solo.process_stalled_output(&ralph, "120s elapsed without progress (limit 120s)"),
+        None
+    );
+    let solo_ev = solo.publish_hat_stalled(&ralph, "120s elapsed without progress (limit 120s)", 0);
+    assert_eq!(solo_ev.topic.as_str(), "task.resume");
+    assert!(solo_ev.target.is_none());
+    let solo_prompt = solo.build_prompt(&ralph).expect("solo recovery prompt");
+    assert!(solo_prompt.contains("[Engine stall detector] Previous iteration stopped (120s elapsed without progress (limit 120s))."));
+}
+
+#[test]
 fn test_has_pending_human_events_detects_guidance() {
     let mut event_loop = EventLoop::new(RalphConfig::default());
     event_loop

@@ -860,12 +860,46 @@ mod tests {
             Some("plan.build")
         );
         assert!(build_planner.instructions.contains("COMPASS.md"));
+        assert!(config.event_loop.stall_detection.enabled);
+        assert_eq!(config.event_loop.stall_detection.max_identical_reads, 2);
+        assert_eq!(
+            config.event_loop.stall_detection.max_no_progress_tool_calls,
+            8
+        );
+        assert_eq!(
+            config.event_loop.stall_detection.no_progress_timeout_secs,
+            120
+        );
+        assert_eq!(config.event_loop.stall_detection.max_stalls, 2);
+        assert_eq!(config.core.guardrails.len(), 3);
         assert!(
             config
                 .core
                 .guardrails
                 .iter()
-                .any(|g| g.contains("Progress-Token Stall Detector"))
+                .all(|g| !g.contains("Progress-Token Stall Detector")),
+            "mechanical stall detection belongs in the engine, not core.guardrails prose"
+        );
+        assert!(
+            config
+                .core
+                .guardrails
+                .iter()
+                .any(|g| g.contains("verifiable first"))
+        );
+        assert!(
+            config
+                .core
+                .guardrails
+                .iter()
+                .any(|g| g.contains("Fix root causes"))
+        );
+        assert!(
+            config
+                .core
+                .guardrails
+                .iter()
+                .any(|g| g.contains("loop.cancel"))
         );
 
         let verify_gate = config
@@ -1070,6 +1104,26 @@ mod tests {
             .expect("software-factory-invariants preset should pass validation");
 
         assert!(config.event_loop.enforce_hat_scope);
+        assert!(config.event_loop.stall_detection.enabled);
+        assert_eq!(config.event_loop.stall_detection.max_identical_reads, 2);
+        assert_eq!(
+            config.event_loop.stall_detection.max_no_progress_tool_calls,
+            8
+        );
+        assert_eq!(
+            config.event_loop.stall_detection.no_progress_timeout_secs,
+            120
+        );
+        assert_eq!(config.event_loop.stall_detection.max_stalls, 2);
+        assert_eq!(config.core.guardrails.len(), 3);
+        assert!(
+            config
+                .core
+                .guardrails
+                .iter()
+                .all(|g| !g.contains("Progress-Token Stall Detector")),
+            "mechanical stall detection belongs in the engine, not core.guardrails prose"
+        );
         assert_eq!(config.hats.len(), 9);
         assert!(config.hats.contains_key("build_planner"));
         assert!(config.hats.contains_key("invariant_author"));

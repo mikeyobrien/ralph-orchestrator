@@ -3,23 +3,31 @@
 //! Executes prompts via CLI tools with real-time streaming output.
 //! Supports optional execution timeout with graceful SIGTERM termination.
 
-use crate::claude_stream::{ClaudeSessionMetrics, ClaudeStreamParser};
+use crate::agy_stream::{AgySessionState, AgyStreamParser, dispatch_agy_stream_event};
+use crate::claude_stream::{
+    ClaudeSessionMetrics, ClaudeStreamEvent, ClaudeStreamParser, ContentBlock, UserContentBlock,
+};
 #[cfg(test)]
 use crate::cli_backend::PromptMode;
 use crate::cli_backend::{CliBackend, OutputFormat};
-use crate::copilot_stream::CopilotStreamParser;
+use crate::copilot_stream::{CopilotStreamEvent, CopilotStreamParser};
 use crate::opencode_stream::{
     OpenCodeSessionMetrics, OpenCodeStreamParser, dispatch_opencode_stream_event,
 };
 use crate::pi_family::PiFamilySessionState;
+use crate::stall_detector::{
+    ProgressWatchdog, StallTrigger, WatchdogOnlyHandler, WatchdogStreamHandler,
+};
 use crate::stream_handler::{SessionResult, StreamHandler};
 #[cfg(unix)]
 use nix::sys::signal::{Signal, kill};
 #[cfg(unix)]
 use nix::unistd::Pid;
+use ralph_core::StallDetectionConfig;
 #[cfg(test)]
 use std::env;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -40,6 +48,9 @@ pub struct ExecutionResult {
     pub exit_code: Option<i32>,
     /// Whether the execution was terminated due to timeout.
     pub timed_out: bool,
+    /// Native engine stall trigger if terminated for making no progress
+    /// (distinct from generic `timed_out`).
+    pub stall: Option<StallTrigger>,
     /// Whether the post-event grace deadline caused the executor to terminate
     /// the process instead of the normal inactivity timeout.
     pub post_event_grace_expired: bool,
@@ -67,6 +78,8 @@ pub struct ExecutionResult {
 pub struct CliExecutor {
     wall_limit: Option<Duration>,
     backend: CliBackend,
+    stall_detection: Option<StallDetectionConfig>,
+    workspace_root: Option<PathBuf>,
 }
 
 enum StreamEvent {
@@ -87,12 +100,28 @@ impl CliExecutor {
         Self {
             backend,
             wall_limit: None,
+            stall_detection: None,
+            workspace_root: None,
         }
     }
 
     /// Bound elapsed time independently of the stream inactivity timer.
     pub fn set_wall_limit(&mut self, limit: Duration) {
         self.wall_limit = Some(limit);
+    }
+
+    /// Enables native intra-iteration stall detection for this execution.
+    ///
+    /// For `OutputFormat::Text`, detection stays conservative (workspace/events
+    /// fingerprint only on output activity). Existing callers that omit this
+    /// setter remain unaffected.
+    pub fn set_stall_detection(
+        &mut self,
+        config: StallDetectionConfig,
+        workspace_root: impl Into<PathBuf>,
+    ) {
+        self.stall_detection = Some(config);
+        self.workspace_root = Some(workspace_root.into());
     }
 
     /// Executes a prompt and streams output to the provided writer.
@@ -157,6 +186,7 @@ impl CliExecutor {
         }
 
         let mut timed_out = false;
+        let mut stall_trigger: Option<StallTrigger> = None;
         let mut post_event_grace_expired = false;
         let mut post_event_deadline: Option<tokio::time::Instant> = None;
         let mut terminated_status = None;
@@ -204,9 +234,17 @@ impl CliExecutor {
         let is_claude_stream = self.backend.output_format == OutputFormat::StreamJson;
         let mut claude_metrics = ClaudeSessionMetrics::default();
         let mut claude_session_result: Option<SessionResult> = None;
+        let is_agy_stream = self.backend.output_format == OutputFormat::AgyStreamJson;
+        let mut agy_state = AgySessionState::new();
+        let mut agy_extracted_text = String::new();
+        let mut agy_session_result: Option<SessionResult> = None;
         let is_opencode_stream = self.backend.output_format == OutputFormat::OpenCodeStreamJson;
         let mut opencode_metrics = OpenCodeSessionMetrics::new();
         let mut opencode_extracted_text = String::new();
+        let mut watchdog = match self.stall_detection.clone() {
+            Some(cfg) => ProgressWatchdog::new(cfg, self.workspace_root.clone()),
+            None => ProgressWatchdog::disabled(),
+        };
         let start_time = Instant::now();
 
         if let Some(duration) = timeout {
@@ -283,6 +321,26 @@ impl CliExecutor {
                         });
                     }
                     if self.backend.output_format == OutputFormat::CopilotStreamJson {
+                        if let Some(event) = CopilotStreamParser::parse_line(&line) {
+                            match &event {
+                                CopilotStreamEvent::ToolExecutionStart { data } => {
+                                    watchdog.on_tool_call(
+                                        &data.tool_name,
+                                        &data.tool_call_id,
+                                        &data.arguments,
+                                    );
+                                }
+                                CopilotStreamEvent::ToolExecutionComplete { data } => {
+                                    let out = if data.success {
+                                        data.output_text().unwrap_or_default()
+                                    } else {
+                                        data.error_text().unwrap_or_default()
+                                    };
+                                    watchdog.on_tool_result(&data.tool_call_id, &out);
+                                }
+                                _ => {}
+                            }
+                        }
                         if let Some(text) = CopilotStreamParser::extract_text(&line) {
                             write!(output_writer, "{text}")?;
                             if !text.ends_with('\n') {
@@ -294,11 +352,15 @@ impl CliExecutor {
                         // writer-backed handler so the user sees readable text
                         // (mirrors the Copilot arm). Raw NDJSON is still
                         // accumulated below for loop post-processing.
-                        let mut handler = WriterStreamHandler::new(&mut output_writer);
+                        let mut writer_handler = WriterStreamHandler::new(&mut output_writer);
+                        let mut handler =
+                            WatchdogStreamHandler::new(&mut writer_handler, &mut watchdog);
                         family_state.process_line(&line, &mut handler, verbose);
                     } else if is_opencode_stream {
                         if let Some(event) = OpenCodeStreamParser::parse_line(&line) {
-                            let mut handler = WriterStreamHandler::new(&mut output_writer);
+                            let mut writer_handler = WriterStreamHandler::new(&mut output_writer);
+                            let mut handler =
+                                WatchdogStreamHandler::new(&mut writer_handler, &mut watchdog);
                             dispatch_opencode_stream_event(
                                 event,
                                 &mut handler,
@@ -309,15 +371,60 @@ impl CliExecutor {
                     } else {
                         if is_claude_stream
                             && let Some(event) = ClaudeStreamParser::parse_line(&line)
-                            && let Some(result) = claude_metrics.observe(&event, 0)
                         {
-                            claude_session_result = Some(result);
+                            match &event {
+                                ClaudeStreamEvent::Assistant { message } => {
+                                    for block in &message.content {
+                                        if let ContentBlock::ToolUse { id, name, input } = block {
+                                            watchdog.on_tool_call(name, id, input);
+                                        }
+                                    }
+                                }
+                                ClaudeStreamEvent::User { message } => {
+                                    for block in &message.content {
+                                        let UserContentBlock::ToolResult {
+                                            tool_use_id,
+                                            content,
+                                        } = block;
+                                        watchdog.on_tool_result(tool_use_id, content);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if let Some(result) = claude_metrics.observe(&event, 0) {
+                                claude_session_result = Some(result);
+                            }
+                        } else if is_agy_stream
+                            && let Some(event) = AgyStreamParser::parse_line(&line)
+                        {
+                            let mut wd_handler = WatchdogOnlyHandler::new(&mut watchdog);
+                            if let Some(result) = dispatch_agy_stream_event(
+                                event,
+                                &mut wd_handler,
+                                &mut agy_extracted_text,
+                                &mut agy_state,
+                                0,
+                            ) {
+                                agy_session_result = Some(result);
+                            }
+                        } else if self.backend.output_format == OutputFormat::Text {
+                            watchdog.on_text_activity();
                         }
                         writeln!(output_writer, "{line}")?;
                     }
                     output_writer.flush()?;
                     accumulated_output.push_str(&line);
                     accumulated_output.push('\n');
+
+                    if let Some(trigger) = watchdog.take_tripped() {
+                        warn!(
+                            trigger = %trigger,
+                            "Engine stall detector halted CLI execution, terminating process group"
+                        );
+                        stall_trigger = Some(trigger);
+                        terminated_status = Some(Self::terminate_child_and_wait(&mut child).await?);
+                        break;
+                    }
                 }
                 Some(StreamEvent::StderrLine(line)) => {
                     if self.backend.output_format == OutputFormat::Text
@@ -369,25 +476,26 @@ impl CliExecutor {
         // fallback and the two-case protocol-mismatch check — and surface the
         // structured result. Claude stream-json contributes metrics only; other
         // backends leave these fields `None`.
+        let stalled = stall_trigger.is_some();
         let (success, extracted_text, session_result, protocol_error) = if is_pi_family_stream {
-            let process_success = status.success() && !timed_out;
+            let process_success = status.success() && !timed_out && !stalled;
             // Snapshot the delta-only text before `finalize` applies the
             // fallback, so recovered text is streamed to the writer only when
             // deltas were swallowed (never double-written).
             let delta_only = family_state.extracted_text().to_string();
             let summary = family_state.finalize(process_success, start_time.elapsed());
-            if delta_only.is_empty() && !summary.extracted_text.is_empty() {
+            if !stalled && delta_only.is_empty() && !summary.extracted_text.is_empty() {
                 write!(output_writer, "{}", summary.extracted_text)?;
                 output_writer.flush()?;
             }
             // Surface a protocol mismatch as a visible, actionable error so a
             // successful-exit-but-empty/garbage stream is not a silent failure.
-            if let Some(ref reason) = summary.protocol_error {
+            if !stalled && let Some(ref reason) = summary.protocol_error {
                 writeln!(output_writer, "[Error] {reason}")?;
                 output_writer.flush()?;
             }
             let session_result = summary.session_result;
-            let success = !session_result.is_error;
+            let success = !session_result.is_error && !stalled;
             (
                 success,
                 Some(summary.extracted_text),
@@ -395,7 +503,7 @@ impl CliExecutor {
                 summary.protocol_error,
             )
         } else if is_opencode_stream {
-            let process_success = status.success() && !timed_out;
+            let process_success = status.success() && !timed_out && !stalled;
             let session_result =
                 opencode_metrics.finalize(start_time.elapsed(), process_success, 0);
             let success = process_success && !opencode_metrics.saw_error();
@@ -406,10 +514,15 @@ impl CliExecutor {
             };
             (success, extracted, session_result, None)
         } else {
+            let session_result = if is_agy_stream {
+                agy_session_result
+            } else {
+                claude_session_result
+            };
             (
-                status.success() && !timed_out,
+                status.success() && !timed_out && !stalled,
                 None,
-                claude_session_result,
+                session_result,
                 None,
             )
         };
@@ -419,6 +532,7 @@ impl CliExecutor {
             success,
             exit_code: status.code(),
             timed_out,
+            stall: stall_trigger,
             post_event_grace_expired,
             extracted_text,
             session_result,
@@ -1185,6 +1299,123 @@ mod tests {
                 .contains("protocol mismatch"),
             "mismatch reason must be visible in user-facing output"
         );
+    }
+
+    #[tokio::test]
+    async fn test_execute_agy_stream_kills_stalled_duplicate_read_and_cleans_group() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = r#"
+printf '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"src/lib.rs","StartLine":1,"EndLine":20}}}}\n'
+printf '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"src/lib.rs","StartLine":1,"EndLine":20},"output":"20 lines"}}}\n'
+printf '{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"src/lib.rs","StartLine":1,"EndLine":20}}}}\n'
+sleep 30
+"#;
+        let backend = test_backend(
+            "sh",
+            &["-c", script],
+            PromptMode::Stdin,
+            OutputFormat::AgyStreamJson,
+        );
+        let mut executor = CliExecutor::new(backend);
+        executor.set_stall_detection(StallDetectionConfig::default(), dir.path());
+
+        let started = Instant::now();
+        let result = executor.execute_capture("ignored").await.unwrap();
+        assert!(!result.success);
+        assert!(!result.timed_out, "stall must be distinct from timed_out");
+        assert!(
+            matches!(
+                result.stall,
+                Some(StallTrigger::IdenticalReadLoop { count: 2, .. })
+            ),
+            "unexpected stall trigger: {:?}",
+            result.stall
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "stalled child process group should be terminated immediately"
+        );
+        assert!(
+            result.output.contains("read_file"),
+            "raw NDJSON must still be preserved in accumulated output"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_claude_stream_kills_stalled_duplicate_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = r#"
+printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"src/main.rs","offset":1,"limit":40}}]}}\n'
+printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"fn main() {}"}]}}\n'
+printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"src/main.rs","offset":1,"limit":40}}]}}\n'
+sleep 30
+"#;
+        let backend = test_backend(
+            "sh",
+            &["-c", script],
+            PromptMode::Stdin,
+            OutputFormat::StreamJson,
+        );
+        let mut executor = CliExecutor::new(backend);
+        executor.set_stall_detection(StallDetectionConfig::default(), dir.path());
+
+        let result = executor.execute_capture("ignored").await.unwrap();
+        assert!(!result.success);
+        assert!(!result.timed_out);
+        assert!(matches!(
+            result.stall,
+            Some(StallTrigger::IdenticalReadLoop { count: 2, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_execute_pi_stream_kills_stalled_duplicate_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = r#"
+printf '{"type":"tool_execution_start","toolCallId":"p1","toolName":"read","args":{"path":"a.rs"}}\n'
+printf '{"type":"tool_execution_end","toolCallId":"p1","result":{"content":[{"type":"text","text":"body"}]},"isError":false}\n'
+printf '{"type":"tool_execution_start","toolCallId":"p2","toolName":"read","args":{"path":"a.rs"}}\n'
+sleep 30
+"#;
+        let backend = test_backend(
+            "sh",
+            &["-c", script],
+            PromptMode::Stdin,
+            OutputFormat::PiStreamJson,
+        );
+        let mut executor = CliExecutor::new(backend);
+        executor.set_stall_detection(StallDetectionConfig::default(), dir.path());
+
+        let result = executor.execute_capture("ignored").await.unwrap();
+        assert!(!result.success);
+        assert!(!result.timed_out);
+        assert!(matches!(
+            result.stall,
+            Some(StallTrigger::IdenticalReadLoop { count: 2, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_execute_text_with_stall_detection_does_not_kill_silent_command() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = test_backend(
+            "sh",
+            &["-c", "sleep 0.25; printf 'done\\n'"],
+            PromptMode::Stdin,
+            OutputFormat::Text,
+        );
+        let mut executor = CliExecutor::new(backend);
+        executor.set_stall_detection(
+            StallDetectionConfig {
+                no_progress_timeout_secs: 1,
+                ..StallDetectionConfig::default()
+            },
+            dir.path(),
+        );
+        let result = executor.execute_capture("ignored").await.unwrap();
+        assert!(result.success);
+        assert!(result.stall.is_none());
+        assert!(result.output.contains("done"));
     }
 
     #[tokio::test]

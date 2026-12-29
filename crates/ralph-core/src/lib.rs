@@ -71,7 +71,8 @@ pub use config::{
     EventLoopConfig, EventMetadata, FeaturesConfig, FieldRequirement, FieldVerify, FragmentConfig,
     GateConfig, GateRequirement, HatBackend, HatConfig, HatRun, InjectMode, MemoriesConfig,
     MemoriesFilter, RalphConfig, RobotMode, ScratchpadConfig, SkillOverride, SkillsConfig,
-    VerifyKeyword, resolve_context_window, resolve_context_window_for_backend,
+    StallDetectionConfig, VerifyKeyword, resolve_context_window,
+    resolve_context_window_for_backend,
 };
 // Re-export loop_name types (also available via FeaturesConfig.loop_naming)
 pub use diagnostics::DiagnosticsCollector;

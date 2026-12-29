@@ -24,18 +24,20 @@ use crate::claude_stream::{
 };
 use crate::cli_backend::{CliBackend, OutputFormat};
 use crate::copilot_stream::{
-    CopilotStreamParser, CopilotStreamState, dispatch_copilot_stream_event,
+    CopilotStreamEvent, CopilotStreamParser, CopilotStreamState, dispatch_copilot_stream_event,
 };
 use crate::opencode_stream::{
     OpenCodeSessionMetrics, OpenCodeStreamParser, dispatch_opencode_stream_event,
 };
 use crate::pi_family::PiFamilySessionState;
+use crate::stall_detector::{ProgressWatchdog, StallTrigger, WatchdogStreamHandler};
 use crate::stream_handler::{QuietStreamHandler, SessionResult, StreamHandler};
 #[cfg(unix)]
 use nix::sys::signal::{Signal, kill};
 #[cfg(unix)]
 use nix::unistd::Pid;
 use portable_pty::{CommandBuilder, PtyPair, PtySize, native_pty_system};
+use ralph_core::StallDetectionConfig;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,6 +87,8 @@ pub struct PtyExecutionResult {
     /// when the backend reports one, otherwise the executor's configured
     /// ceiling. `0` when the session produced no result.
     pub context_window: u64,
+    /// Native engine stall trigger if terminated for making no progress.
+    pub stall: Option<StallTrigger>,
 }
 
 /// How the PTY process was terminated.
@@ -96,6 +100,8 @@ pub enum TerminationType {
     IdleTimeout,
     /// Terminated due to wall-clock execution timeout.
     WallTimeout,
+    /// Terminated by the native engine stall detector.
+    Stalled,
     /// Terminated by user (double Ctrl+C).
     UserInterrupt,
     /// Force killed by user (Ctrl+\).
@@ -231,6 +237,8 @@ pub struct PtyExecutor {
     // so downstream renderers can compute the `Context: NN% (KK/200K)` suffix.
     // Defaults to 0 (suppresses the suffix when unset by the caller).
     context_window: u64,
+    // Optional intra-iteration stall detection configuration.
+    stall_detection: Option<StallDetectionConfig>,
 }
 
 impl PtyExecutor {
@@ -283,7 +291,13 @@ impl PtyExecutor {
             terminated_rx: Some(terminated_rx),
             tui_mode: false,
             context_window: 0,
+            stall_detection: None,
         }
+    }
+
+    /// Enables or updates native intra-iteration stall detection.
+    pub fn set_stall_detection(&mut self, config: Option<StallDetectionConfig>) {
+        self.stall_detection = config;
     }
 
     /// Sets the resolved context-window ceiling (tokens) for this run.
@@ -545,6 +559,7 @@ impl PtyExecutor {
         };
 
         let mut termination = TerminationType::Natural;
+        let mut stall_trigger: Option<StallTrigger> = None;
         let mut last_activity = Instant::now();
 
         let should_terminate = Arc::new(AtomicBool::new(false));
@@ -570,6 +585,17 @@ impl PtyExecutor {
                             output.extend_from_slice(&data);
                             last_activity = Instant::now();
                             stream.push(&data, ReadPhase::Normal);
+                            if let Some(trigger) = stream.take_stall() {
+                                warn!(
+                                    trigger = %trigger,
+                                    "Engine stall detector halted PTY execution, terminating process group"
+                                );
+                                stall_trigger = Some(trigger);
+                                termination = TerminationType::Stalled;
+                                should_terminate.store(true, Ordering::SeqCst);
+                                self.terminate_child(&mut child, true).await?;
+                                break None;
+                            }
                         } else {
                             append_raw_output(&mut output, &data, self.tui_mode)?;
                             last_activity = Instant::now();
@@ -655,9 +681,14 @@ impl PtyExecutor {
         };
 
         match stream {
-            Some(stream) => {
-                Ok(stream.finish(&output, success, exit_code, final_termination, start_time))
-            }
+            Some(stream) => Ok(stream.finish(
+                &output,
+                success && stall_trigger.is_none(),
+                exit_code,
+                final_termination,
+                start_time,
+                stall_trigger,
+            )),
             None => Ok(build_result(
                 &output,
                 success,
@@ -1225,6 +1256,7 @@ struct PtyStream<'a, H> {
     copilot: CopilotStreamState,
     opencode: OpenCodeSessionMetrics,
     family: PiFamilySessionState,
+    watchdog: ProgressWatchdog,
 }
 
 impl<'a, H: StreamHandler> PtyStream<'a, H> {
@@ -1250,6 +1282,10 @@ impl<'a, H: StreamHandler> PtyStream<'a, H> {
                 family.flavor_label
             ));
         }
+        let watchdog = match executor.stall_detection.clone() {
+            Some(cfg) => ProgressWatchdog::new(cfg, Some(executor.config.workspace_root.clone())),
+            None => ProgressWatchdog::disabled(),
+        };
         Self {
             handler,
             format: backend.output_format,
@@ -1263,7 +1299,12 @@ impl<'a, H: StreamHandler> PtyStream<'a, H> {
             copilot: CopilotStreamState::new(),
             opencode: OpenCodeSessionMetrics::new(),
             family,
+            watchdog,
         }
+    }
+
+    fn take_stall(&mut self) -> Option<StallTrigger> {
+        self.watchdog.take_tripped()
     }
 
     fn push(&mut self, bytes: &[u8], phase: ReadPhase) {
@@ -1271,6 +1312,9 @@ impl<'a, H: StreamHandler> PtyStream<'a, H> {
             return;
         };
         if matches!(self.format, OutputFormat::Text | OutputFormat::Acp) {
+            if self.format == OutputFormat::Text {
+                self.watchdog.on_text_activity();
+            }
             self.handler.on_text(text);
             return;
         }
@@ -1295,11 +1339,12 @@ impl<'a, H: StreamHandler> PtyStream<'a, H> {
     }
 
     fn process_line(&mut self, line: &str, phase: ReadPhase) {
+        let mut handler = WatchdogStreamHandler::new(self.handler, &mut self.watchdog);
         let result = match self.format {
             OutputFormat::StreamJson => ClaudeStreamParser::parse_line(line).and_then(|event| {
                 dispatch_stream_event(
                     event,
-                    self.handler,
+                    &mut handler,
                     &mut self.extracted_text,
                     &mut self.claude,
                     self.context_window,
@@ -1308,7 +1353,7 @@ impl<'a, H: StreamHandler> PtyStream<'a, H> {
             OutputFormat::AgyStreamJson => AgyStreamParser::parse_line(line).and_then(|event| {
                 dispatch_agy_stream_event(
                     event,
-                    self.handler,
+                    &mut handler,
                     &mut self.extracted_text,
                     &mut self.agy,
                     self.context_window,
@@ -1317,10 +1362,21 @@ impl<'a, H: StreamHandler> PtyStream<'a, H> {
             OutputFormat::CopilotStreamJson => {
                 let result = handle_copilot_stream_line(
                     line,
-                    self.handler,
+                    &mut handler,
                     &mut self.extracted_text,
                     &mut self.copilot,
                 );
+                // `dispatch_copilot_stream_event` reports failed tools via
+                // `on_error` rather than `on_tool_result`; feed the error text
+                // into the watchdog so repeated failing Copilot tool calls are
+                // still tracked.
+                if let Some(CopilotStreamEvent::ToolExecutionComplete { data }) =
+                    CopilotStreamParser::parse_line(line)
+                    && !data.success
+                {
+                    let err_text = data.error_text().unwrap_or_default();
+                    self.watchdog.on_tool_result(&data.tool_call_id, &err_text);
+                }
                 // Late Copilot records still reach the handler, but historically
                 // do not replace the session metrics during the timed drain.
                 if phase == ReadPhase::TimedDrain {
@@ -1329,14 +1385,14 @@ impl<'a, H: StreamHandler> PtyStream<'a, H> {
                 result
             }
             OutputFormat::PiStreamJson | OutputFormat::OmpStreamJson => {
-                self.family.process_line(line, self.handler, self.tui_mode);
+                self.family.process_line(line, &mut handler, self.tui_mode);
                 None
             }
             OutputFormat::OpenCodeStreamJson => {
                 if let Some(event) = OpenCodeStreamParser::parse_line(line) {
                     dispatch_opencode_stream_event(
                         event,
-                        self.handler,
+                        &mut handler,
                         &mut self.extracted_text,
                         &mut self.opencode,
                     );
@@ -1359,6 +1415,7 @@ impl<'a, H: StreamHandler> PtyStream<'a, H> {
         exit_code: Option<i32>,
         termination: TerminationType,
         start_time: Instant,
+        stall: Option<StallTrigger>,
     ) -> PtyExecutionResult {
         let mut protocol_error = None;
         if matches!(
@@ -1375,11 +1432,13 @@ impl<'a, H: StreamHandler> PtyStream<'a, H> {
             // Only display final turn text if no deltas were displayed.
             let no_deltas = self.family.extracted_text().is_empty();
             let summary = self.family.finalize(success, start_time.elapsed());
-            success = !summary.session_result.is_error;
-            if no_deltas && !summary.extracted_text.is_empty() {
+            success = !summary.session_result.is_error && stall.is_none();
+            if stall.is_none() && no_deltas && !summary.extracted_text.is_empty() {
                 self.handler.on_text(&summary.extracted_text);
             }
-            if let Some(reason) = &summary.protocol_error {
+            if stall.is_none()
+                && let Some(reason) = &summary.protocol_error
+            {
                 self.handler.on_error(reason);
             }
             self.handler.on_complete(&summary.session_result);
@@ -1391,19 +1450,20 @@ impl<'a, H: StreamHandler> PtyStream<'a, H> {
                 self.opencode
                     .finalize(start_time.elapsed(), success, self.context_window)
         {
-            success = !session_result.is_error;
+            success = !session_result.is_error && stall.is_none();
             self.handler.on_complete(&session_result);
             self.completion = Some(session_result);
         }
         let mut result = build_result(
             output,
-            success,
+            success && stall.is_none(),
             exit_code,
             termination,
             self.extracted_text,
             self.completion.as_ref(),
         );
         result.protocol_error = protocol_error;
+        result.stall = stall;
         result
     }
 }
@@ -1618,6 +1678,7 @@ fn build_result(
         protocol_error: None,
         num_turns,
         context_window,
+        stall: None,
     }
 }
 
@@ -1817,6 +1878,7 @@ mod tests {
             protocol_error: None,
             num_turns: 0,
             context_window: 0,
+            stall: None,
         };
 
         assert!(
@@ -2244,6 +2306,7 @@ mod tests {
                 Some(0),
                 TerminationType::Natural,
                 Instant::now(),
+                None,
             );
             assert!(result.success, "{format:?}: {:?}", handler.errors);
             assert_eq!(result.extracted_text.trim(), text, "{format:?}");

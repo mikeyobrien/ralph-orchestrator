@@ -46,6 +46,7 @@ mod pi_family;
 mod pty_executor;
 pub mod pty_handle;
 mod runtime_env;
+mod stall_detector;
 mod stream_handler;
 pub mod text_renderer;
 pub mod tool_preview;
@@ -80,6 +81,9 @@ pub use pty_executor::{
     CtrlCAction, CtrlCState, PtyConfig, PtyExecutionResult, PtyExecutor, TerminationType,
 };
 pub use pty_handle::{ControlCommand, PtyHandle};
+pub use stall_detector::{
+    ProgressWatchdog, StallTrigger, WatchdogOnlyHandler, WatchdogStreamHandler,
+};
 pub use stream_handler::{
     ConsoleStreamHandler, PrettyStreamHandler, QuietStreamHandler, SessionResult, StreamHandler,
     TuiStreamHandler,

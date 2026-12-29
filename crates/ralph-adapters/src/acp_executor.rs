@@ -33,7 +33,9 @@ use tracing::{debug, warn};
 
 use crate::cli_backend::CliBackend;
 use crate::pty_executor::{PtyExecutionResult, TerminationType};
+use crate::stall_detector::{ProgressWatchdog, StallTrigger};
 use crate::stream_handler::{SessionResult, StreamHandler};
+use ralph_core::StallDetectionConfig;
 
 /// Events dispatched from the ACP Client impl to the executor.
 enum AcpEvent {
@@ -692,6 +694,7 @@ pub struct AcpExecutor {
     backend: CliBackend,
     workspace_root: PathBuf,
     context_window: u64,
+    stall_detection: Option<StallDetectionConfig>,
 }
 
 impl AcpExecutor {
@@ -700,7 +703,13 @@ impl AcpExecutor {
             backend,
             workspace_root,
             context_window: 0,
+            stall_detection: None,
         }
+    }
+
+    /// Enables or updates native intra-iteration stall detection.
+    pub fn set_stall_detection(&mut self, config: Option<StallDetectionConfig>) {
+        self.stall_detection = config;
     }
 
     /// Sets the resolved context-window ceiling (tokens) for this run.
@@ -751,7 +760,12 @@ impl AcpExecutor {
             );
         });
 
-        // Process streamed events until Done/Failed
+        // Process streamed events until Done/Failed/Stalled
+        let mut watchdog = match self.stall_detection.clone() {
+            Some(cfg) => ProgressWatchdog::new(cfg, Some(self.workspace_root.clone())),
+            None => ProgressWatchdog::disabled(),
+        };
+        let mut stall_trigger: Option<StallTrigger> = None;
         let mut stop_reason = None;
         let mut error_msg = None;
         while let Some(event) = rx.recv().await {
@@ -761,10 +775,28 @@ impl AcpExecutor {
                     handler.on_text(&t);
                 }
                 AcpEvent::ToolCall { name, id, input } => {
+                    let triggered = watchdog.on_tool_call(&name, &id, &input);
                     handler.on_tool_call(&name, &id, &input);
+                    if let Some(trigger) = triggered {
+                        warn!(
+                            trigger = %trigger,
+                            "Engine stall detector halted ACP execution, killing process group"
+                        );
+                        stall_trigger = Some(trigger);
+                        break;
+                    }
                 }
                 AcpEvent::ToolResult { id, output } => {
+                    let triggered = watchdog.on_tool_result(&id, &output);
                     handler.on_tool_result(&id, &output);
+                    if let Some(trigger) = triggered {
+                        warn!(
+                            trigger = %trigger,
+                            "Engine stall detector halted ACP execution, killing process group"
+                        );
+                        stall_trigger = Some(trigger);
+                        break;
+                    }
                 }
                 AcpEvent::Error(e) => {
                     handler.on_error(&e);
@@ -798,19 +830,21 @@ impl AcpExecutor {
         let _ = join_handle.await;
 
         let duration_ms = start.elapsed().as_millis() as u64;
-        let (success, is_error) = if let Some(reason) = stop_reason {
+        let (success, is_error, termination) = if stall_trigger.is_some() {
+            (false, true, TerminationType::Stalled)
+        } else if let Some(reason) = stop_reason {
             match reason {
                 StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests => {
-                    (true, false)
+                    (true, false, TerminationType::Natural)
                 }
-                _ => (false, true),
+                _ => (false, true, TerminationType::Natural),
             }
         } else if let Some(msg) = error_msg {
             handler.on_error(&format!("ACP session failed: {}", msg));
-            (false, true)
+            (false, true, TerminationType::Natural)
         } else {
             warn!("ACP channel closed without completion");
-            (false, true)
+            (false, true, TerminationType::Natural)
         };
 
         handler.on_complete(&SessionResult {
@@ -831,7 +865,7 @@ impl AcpExecutor {
             extracted_text: text_output,
             success,
             exit_code: if success { Some(0) } else { Some(1) },
-            termination: TerminationType::Natural,
+            termination,
             total_cost_usd: 0.0,
             input_tokens: 0,
             output_tokens: 0,
@@ -840,6 +874,7 @@ impl AcpExecutor {
             protocol_error: None,
             num_turns: 1,
             context_window: self.context_window,
+            stall: stall_trigger,
         })
     }
 }

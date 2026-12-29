@@ -85,6 +85,12 @@ pub struct PersistedLoopState {
     /// iteration count that `max_iterations` bounds.
     #[serde(default)]
     pub script_runs: u32,
+    /// Consecutive iterations stopped by the native engine stall detector.
+    #[serde(default)]
+    pub consecutive_stalls: u32,
+    /// Trigger summary from the most recent stall, if any.
+    #[serde(default)]
+    pub last_stall_reason: Option<String>,
 }
 
 /// Reason the event loop terminated.
@@ -106,6 +112,8 @@ pub enum TerminationReason {
     LoopThrashing,
     /// Stale loop detected (same topic emitted 3+ times consecutively).
     LoopStale,
+    /// Native engine stall detector halted consecutive no-progress iterations.
+    LoopStalled,
     /// Too many consecutive malformed JSONL lines in events file.
     ValidationFailure,
     /// Manually stopped.
@@ -134,6 +142,7 @@ impl TerminationReason {
             TerminationReason::ConsecutiveFailures
             | TerminationReason::LoopThrashing
             | TerminationReason::LoopStale
+            | TerminationReason::LoopStalled
             | TerminationReason::ValidationFailure
             | TerminationReason::Stopped
             | TerminationReason::WorkspaceGone => 1,
@@ -163,6 +172,7 @@ impl TerminationReason {
             TerminationReason::ConsecutiveFailures => "consecutive_failures",
             TerminationReason::LoopThrashing => "loop_thrashing",
             TerminationReason::LoopStale => "loop_stale",
+            TerminationReason::LoopStalled => "loop_stalled",
             TerminationReason::ValidationFailure => "validation_failure",
             TerminationReason::Stopped => "stopped",
             TerminationReason::Interrupted => "interrupted",
@@ -214,6 +224,8 @@ pub struct EventLoop {
     /// Gate outcome of completion promises emitted this iteration.
     completion_gate: CompletionGate,
     review: Option<Box<dyn ReviewGate>>,
+    /// One-shot feedback line injected into the next prompt after a stall recovery.
+    pending_stall_feedback: Option<String>,
 }
 
 impl EventLoop {
@@ -367,6 +379,7 @@ impl EventLoop {
             iteration_start_head: None,
             completion_gate: CompletionGate::NotGated,
             review: None,
+            pending_stall_feedback: None,
         }
     }
 
@@ -495,6 +508,8 @@ impl EventLoop {
                 .map(|(hat, tokens)| (hat.as_str().to_string(), *tokens))
                 .collect(),
             script_runs: self.state.script_runs,
+            consecutive_stalls: self.state.consecutive_stalls,
+            last_stall_reason: self.state.last_stall_reason.clone(),
         }
     }
 
@@ -519,6 +534,8 @@ impl EventLoop {
             .map(|(hat, tokens)| (HatId::new(hat), tokens))
             .collect();
         self.state.script_runs = persisted.script_runs;
+        self.state.consecutive_stalls = persisted.consecutive_stalls;
+        self.state.last_stall_reason = persisted.last_stall_reason;
         Ok(())
     }
 
@@ -606,6 +623,122 @@ impl EventLoop {
         event
     }
 
+    /// Processes a stalled iteration halted by the native engine stall detector.
+    ///
+    /// Counts the iteration, increments `consecutive_stalls`, records the
+    /// trigger summary, and avoids incrementing `consecutive_failures` so a
+    /// single stall always gets its configured recovery attempt before
+    /// `TerminationReason::LoopStalled` fires (unless a hard budget limit is hit).
+    pub fn process_stalled_output(
+        &mut self,
+        hat_id: &HatId,
+        reason: &str,
+    ) -> Option<TerminationReason> {
+        self.state.iteration += 1;
+        if self.state.script_iteration {
+            self.state.script_runs += 1;
+        }
+        self.state.last_hat = Some(hat_id.clone());
+        self.state.consecutive_stalls = self.state.consecutive_stalls.saturating_add(1);
+        self.state.last_stall_reason = Some(reason.to_string());
+
+        self.diagnostics.log_orchestration(
+            self.state.iteration,
+            "loop",
+            crate::diagnostics::OrchestrationEvent::IterationStarted,
+        );
+        self.diagnostics.log_orchestration(
+            self.state.iteration,
+            "loop",
+            crate::diagnostics::OrchestrationEvent::HatSelected {
+                hat: hat_id.to_string(),
+                reason: "process_stalled_output".to_string(),
+            },
+        );
+
+        self.check_termination()
+    }
+
+    /// Publishes recovery routing after the native engine stall detector halts
+    /// an iteration and unread partial events have been discarded.
+    ///
+    /// - If a hat subscribes to `<hat>.stalled`, publishes `<hat>.stalled` with
+    ///   a concise structured JSON payload.
+    /// - Otherwise publishes `task.resume` targeted back to `hat_id` (in
+    ///   multi-hat mode) or to Ralph (in solo/default mode).
+    /// - Always queues a one-line `[Engine stall detector]` feedback note for
+    ///   injection into the next prompt.
+    pub fn publish_hat_stalled(
+        &mut self,
+        hat_id: &HatId,
+        reason: &str,
+        discarded_events: usize,
+    ) -> Event {
+        let feedback = format!(
+            "[Engine stall detector] Previous iteration stopped ({reason}). \
+             Change approach — do not repeat the same read/tool call — or emit loop.cancel if blocked."
+        );
+        self.pending_stall_feedback = Some(feedback);
+
+        let stalled_topic = format!("{}.stalled", hat_id.as_str());
+        let event = if self.registry.has_subscriber(&stalled_topic) {
+            let payload = serde_json::json!({
+                "hat": hat_id.as_str(),
+                "reason": reason,
+                "discarded_events": discarded_events,
+                "consecutive_stalls": self.state.consecutive_stalls,
+            })
+            .to_string();
+            warn!(
+                hat = %hat_id.as_str(),
+                reason,
+                discarded_events,
+                consecutive_stalls = self.state.consecutive_stalls,
+                "Engine stall detector halted iteration; publishing {stalled_topic}"
+            );
+            Event::new(stalled_topic, payload).with_source(hat_id.clone())
+        } else if !self.registry.is_empty()
+            && hat_id.as_str() != "ralph"
+            && self.registry.get(hat_id).is_some()
+        {
+            warn!(
+                hat = %hat_id.as_str(),
+                reason,
+                discarded_events,
+                consecutive_stalls = self.state.consecutive_stalls,
+                "Engine stall detector halted iteration; re-triggering hat via task.resume"
+            );
+            Event::new(
+                "task.resume",
+                "Previous iteration stalled; see engine stall detector feedback.",
+            )
+            .with_target(hat_id.clone())
+        } else {
+            warn!(
+                hat = %hat_id.as_str(),
+                reason,
+                discarded_events,
+                consecutive_stalls = self.state.consecutive_stalls,
+                "Engine stall detector halted iteration; scheduling recovery via task.resume"
+            );
+            Event::new(
+                "task.resume",
+                "Previous iteration stalled; see engine stall detector feedback.",
+            )
+        };
+
+        self.state.record_event(&event);
+        self.bus.publish(event.clone());
+        event
+    }
+
+    fn apply_stall_feedback(&mut self, prompt: String) -> String {
+        match self.pending_stall_feedback.take() {
+            Some(note) => format!("{note}\n\n{prompt}"),
+            None => prompt,
+        }
+    }
+
     /// Gets the backend configuration for a hat.
     ///
     /// If the hat has a backend configured, returns that.
@@ -660,6 +793,18 @@ impl EventLoop {
             && self.state.cumulative_cost >= max_cost
         {
             return Some(TerminationReason::MaxCost);
+        }
+
+        if cfg.stall_detection.enabled
+            && self.state.consecutive_stalls >= cfg.stall_detection.max_stalls.max(1)
+        {
+            warn!(
+                consecutive_stalls = self.state.consecutive_stalls,
+                max_stalls = cfg.stall_detection.max_stalls.max(1),
+                reason = self.state.last_stall_reason.as_deref().unwrap_or("unknown"),
+                "Loop stalled across consecutive iterations"
+            );
+            return Some(TerminationReason::LoopStalled);
         }
 
         if self.state.consecutive_failures >= cfg.max_consecutive_failures {
@@ -1228,7 +1373,8 @@ impl EventLoop {
                 self.ralph.clear_robot_guidance();
                 let with_skills = self.prepend_auto_inject_skills(base_prompt);
                 let with_scratchpad = self.prepend_scratchpad(with_skills);
-                let final_prompt = self.prepend_ready_tasks(with_scratchpad);
+                let final_prompt =
+                    self.apply_stall_feedback(self.prepend_ready_tasks(with_scratchpad));
 
                 debug!("build_prompt: routing to HatlessRalph (solo mode)");
                 return Some(final_prompt);
@@ -1333,7 +1479,8 @@ impl EventLoop {
                 self.ralph.clear_robot_guidance();
                 let with_skills = self.prepend_auto_inject_skills(base_prompt);
                 let with_scratchpad = self.prepend_scratchpad(with_skills);
-                let final_prompt = self.prepend_ready_tasks(with_scratchpad);
+                let final_prompt =
+                    self.apply_stall_feedback(self.prepend_ready_tasks(with_scratchpad));
 
                 return Some(final_prompt);
             }
@@ -1371,10 +1518,10 @@ impl EventLoop {
             ScratchpadConfig::resolve(hat_scratchpad, &self.config.core.scratchpad);
         self.ralph
             .set_active_scratchpad(resolved_scratchpad.clone());
-        Some(
+        let prompt =
             self.instruction_builder
-                .build_custom_hat(hat, &events_context, &resolved_scratchpad),
-        )
+                .build_custom_hat(hat, &events_context, &resolved_scratchpad);
+        Some(self.apply_stall_feedback(prompt))
     }
 
     /// Stores guidance payloads, persists them to scratchpad, and prepares them for prompt injection.
@@ -2166,6 +2313,10 @@ impl EventLoop {
                 reason: reason.to_string(),
             },
         );
+
+        // Non-stalled iteration resets consecutive stall count.
+        self.state.consecutive_stalls = 0;
+        self.state.last_stall_reason = None;
 
         // Track failures
         if success {
@@ -3527,6 +3678,9 @@ fn termination_status_text(reason: &TerminationReason) -> &'static str {
         }
         TerminationReason::LoopStale => {
             "Stale loop detected - same topic emitted 3+ times consecutively."
+        }
+        TerminationReason::LoopStalled => {
+            "Loop stalled - consecutive iterations halted with no progress."
         }
         TerminationReason::ValidationFailure => "Too many consecutive malformed JSONL events.",
         TerminationReason::Stopped => "Manually stopped.",

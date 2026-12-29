@@ -56,6 +56,8 @@ pub(crate) struct ExecutionOutcome {
     pub post_event_grace_expired: bool,
     /// Whether the hat activation hit its wall-clock (or non-grace inactivity) timeout.
     pub timed_out: bool,
+    /// Native engine stall trigger summary when halted for making no progress.
+    pub stall_reason: Option<String>,
     pub termination: Option<TerminationReason>,
     pub total_cost_usd: f64,
     pub input_tokens: u64,
@@ -1153,6 +1155,7 @@ pub(crate) async fn run_loop_impl(
                     success: report.succeeded(),
                     post_event_grace_expired: false,
                     timed_out: false,
+                    stall_reason: None,
                     termination: None,
                     total_cost_usd: 0.0,
                     input_tokens: 0,
@@ -1190,6 +1193,7 @@ pub(crate) async fn run_loop_impl(
                                 success: false,
                                 post_event_grace_expired: false,
                                 timed_out: true,
+                                stall_reason: None,
                                 termination: None,
                                 total_cost_usd: 0.0,
                                 input_tokens: 0,
@@ -1228,16 +1232,25 @@ pub(crate) async fn run_loop_impl(
                 if let Some(limit) = wall_limit {
                     executor.set_wall_limit(limit);
                 }
+                executor.set_stall_detection(
+                    config.event_loop.stall_detection.clone(),
+                    config.core.workspace_root.clone(),
+                );
                 let result = executor
                     .execute(&prompt, stdout(), timeout, verbosity == Verbosity::Verbose)
                     .await?;
-                let hat_timed_out = result.timed_out && !result.post_event_grace_expired;
+                let stall_reason = result
+                    .stall
+                    .as_ref()
+                    .map(ralph_adapters::StallTrigger::summary);
+                let hat_timed_out =
+                    result.timed_out && !result.post_event_grace_expired && stall_reason.is_none();
                 // Pi-family backends carry pre-parsed assistant text (the
                 // processor owns extraction, including the mandatory final-text
                 // fallback); other backends keep normalizing the raw stream.
                 // Metrics come from the structured result whenever the executor
                 // parsed one (Pi-family and Claude stream-json).
-                let output = if hat_timed_out {
+                let output = if hat_timed_out || stall_reason.is_some() {
                     String::new()
                 } else {
                     match &result.extracted_text {
@@ -1252,9 +1265,10 @@ pub(crate) async fn run_loop_impl(
                 Ok((
                     ExecutionOutcome {
                         output,
-                        success: result.success && !hat_timed_out,
+                        success: result.success && !hat_timed_out && stall_reason.is_none(),
                         post_event_grace_expired: result.post_event_grace_expired,
                         timed_out: hat_timed_out,
+                        stall_reason,
                         termination: None,
                         total_cost_usd: metrics.map_or(0.0, |m| m.total_cost_usd),
                         input_tokens: metrics.map_or(0, |m| m.input_tokens),
@@ -1319,7 +1333,10 @@ pub(crate) async fn run_loop_impl(
         let output = outcome.output;
         let success = outcome.success;
         let post_event_grace_expired = outcome.post_event_grace_expired;
-        let hat_timed_out = outcome.timed_out && !post_event_grace_expired;
+        let stall_reason = outcome.stall_reason;
+        let hat_stalled = stall_reason.is_some();
+        let hat_timed_out = outcome.timed_out && !post_event_grace_expired && !hat_stalled;
+        let discard_partial = hat_timed_out || hat_stalled;
 
         // Note: TUI lines are now written directly to IterationBuffer during streaming,
         // so no post-execution transfer is needed.
@@ -1373,8 +1390,8 @@ pub(crate) async fn run_loop_impl(
             );
         }
 
-        // Log events from output before processing (skip for timed-out activations whose output is discarded)
-        if !hat_timed_out {
+        // Log events from output before processing (skip for timed-out or stalled activations whose output is discarded)
+        if !discard_partial {
             log_events_from_output(
                 &mut event_logger,
                 iteration,
@@ -1402,7 +1419,11 @@ pub(crate) async fn run_loop_impl(
             outcome.output_tokens,
         );
 
-        let termination = event_loop.process_output(&hat_id, &output, success);
+        let termination = if let Some(ref reason) = stall_reason {
+            event_loop.process_stalled_output(&display_hat, reason)
+        } else {
+            event_loop.process_output(&hat_id, &output, success)
+        };
 
         // A script that failed after emitting is not trusted: drop what it
         // emitted, so only `<hat>.failed` routes (published below).
@@ -1443,6 +1464,9 @@ pub(crate) async fn run_loop_impl(
             warn!("Failed to persist loop state: {}", e);
         }
         if let Some(reason) = termination {
+            if reason == TerminationReason::LoopStalled {
+                let _ = event_loop.discard_unread_events();
+            }
             // Per spec: Log "All done! {promise} detected." when completion promise found
             if reason == TerminationReason::CompletionPromise {
                 info!(
@@ -1459,7 +1483,7 @@ pub(crate) async fn run_loop_impl(
             warn!(error = %e, "Failed to check planning session responses");
         }
 
-        if !hat_timed_out {
+        if !discard_partial {
             let should_dispatch_plan_created_hooks = event_loop
                 .has_pending_plan_events_in_jsonl()
                 .inspect_err(|e| {
@@ -1512,12 +1536,12 @@ pub(crate) async fn run_loop_impl(
         }
 
         // Read events from JSONL, partitioning wave events from regular events.
-        // A timed-out sequential activation is not trusted: discard its unread
-        // events and publish `<hat>.timeout` instead of routing partial output.
-        let (processed_events, wave_events, hat_timeout_discarded) = if hat_timed_out {
+        // A timed-out or stalled sequential activation is not trusted: discard its unread
+        // events and publish `<hat>.timeout` / stall recovery instead of routing partial output.
+        let (processed_events, wave_events, hat_timeout_discarded) = if discard_partial {
             let discarded = event_loop
                 .discard_unread_events()
-                .inspect_err(|e| warn!(error = %e, "Failed to discard a timed-out hat's events"))
+                .inspect_err(|e| warn!(error = %e, "Failed to discard an interrupted hat's events"))
                 .unwrap_or(0);
             (None, Vec::new(), discarded)
         } else {
@@ -1631,6 +1655,18 @@ pub(crate) async fn run_loop_impl(
                 EventRecord::new(iteration, display_hat.as_str(), &timeout_event, triggered);
             if let Err(e) = event_logger.log(&record) {
                 warn!("Failed to log hat timeout event: {}", e);
+            }
+            let _ = event_loop.discard_unread_events();
+        } else if let Some(ref reason) = stall_reason {
+            let stalled_event =
+                event_loop.publish_hat_stalled(&display_hat, reason, hat_timeout_discarded);
+            let triggered = event_loop
+                .registry()
+                .find_by_trigger(stalled_event.topic.as_str());
+            let record =
+                EventRecord::new(iteration, display_hat.as_str(), &stalled_event, triggered);
+            if let Err(e) = event_logger.log(&record) {
+                warn!("Failed to log hat stalled event: {}", e);
             }
             let _ = event_loop.discard_unread_events();
         } else if let Some(report) = &script_report {
@@ -1860,6 +1896,7 @@ fn finish_merge_loop(queue: &MergeQueue, loop_id: &str, reason: &TerminationReas
             TerminationReason::ConsecutiveFailures => "consecutive failures",
             TerminationReason::LoopThrashing => "loop thrashing detected",
             TerminationReason::LoopStale => "stale loop detected",
+            TerminationReason::LoopStalled => "loop stalled (no progress detected)",
             TerminationReason::ValidationFailure => "validation failure",
             TerminationReason::Stopped => "manually stopped",
             TerminationReason::Interrupted => "interrupted by signal",
@@ -3166,6 +3203,7 @@ fn convert_termination_type(
     match termination_type {
         ralph_adapters::TerminationType::Natural => None,
         ralph_adapters::TerminationType::WallTimeout => None,
+        ralph_adapters::TerminationType::Stalled => None,
         ralph_adapters::TerminationType::IdleTimeout => {
             if interactive {
                 // In interactive mode, idle timeout signals iteration complete,
@@ -3283,6 +3321,7 @@ async fn execute_acp(
     let mut executor = AcpExecutor::new(backend.clone(), config.core.workspace_root.clone());
     let context_window = context_window_for_backend(config, backend_name);
     executor.set_context_window(context_window);
+    executor.set_stall_detection(Some(config.event_loop.stall_detection.clone()));
 
     let pty_result = if let Some(lines) = tui_lines {
         let mut handler = TuiStreamHandler::with_lines(verbosity == Verbosity::Verbose, lines);
@@ -3312,8 +3351,14 @@ async fn execute_acp(
         }
     };
 
+    let stall_reason = pty_result
+        .stall
+        .as_ref()
+        .map(ralph_adapters::StallTrigger::summary);
     let context_tokens = context_tokens_from_pty_result(&pty_result);
-    let output = if pty_result.extracted_text.is_empty() {
+    let output = if stall_reason.is_some() {
+        String::new()
+    } else if pty_result.extracted_text.is_empty() {
         pty_result.stripped_output
     } else {
         pty_result.extracted_text
@@ -3321,9 +3366,10 @@ async fn execute_acp(
 
     Ok(ExecutionOutcome {
         output,
-        success: pty_result.success,
+        success: pty_result.success && stall_reason.is_none(),
         post_event_grace_expired: false,
         timed_out: false,
+        stall_reason,
         termination: None,
         total_cost_usd: pty_result.total_cost_usd,
         input_tokens: pty_result.input_tokens,
@@ -3400,6 +3446,7 @@ async fn execute_pty(
     // the user may flip `event_loop.context_window_tokens` between runs.
     let context_window = context_window_for_backend(config, backend_name);
     exec.set_context_window(context_window);
+    exec.set_stall_detection(Some(config.event_loop.stall_detection.clone()));
 
     // Enter raw mode for interactive mode to capture keystrokes
     // Skip if TUI is connected - TUI owns raw mode and will manage it
@@ -3476,8 +3523,13 @@ async fn execute_pty(
 
     match result {
         Ok(pty_result) => {
-            let wall_timed_out =
-                pty_result.termination == ralph_adapters::TerminationType::WallTimeout;
+            let stall_reason = pty_result
+                .stall
+                .as_ref()
+                .map(ralph_adapters::StallTrigger::summary);
+            let wall_timed_out = pty_result.termination
+                == ralph_adapters::TerminationType::WallTimeout
+                && stall_reason.is_none();
             let context_tokens = context_tokens_from_pty_result(&pty_result);
             let termination = convert_termination_type(pty_result.termination, interactive);
 
@@ -3485,7 +3537,7 @@ async fn execute_pty(
             // otherwise fall back to stripped_output (non-JSON backends or interactive mode).
             // This fixes event parsing for Claude's stream-json output where event tags like
             // <event topic="..."> are inside JSON string values and not directly visible.
-            let output_for_parsing = if wall_timed_out {
+            let output_for_parsing = if wall_timed_out || stall_reason.is_some() {
                 String::new()
             } else if pty_result.extracted_text.is_empty() {
                 pty_result.stripped_output
@@ -3494,9 +3546,10 @@ async fn execute_pty(
             };
             Ok(ExecutionOutcome {
                 output: output_for_parsing,
-                success: pty_result.success && !wall_timed_out,
+                success: pty_result.success && !wall_timed_out && stall_reason.is_none(),
                 post_event_grace_expired: false,
                 timed_out: wall_timed_out,
+                stall_reason,
                 termination,
                 total_cost_usd: pty_result.total_cost_usd,
                 input_tokens: pty_result.input_tokens,
@@ -5610,6 +5663,7 @@ mod tests {
             num_turns: 3,
             protocol_error: None,
             context_window: 200_000,
+            stall: None,
         };
 
         assert_eq!(context_tokens_from_pty_result(&pty_result), 90_000);

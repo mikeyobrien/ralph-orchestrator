@@ -24,7 +24,6 @@ core:
     - Make the workspace verifiable first (baseline checks/security/hygiene, or `/tmp/factory-verify.sh` in container mode).
     - Fix root causes; never weaken tests, add skips/suppressions, hardcode secrets, or leave stray files.
     - If an external secret or unavailable service blocks verification, emit `loop.cancel` with the blocker.
-    - "Progress-Token Stall Detector: progress means new file/test hash, new evidence, or valid emit. Stop and hand back or emit `loop.cancel` after 2 identical file+slice reads or 8 tool calls / 120s without progress."
 hooks:
   enabled: false
   defaults: { max_output_bytes: 65536 }

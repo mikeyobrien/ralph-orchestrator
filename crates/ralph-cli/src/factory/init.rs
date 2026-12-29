@@ -90,7 +90,9 @@ pub(crate) fn scaffold_factory(
          core:\n\
          \x20\x20specs_dir: \".ralph/specs/\"\n\
          \x20\x20scratchpad:\n\
-         \x20\x20\x20\x20enabled: false\n"
+         \x20\x20\x20\x20enabled: false\n\
+         \x20\x20guardrails:\n\
+         \x20\x20\x20\x20- \"Fix root causes; never weaken tests, add skips/suppressions, hardcode secrets, or leave stray files.\"\n"
     );
 
     fs::write(&compass_path, COMPASS_TEMPLATE)

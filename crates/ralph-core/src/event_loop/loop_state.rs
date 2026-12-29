@@ -24,6 +24,10 @@ pub struct LoopState {
     pub iteration: u32,
     /// Number of consecutive failures.
     pub consecutive_failures: u32,
+    /// Number of consecutive iterations stopped by the engine stall detector.
+    pub consecutive_stalls: u32,
+    /// Trigger summary for the most recent stall (cleared on non-stalled iteration).
+    pub last_stall_reason: Option<String>,
     /// Cumulative cost in USD (if tracked).
     pub cumulative_cost: f64,
     /// When the loop started.
@@ -96,6 +100,8 @@ impl Default for LoopState {
         Self {
             iteration: 0,
             consecutive_failures: 0,
+            consecutive_stalls: 0,
+            last_stall_reason: None,
             cumulative_cost: 0.0,
             started_at: Instant::now(),
             last_hat: None,

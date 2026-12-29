@@ -1383,6 +1383,58 @@ pub struct EventLoopConfig {
     /// `max_iterations`, so this bounds script hats that trigger each other.
     #[serde(default = "default_max_script_runs")]
     pub max_script_runs: u32,
+
+    /// Native engine intra-iteration stall detection configuration.
+    #[serde(default)]
+    pub stall_detection: StallDetectionConfig,
+}
+
+/// Configuration for native engine intra-iteration stall detection.
+///
+/// Tracks normalized tool calls and workspace progress signals inside each
+/// iteration so stuck read/exec loops are terminated and recovered cleanly
+/// without relying on prompt prose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StallDetectionConfig {
+    /// Enable intra-iteration stall detection. Defaults to `true`.
+    pub enabled: bool,
+
+    /// Maximum identical read-only tool calls without intervening progress.
+    ///
+    /// Calibrated against 130 real `v2.4` `agy` NDJSON traces (2,451 tool calls,
+    /// 0 false positives): trips at `max_identical_reads` consecutive identical
+    /// reads (default `2`) or `max_identical_reads + 1` total identical reads
+    /// since the last workspace/events mutation (default `3`). Set to `0` to
+    /// disable duplicate-read detection.
+    pub max_identical_reads: u32,
+
+    /// Maximum tool calls completed since the last progress token without any
+    /// progress. Set to `0` to disable.
+    pub max_no_progress_tool_calls: u32,
+
+    /// Maximum wall-clock seconds elapsed since the last progress token while
+    /// actively completing tool calls without progress. Never interrupts a
+    /// single in-flight slow command mid-execution — evaluated only when a tool
+    /// completes without progress or between tool calls. Set to `0` to disable.
+    pub no_progress_timeout_secs: u64,
+
+    /// Consecutive stalled iterations before terminating the loop with
+    /// `TerminationReason::LoopStalled`. Resets to `0` on any non-stalled
+    /// iteration. Effective minimum is `1`.
+    pub max_stalls: u32,
+}
+
+impl Default for StallDetectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_identical_reads: 2,
+            max_no_progress_tool_calls: 8,
+            no_progress_timeout_secs: 120,
+            max_stalls: 2,
+        }
+    }
 }
 
 /// Resolves the context-window ceiling in tokens for this run.
@@ -1454,6 +1506,7 @@ impl Default for EventLoopConfig {
             enforce_hat_scope: false,
             context_window_tokens: None,
             max_script_runs: default_max_script_runs(),
+            stall_detection: StallDetectionConfig::default(),
         }
     }
 }

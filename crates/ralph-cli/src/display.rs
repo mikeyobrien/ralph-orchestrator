@@ -239,6 +239,7 @@ pub fn print_termination(
         TerminationReason::ConsecutiveFailures => (RED, "?", "Too many consecutive failures"),
         TerminationReason::LoopThrashing => (RED, "?", "Loop thrashing detected"),
         TerminationReason::LoopStale => (RED, "?", "Stale loop detected"),
+        TerminationReason::LoopStalled => (RED, "?", "Loop stalled (no progress detected)"),
         TerminationReason::ValidationFailure => (RED, "?", "Too many malformed JSONL events"),
         TerminationReason::Stopped => (CYAN, "?", "Manually stopped"),
         TerminationReason::Interrupted => (YELLOW, "?", "Interrupted by signal"),
@@ -255,6 +256,11 @@ pub fn print_termination(
         "{bar} {icon} Loop terminated: {}",
         Styled(use_colors, color, label)
     );
+    if *reason == TerminationReason::LoopStalled
+        && let Some(ref detail) = state.last_stall_reason
+    {
+        println!("{bar}   Trigger:     {detail}");
+    }
     println!("{border}");
     println!(
         "{bar}   Iterations:  {}",

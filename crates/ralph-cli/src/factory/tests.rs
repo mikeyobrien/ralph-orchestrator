@@ -86,6 +86,8 @@ fn scaffold_refuses_clobber_and_overwrites_with_force() {
 
     let config = fs::read_to_string(dir.path().join("ralph.yml")).unwrap();
     assert!(config.contains("builtin:software-factory"));
+    assert!(config.contains("guardrails:"));
+    assert!(config.contains("Fix root causes"));
 
     fs::write(dir.path().join("COMPASS.md"), "custom\n").unwrap();
     assert!(scaffold_factory(dir.path(), true, false).is_err());
@@ -377,4 +379,46 @@ console.log('ok');
     let d_corrupt = run_dispute_gate(dir.path(), "corrupt");
     assert_eq!(d_corrupt.event_topic, "loop.cancel");
     assert_eq!(d_corrupt.payload["status"], "DISPUTE_EXHAUSTED");
+}
+
+#[tokio::test]
+async fn user_core_guardrails_preserved_with_builtin_software_factory() {
+    let dir = TempDir::new().unwrap();
+    let config_path = dir.path().join("ralph.yml");
+    fs::write(
+        &config_path,
+        r#"
+cli:
+  backend: "claude"
+  prompt_mode: "arg"
+event_loop:
+  prompt_file: "PROMPT.md"
+  max_iterations: 16
+core:
+  specs_dir: ".ralph/specs/"
+  scratchpad:
+    enabled: false
+  guardrails:
+    - "Never drop production tables without an explicit migration plan."
+    - "Keep CLI error messages actionable."
+"#,
+    )
+    .unwrap();
+
+    for preset in ["software-factory", "software-factory-invariants"] {
+        let sources = vec![crate::ConfigSource::File(config_path.clone())];
+        let hats = crate::HatsSource::Builtin(preset.to_string());
+        let loaded = crate::preflight::load_config_for_preflight(&sources, Some(&hats))
+            .await
+            .expect("composed config should load");
+        assert_eq!(
+            loaded.core.guardrails,
+            vec![
+                "Never drop production tables without an explicit migration plan.".to_string(),
+                "Keep CLI error messages actionable.".to_string(),
+            ],
+            "user core.guardrails must be preserved when composing -H builtin:{preset}"
+        );
+        assert!(loaded.event_loop.stall_detection.enabled);
+    }
 }
