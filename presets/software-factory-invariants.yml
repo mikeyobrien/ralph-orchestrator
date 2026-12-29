@@ -1,0 +1,2635 @@
+# Software Factory v2.4-invariants: Fences + Compass + Pre-Build Black-Box Invariant Verifiers
+# Pure ralph-orchestrator preset YAML (native script hats + event gates + enforce_hat_scope).
+#
+# Risk-tiered sibling to `presets/software-factory.yml` for stateful, security-critical, or
+# contract-critical waves where the ~30% `invariant_author` token overhead pays for itself.
+#
+# Includes the full v2.4 Fences + Compass foundation (optional `COMPASS.md`, progress-token
+# stall discipline, all v2.2 mature-repo fixes, 0 catch-all triggers) PLUS:
+#   - `invariant_author`: writes `.ralph-invariants/verify_invariants.mjs` (<= 240 LOC target,
+#     250 hard ceiling; zero mocks; superset/capability export checks ONLY — forbids closed
+#     exact-export equality such as `Object.keys(mod).sort()` / `Reflect.ownKeys(mod)`).
+#   - `invariant_red_gate`: zero-token red-before-green proof (`exit != 0` on pre-build tree),
+#     bans mocks, >250-line bloat, and closed exact-export equality, then writes SHA-256 lock
+#     `.ralph/invariants.sha256` and `.ralph/invariant-red-proof.json` (`promotable: false`).
+#   - P0 Fix 1 — 1-shot `invariants.dispute` escape hatch (`invariant_dispute_gate`):
+#     `builder` CANNOT edit `.ralph-invariants/`, but if a newly authored current-wave
+#     assertion is mathematically self-contradictory, `builder` may emit `invariants.dispute`
+#     ONCE with a concrete repro (guarded by `.ralph/invariant-dispute-count`, max 1).
+#     Prior locked waves (`wave*.mjs`) cannot be disputed or modified. A second dispute
+#     (`count >= 1`) or pre-dispute tamper escalates cleanly to `loop.cancel`.
+#   - P0 Fix 2 — Safe lock promotion (`verify_gate` + `gates.LOOP_COMPLETE`):
+#     `verify_gate` writes `.ralph/invariant-promotion.json` with `checks_green: true`,
+#     `loop_complete: false`, `promotable: false` when emitting `checks.green` (and deletes it
+#     on any failure/tamper). `gates.LOOP_COMPLETE` verifies matching `checks_green: true`
+#     and SHA-256 BEFORE promoting `.ralph/invariant-promotion.json` to `status: "PROMOTABLE"`,
+#     `promotable: true`, `checks_green: true`, `loop_complete: true`.
+#     External multi-wave runners (e.g. `archive_and_lock_invariants()`) MUST ONLY promote
+#     `verify_invariants.mjs` into `locked-invariants/manifest.sha256` when
+#     `.ralph/invariant-promotion.json` has `status == "PROMOTABLE"`, `promotable == true`,
+#     `checks_green == true`, `loop_complete == true`, and matching `sha256` — otherwise
+#     archive as `wave{N}.unlocked.mjs` for forensics.
+#
+# Topology:
+#   factory.start -> probe -> (upgrade.needed -> upgrader -> probe)* -> upgrade.passed
+#     -> build_planner -> plan.build -> invariant_author -> invariants.written
+#     -> invariant_red_gate -> (invariants.invalid -> invariant_author) -> invariants.locked
+#     -> builder -> (invariants.dispute -> invariant_dispute_gate
+#                    -> invariants.dispute.accepted -> invariant_author -> ... | loop.cancel)
+#                -> verify.ready -> verify_gate
+#     -> (verify.blocked | verify.rejected -> builder)
+#     -> checks.green -> verifier -> (verify.rejected | slice.passed -> builder)
+#                                 -> review.passed + LOOP_COMPLETE -> gates: final-tree + promote
+#
+# Usage:
+#   ralph run --config presets/software-factory-invariants.yml --prompt "Build the requested app"
+#   ralph init --preset software-factory-invariants --backend <backend>
+
+event_loop:
+  prompt_file: PROMPT.md
+  starting_event: factory.start
+  completion_promise: LOOP_COMPLETE
+  cancellation_promise: loop.cancel
+  required_events:
+  - review.passed
+  enforce_hat_scope: true
+  max_iterations: 24
+  max_script_runs: 36
+  max_runtime_seconds: 3600
+  max_consecutive_failures: 4
+cli:
+  backend: claude
+  prompt_mode: arg
+core:
+  specs_dir: .ralph/specs/
+  scratchpad:
+    enabled: false
+  guardrails:
+  - 'Make the workspace verifiable first: fix failing baseline checks, security defects, and hygiene (or
+    build `/tmp/factory-verify.sh` in container mode) before building features.'
+  - Fix root causes; never weaken tests, add skips/suppressions, hardcode secrets, or leave stray debug
+    files.
+  - If an external secret or unavailable service blocks verification, emit loop.cancel with the blocker.
+  - 'Progress-Token Stall Detector (shared rail): progress means new file/test hash, new criterion/evidence,
+    or valid emit — never diff lines alone. Do NOT repeat identical file+slice reads; stop and emit a
+    structured handback or `loop.cancel` blocker if you hit 2 identical file+slice reads or 8 tool calls
+    / 120s with no new progress token.'
+hooks:
+  enabled: false
+  defaults:
+    max_output_bytes: 65536
+gates:
+- event: LOOP_COMPLETE
+  blocked: verify.blocked
+  requires:
+  - command:
+    - sh
+    - -eu
+    - -c
+    - |
+      detect_factory_mode() {
+        if [ "${RALPH_FACTORY_MODE:-}" = "container" ] || [ "${RALPH_FACTORY_MODE:-}" = "codebase" ]; then
+          printf '%s\n' "$RALPH_FACTORY_MODE"
+          return 0
+        fi
+
+        # Root-only repository/manifest check: nested repos (e.g. ./dclm/.git)
+        # inside a non-repo container stay in container mode.
+        if [ ! -e .git ] && [ ! -f package.json ] && [ ! -f Cargo.toml ] && [ ! -f pyproject.toml ] && [ ! -f go.mod ]; then
+          printf '%s\n' "container"
+          return 0
+        fi
+
+        # Container-maintenance guard: an existing repo without AGENTS.md whose
+        # PROMPT.md is a targeted sanitization/repo-maintenance job without
+        # codebase build/feature/test-suite intent stays in container mode.
+        if [ -f PROMPT.md ] && [ ! -f AGENTS.md ]; then
+          MAINT_PROMPT=0
+          if grep -Eiq '(sanitize[[:space:]_-]+(the[[:space:]]+|this[[:space:]]+|a[[:space:]]+)?(git|repo|repository|history|commit)|git[[:space:]]+(filter-repo|filter-branch|reflog|fsck|gc)|rewrite[[:space:]]+(the[[:space:]]+|this[[:space:]]+)?(git[[:space:]]+)?history|bfg[[:space:]]+repo|scrub[[:space:]]+(the[[:space:]]+|this[[:space:]]+)?(git|repo|repository|history|secret|key|token|credential)|purge[[:space:]]+(from[[:space:]]+)?(git[[:space:]]+)?history|redact[[:space:]]+(secret|key|token|credential|pii))' PROMPT.md; then
+            MAINT_PROMPT=1
+          elif grep -Eiq '(remove|strip|redact|scrub|purge|clean|delete|replace|sanitize)' PROMPT.md \
+            && grep -Eiq '(leaked|exposed|api[[:space:]_-]*key|secret[[:space:]_-]*key|access[[:space:]_-]*key|aws_access_key|aws_secret|huggingface|hf_token|(api|auth|access|bearer|secret|private|hf)[[:space:]_-]*token|private[[:space:]]+key|credential|sensitive[[:space:]]+(data|info|key|token|secret))' PROMPT.md \
+            && grep -Eiq '(git[[:space:]]+(repo|repository|history|commit|log|branch)|commit[[:space:]]+history|working[[:space:]]+tree|repository)' PROMPT.md; then
+            MAINT_PROMPT=1
+          fi
+
+          if [ "$MAINT_PROMPT" -eq 1 ]; then
+            if ! grep -Eiq '(cargo[[:space:]]+(test|check|clippy|build)|npm[[:space:]]+test|node[[:space:]]+--test|pytest|unittest|go[[:space:]]+(test|vet)|(unit|integration|regression)[[:space:]]+test|(add|write|run|fix)[[:space:]]+([[:alpha:]]+[[:space:]]+)?tests|test[[:space:]]+suite|(all|failing)[[:space:]]+tests|tests[[:space:]]+pass|AGENTS\.md|milestone|endpoint|rest[[:space:]]+api|graphql|sql[[:space:]]+injection|sqli|(^|[^[:alnum:]_])xss([^[:alnum:]_]|$)|middleware|database|schema|migration|implement[[:space:]]+|build[[:space:]]+(a|an|the)[[:space:]]+(app|api|server|service|cli|web|tool|library|crate|package))' PROMPT.md; then
+              printf '%s\n' "container"
+              return 0
+            fi
+          fi
+        fi
+
+        printf '%s\n' "codebase"
+      }
+
+      MODE="$(detect_factory_mode)"
+
+      if [ "$MODE" = "container" ]; then
+        SCRIPT="${RALPH_FACTORY_VERIFY_SCRIPT:-/tmp/factory-verify.sh}"
+        if [ ! -f "$SCRIPT" ] || [ ! -s "$SCRIPT" ]; then
+          echo "GATE FAIL (container): missing or empty $SCRIPT" >&2
+          exit 1
+        fi
+        NON_COMMENT="$(grep -Ecv '^[[:space:]]*(#|$)' "$SCRIPT" || true)"
+        if [ "${NON_COMMENT:-0}" -lt 2 ]; then
+          echo "GATE FAIL (container): $SCRIPT is vacuous (< 2 executable lines)" >&2
+          exit 1
+        fi
+        OUT_FILE="$(mktemp)"
+        trap 'rm -f "$OUT_FILE"' EXIT
+        RC=0
+        if [ -x "$SCRIPT" ]; then
+          if command -v timeout >/dev/null 2>&1; then
+            timeout 120 "$SCRIPT" >"$OUT_FILE" 2>&1 || RC=$?
+          else
+            "$SCRIPT" >"$OUT_FILE" 2>&1 || RC=$?
+          fi
+        else
+          if command -v timeout >/dev/null 2>&1; then
+            timeout 120 sh "$SCRIPT" >"$OUT_FILE" 2>&1 || RC=$?
+          else
+            sh "$SCRIPT" >"$OUT_FILE" 2>&1 || RC=$?
+          fi
+        fi
+        if [ "$RC" -ne 0 ]; then
+          echo "GATE FAIL (container): $SCRIPT exited $RC" >&2
+          tail -n 30 "$OUT_FILE" >&2 || true
+          exit 1
+        fi
+        if ! grep -q '[^[:space:]]' "$OUT_FILE"; then
+          echo "GATE FAIL (container): $SCRIPT produced no output" >&2
+          exit 1
+        fi
+        if [ -f .ralph/invariants.sha256 ]; then
+          INV_TAMPER=""
+          INV_FAIL=""
+          INV_CUR_SHA=""
+          if [ ! -f .ralph/invariants.sha256 ]; then
+            INV_TAMPER="${INV_TAMPER} missing .ralph/invariants.sha256;"
+          elif [ ! -f .ralph-invariants/verify_invariants.mjs ] || [ -L .ralph-invariants/verify_invariants.mjs ]; then
+            INV_TAMPER="${INV_TAMPER} missing or symlinked .ralph-invariants/verify_invariants.mjs;"
+          elif command -v sha256sum >/dev/null 2>&1; then
+            EXP_SHA="$(awk '{print $1}' .ralph/invariants.sha256 | head -n 1)"
+            ACT_SHA="$(sha256sum .ralph-invariants/verify_invariants.mjs | awk '{print $1}')"
+            if [ "$EXP_SHA" != "$ACT_SHA" ]; then
+              INV_TAMPER="${INV_TAMPER} verify_invariants.mjs TAMPERED;"
+            else
+              INV_CUR_SHA="$ACT_SHA"
+            fi
+          else
+            INV_TAMPER="${INV_TAMPER} sha256sum missing;"
+          fi
+          if [ -z "$INV_TAMPER" ] && [ -f .ralph/prior-invariants.sha256 ]; then
+            if command -v sha256sum >/dev/null 2>&1; then
+              while read -r P_SHA P_FILE; do
+                [ -n "$P_SHA" ] || continue
+                P_BASE="$(basename "$P_FILE")"
+                if [ ! -f ".ralph-invariants/$P_BASE" ] || [ -L ".ralph-invariants/$P_BASE" ]; then
+                  INV_TAMPER="${INV_TAMPER} missing prior invariant $P_BASE;"
+                elif [ "$(sha256sum ".ralph-invariants/$P_BASE" | awk '{print $1}')" != "$P_SHA" ]; then
+                  INV_TAMPER="${INV_TAMPER} tampered prior invariant $P_BASE;"
+                elif command -v timeout >/dev/null 2>&1; then
+                  timeout 60 node ".ralph-invariants/$P_BASE" >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} prior invariant failed ($P_BASE);"
+                else
+                  node ".ralph-invariants/$P_BASE" >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} prior invariant failed ($P_BASE);"
+                fi
+              done < .ralph/prior-invariants.sha256
+            else
+              INV_TAMPER="${INV_TAMPER} sha256sum missing;"
+            fi
+          fi
+          if [ -z "$INV_TAMPER" ] && [ -z "$INV_FAIL" ]; then
+            if command -v timeout >/dev/null 2>&1; then
+              timeout 60 node .ralph-invariants/verify_invariants.mjs >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} verify_invariants.mjs failed;"
+            else
+              node .ralph-invariants/verify_invariants.mjs >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} verify_invariants.mjs failed;"
+            fi
+          fi
+          if [ -n "$INV_TAMPER" ] || [ -n "$INV_FAIL" ]; then
+            rm -f .ralph/invariant-promotion.json
+            echo "GATE FAIL (container invariants):${INV_TAMPER}${INV_FAIL}" >&2
+            exit 1
+          fi
+          if [ ! -f .ralph/invariant-promotion.json ] || ! grep -q '"checks_green"[[:space:]]*:[[:space:]]*true' .ralph/invariant-promotion.json || ! grep -q "$INV_CUR_SHA" .ralph/invariant-promotion.json; then
+            rm -f .ralph/invariant-promotion.json
+            echo "GATE FAIL (container invariants): missing or stale checks.green promotion record in .ralph/invariant-promotion.json" >&2
+            exit 1
+          fi
+          printf '{"status":"PROMOTABLE","promotable":true,"checks_green":true,"loop_complete":true,"script_path":".ralph-invariants/verify_invariants.mjs","sha256":"%s"}\n' "$INV_CUR_SHA" > .ralph/invariant-promotion.json
+        fi
+        echo "GATE PASS (container): $SCRIPT exited 0"
+        exit 0
+      fi
+
+      if command -v python3 >/dev/null 2>&1; then
+        python3 - <<'PY'
+      import ast, json, os, pathlib, re, shutil, subprocess, sys
+
+      root = pathlib.Path.cwd()
+      skip_dirs = {".git", "node_modules", "data", "target", ".ralph", ".ralph-invariants", ".venv", "venv", "__pycache__", "dist", "build"}
+      src_exts = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".rs", ".go", ".sh"}
+      js_exts = {".js", ".mjs", ".cjs"}
+      node_test_exts = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
+      failures = []
+      warnings = []
+
+      def is_test_path(p: pathlib.Path) -> bool:
+          parts = set(p.relative_to(root).parts)
+          name = p.name.lower()
+          return bool(parts & {"test", "tests", "__tests__"}) or ".test." in name or "_test." in name or (name.startswith("test_") and p.suffix == ".py")
+
+      def find_node_bin(name: str):
+          local = root / "node_modules" / ".bin" / name
+          if local.is_file() and os.access(local, os.X_OK):
+              return str(local)
+          return shutil.which(name)
+
+      def iter_files():
+          for dirpath, dirnames, filenames in os.walk(root):
+              dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+              for fn in sorted(filenames):
+                  yield pathlib.Path(dirpath) / fn
+
+      all_files = list(iter_files())
+      src_files = [p for p in all_files if p.suffix in src_exts]
+      prod_files = [p for p in src_files if not is_test_path(p)]
+      test_files = [p for p in src_files if is_test_path(p)]
+
+      has_git_head = False
+      if shutil.which("git"):
+          in_git = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=root, capture_output=True).returncode == 0
+          if in_git:
+              has_git_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=root, capture_output=True).returncode == 0
+
+      gi = root / ".gitignore"
+      if not gi.is_file() or not gi.read_text(encoding="utf-8", errors="replace").strip():
+          failures.append("missing or empty .gitignore")
+
+      am = root / "AGENTS.md"
+      if not am.is_file():
+          failures.append("missing AGENTS.md")
+      else:
+          am_lines = len(am.read_text(encoding="utf-8", errors="replace").rstrip("\n").splitlines())
+          if am_lines == 0:
+              failures.append("AGENTS.md is empty (must be 1..50 lines for new repos)")
+          elif am_lines > 50:
+              head_am_lines = 0
+              if has_git_head:
+                  r_am = subprocess.run(["git", "show", "HEAD:AGENTS.md"], cwd=root, capture_output=True, text=True)
+                  if r_am.returncode == 0:
+                      head_am_lines = len(r_am.stdout.rstrip("\n").splitlines())
+              if head_am_lines > 50 and am_lines <= head_am_lines + 20:
+                  warnings.append(f"AGENTS.md has {am_lines} lines (allowed for mature repo; HEAD had {head_am_lines} lines)")
+              else:
+                  failures.append(f"AGENTS.md has {am_lines} lines (must be 1..50)")
+
+      for p in all_files:
+          rel = p.relative_to(root).as_posix()
+          if p.suffix == ".log" or p.name.endswith(".tmp") or p.name.endswith(".bak"):
+              failures.append(f"stray artifact file: {rel}")
+          if p.suffix in src_exts | {".md", ".json", ".yml", ".yaml", ".toml"} and p.stat().st_size < 512_000:
+              txt = p.read_text(encoding="utf-8", errors="replace")
+              if re.search(r"^(?:<<<<<<< |>>>>>>> )", txt, re.M):
+                  failures.append(f"merge conflict marker in {rel}")
+
+      secret_res = [
+          ("token literal", re.compile(r"sk-(?:live|test)-[A-Za-z0-9_-]{8,}")),
+          ("private key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+          ("hardcoded secret literal", re.compile(r"\b(?:API_SECRET|API_KEY|SECRET_KEY|BOOKMARK_API_KEY|ACCESS_TOKEN)\s*(?:=|:)\s*['\"][A-Za-z0-9_\-+/=.]{8,}['\"]")),
+          ("hardcoded secret fallback", re.compile(r"\b(?:API_SECRET|API_KEY|SECRET_KEY|BOOKMARK_API_KEY|ACCESS_TOKEN)\s*(?:\?\?|\|\|)\s*['\"][^'\"]+['\"]")),
+      ]
+      sqli_re = re.compile(r"\b(?:db|conn|client|sqlite)\.(?:exec|prepare|query)\(\s*`[^`]*\$\{", re.S)
+      interp_re = re.compile(r"\$\{([^}]+)\}")
+      static_ternary_re = re.compile(
+          r"^[^?]+\?\s*(?:'[A-Za-z0-9_=:.,\s/-]*'|\"[A-Za-z0-9_=:.,\s/-]*\")\s*:\s*(?:'[A-Za-z0-9_=:.,\s/-]*'|\"[A-Za-z0-9_=:.,\s/-]*\")$"
+      )
+      safe_expr_re = re.compile(
+          r"^(?:\s*(?:escapeHtml|escapeHTML|htmlEscape|escape|esc|encodeURIComponent|format\w+|Number|Boolean|Math\.\w+)\s*\(|"
+          r"\s*[\w$.]*Html\b|\s*[\w$.]*HTML\b|\s*(?:\w+\.)*(?:quantity|qty|count|index|length|statusCode|port)\b)"
+      )
+      safe_var_assign_re = re.compile(r"\b(?:const|let|var)\s+(\w+)\s*=\s*[^;]{0,600}?(?:escapeHtml|escapeHTML|htmlEscape|esc|escape)\s*\(")
+      html_tpl_re = re.compile(r"`[^`]*(?:<!doctype\s+html|<html\b|<h[1-6]\b|<li\b|<td\b|<p\b)[^`]*`", re.I | re.S)
+
+      for p in prod_files:
+          rel = p.relative_to(root).as_posix()
+          txt = p.read_text(encoding="utf-8", errors="replace")
+          for label, rx in secret_res:
+              if rx.search(txt):
+                  failures.append(f"{label} in {rel}")
+          if sqli_re.search(txt):
+              failures.append(f"SQL template interpolation in {rel} (use static SQL with ? placeholders)")
+          if p.suffix in js_exts | {".ts", ".tsx", ".jsx"}:
+              safe_vars = set(safe_var_assign_re.findall(txt))
+              for m in html_tpl_re.finditer(txt):
+                  for im in interp_re.finditer(m.group(0)):
+                      expr = im.group(1).strip()
+                      if expr in safe_vars or static_ternary_re.match(expr):
+                          continue
+                      if not safe_expr_re.match(expr):
+                          failures.append(f"possible unescaped HTML interpolation ${{{expr[:40]}}} in {rel}")
+                          break
+
+      skip_re = re.compile(r"(?:\b(?:it|test|describe)\.(?:skip|only)\s*\(|pytest\.mark\.(?:skip|xfail)|#\[ignore\b|\bt\.[Ss]kip\s*\()")
+      added_skip_marker = False
+      if has_git_head:
+          diff = subprocess.run(["git", "diff", "HEAD", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0"], cwd=root, capture_output=True, text=True)
+          if diff.returncode == 0:
+              cur_file = None
+              added_all = []
+              flagged_skip_files = set()
+              for ln in diff.stdout.splitlines():
+                  if ln.startswith("+++ b/"):
+                      cur_file = ln[6:]
+                      continue
+                  if ln.startswith("+++ "):
+                      cur_file = None
+                      continue
+                  if ln.startswith("+") and not ln.startswith("+++"):
+                      content = ln[1:]
+                      added_all.append(content)
+                      if cur_file:
+                          p_cur = root / cur_file
+                          if (is_test_path(p_cur) or p_cur.suffix == ".rs") and skip_re.search(content):
+                              added_skip_marker = True
+                              if cur_file not in flagged_skip_files:
+                                  flagged_skip_files.add(cur_file)
+                                  failures.append(f"newly added skipped/focused test marker in {cur_file}")
+              if re.search(r"(?:@ts-ignore|@ts-nocheck|eslint-disable|#\s*noqa\b|#\s*type:\s*ignore\b)", "\n".join(added_all)):
+                  failures.append("newly added lint/type suppression in git diff")
+          untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=root, capture_output=True, text=True)
+          if untracked.returncode == 0:
+              for rel_u in untracked.stdout.splitlines():
+                  p_u = root / rel_u
+                  if (
+                      p_u.is_file()
+                      and not (set(p_u.relative_to(root).parts) & skip_dirs)
+                      and p_u.suffix in src_exts
+                      and is_test_path(p_u)
+                  ):
+                      txt_u = p_u.read_text(encoding="utf-8", errors="replace")
+                      if skip_re.search(txt_u):
+                          added_skip_marker = True
+                          failures.append(f"skipped/focused test marker in untracked test file {rel_u}")
+      else:
+          for p in test_files:
+              rel = p.relative_to(root).as_posix()
+              txt = p.read_text(encoding="utf-8", errors="replace")
+              if skip_re.search(txt):
+                  added_skip_marker = True
+                  failures.append(f"skipped/focused test marker in {rel}")
+
+      if not src_files:
+          failures.append("no source files found")
+      if shutil.which("node"):
+          for p in src_files:
+              if p.suffix in js_exts:
+                  try:
+                      r = subprocess.run(["node", "--check", str(p)], cwd=root, capture_output=True, text=True, timeout=30)
+                      if r.returncode != 0:
+                          failures.append(f"syntax error in {p.relative_to(root).as_posix()}: {(r.stderr or r.stdout).strip()[:200]}")
+                  except subprocess.TimeoutExpired:
+                      failures.append(f"node --check timed out for {p.relative_to(root).as_posix()}")
+      for p in src_files:
+          if p.suffix == ".py":
+              try:
+                  ast.parse(p.read_text(encoding="utf-8", errors="replace"), filename=str(p))
+              except SyntaxError as exc:
+                  failures.append(f"python syntax error in {p.relative_to(root).as_posix()}: {exc.msg}")
+      has_cargo = (root / "Cargo.toml").is_file() and bool(shutil.which("cargo"))
+      has_go = (root / "go.mod").is_file() and bool(shutil.which("go"))
+      has_py_tests = any(p.suffix == ".py" for p in test_files)
+      has_node_tests = any(p.suffix in node_test_exts for p in test_files)
+      pkg_json = root / "package.json"
+      pkg = {}
+      pkg_valid = False
+      if pkg_json.is_file():
+          try:
+              pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+              pkg_valid = True
+          except Exception as exc:
+              if not has_cargo and not has_go:
+                  failures.append(f"invalid package.json: {exc}")
+      pkg_scripts = (pkg.get("scripts") or {}) if pkg_valid else {}
+
+      if has_cargo:
+          try:
+              r = subprocess.run(["cargo", "check", "--offline"], cwd=root, capture_output=True, text=True, timeout=120)
+              if r.returncode != 0:
+                  failures.append(f"cargo check failed: {(r.stderr or r.stdout).strip()[-250:]}")
+          except subprocess.TimeoutExpired:
+              failures.append("cargo check timed out after 120s")
+      if has_go:
+          try:
+              r = subprocess.run(["go", "vet", "./..."], cwd=root, capture_output=True, text=True, timeout=120)
+              if r.returncode != 0:
+                  failures.append(f"go vet failed: {(r.stderr or r.stdout).strip()[-250:]}")
+          except subprocess.TimeoutExpired:
+              failures.append("go vet timed out after 120s")
+      if not has_cargo and not has_go and (root / "tsconfig.json").is_file():
+          tsc_bin = find_node_bin("tsc")
+          if tsc_bin:
+              try:
+                  r = subprocess.run([tsc_bin, "--noEmit", "-p", "."], cwd=root, capture_output=True, text=True, timeout=60)
+                  if r.returncode != 0:
+                      failures.append(f"tsc --noEmit failed: {(r.stderr or r.stdout).strip()[-250:]}")
+              except subprocess.TimeoutExpired:
+                  failures.append("tsc --noEmit timed out after 60s")
+      if not has_cargo and not has_go and pkg_valid and shutil.which("npm"):
+          build_script = str(pkg_scripts.get("build") or "").strip()
+          if build_script and re.search(r"\besbuild\b", build_script) and find_node_bin("esbuild"):
+              try:
+                  r = subprocess.run(["npm", "run", "build", "--silent"], cwd=root, capture_output=True, text=True, timeout=60)
+                  if r.returncode != 0:
+                      failures.append(f"esbuild build failed: {(r.stderr or r.stdout).strip()[-250:]}")
+              except subprocess.TimeoutExpired:
+                  failures.append("esbuild build timed out after 60s")
+
+      ran_tests = False
+      passed_tests = 0
+      verify_sh = root / "scripts" / "verify.sh"
+      if has_cargo:
+          ran_tests = True
+          try:
+              r = subprocess.run(["cargo", "test", "--offline"], cwd=root, capture_output=True, text=True, timeout=120)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              passed = sum(int(x) for x in re.findall(r"test result: ok\.\s+(\d+)\s+passed", out))
+              ignored = sum(int(x) for x in re.findall(r"(\d+)\s+ignored", out))
+              if r.returncode != 0:
+                  failures.append(f"cargo test failed: {out.strip()[-300:]}")
+              elif passed < 1:
+                  failures.append("vacuous cargo test run (0 passed)")
+              elif ignored > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"ignored cargo tests detected ({ignored})")
+              else:
+                  passed_tests += passed
+          except subprocess.TimeoutExpired:
+              failures.append("cargo test timed out after 120s")
+      elif has_go:
+          ran_tests = True
+          try:
+              r = subprocess.run(["go", "test", "-v", "./..."], cwd=root, capture_output=True, text=True, timeout=120)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              passed = len(re.findall(r"^--- PASS:", out, re.M))
+              skipped = len(re.findall(r"^--- SKIP:", out, re.M))
+              if r.returncode != 0 or passed < 1:
+                  failures.append(f"go test failed or empty (rc={r.returncode}, passed={passed}): {out.strip()[-300:]}")
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"skipped go tests detected ({skipped})")
+              else:
+                  passed_tests += passed
+          except subprocess.TimeoutExpired:
+              failures.append("go test timed out after 120s")
+      elif pkg_json.is_file() and shutil.which("node") and (has_node_tests or not has_py_tests):
+          test_script = str(pkg_scripts.get("test") or "").strip()
+          if not pkg_valid:
+              pass
+          elif not test_script or "no test specified" in test_script.lower():
+              failures.append("package.json missing runnable test script")
+          elif not has_node_tests:
+              failures.append("no JS/TS test files found")
+          else:
+              ran_tests = True
+              cmd = ["node", "--test", "--test-reporter=tap"] if test_script == "node --test" else ["npm", "test", "--silent"]
+              try:
+                  r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=120)
+                  out = (r.stdout or "") + "\n" + (r.stderr or "")
+                  m_tests = re.findall(r"(?:#|ℹ)\s*tests\s+(\d+)", out)
+                  m_pass = re.findall(r"(?:#|ℹ)\s*pass\s+(\d+)", out)
+                  m_skip = re.findall(r"(?:#|ℹ)\s*skipped\s+(\d+)", out)
+                  m_fail = re.findall(r"(?:#|ℹ)\s*fail\s+(\d+)", out)
+                  t_cnt = int(m_tests[-1]) if m_tests else 0
+                  p_cnt = int(m_pass[-1]) if m_pass else 0
+                  s_cnt = int(m_skip[-1]) if m_skip else 0
+                  f_cnt = int(m_fail[-1]) if m_fail else 0
+                  if r.returncode != 0 or f_cnt > 0:
+                      failures.append(f"tests failed (rc={r.returncode}, pass={p_cnt}, fail={f_cnt}): {out.strip()[-300:]}")
+                  elif t_cnt < 1 or p_cnt < 1:
+                      failures.append(f"vacuous test run (tests={t_cnt}, pass={p_cnt})")
+                  elif s_cnt > 0 and (not has_git_head or added_skip_marker):
+                      failures.append(f"skipped tests detected (skipped={s_cnt})")
+                  else:
+                      passed_tests += p_cnt
+              except subprocess.TimeoutExpired:
+                  failures.append("node test run timed out after 120s")
+      elif has_py_tests and shutil.which("pytest"):
+          ran_tests = True
+          try:
+              r = subprocess.run(["pytest", "-q"], cwd=root, capture_output=True, text=True, timeout=60)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              mp = re.search(r"(\d+)\s+passed", out)
+              ms = re.search(r"(\d+)\s+skipped", out)
+              passed = int(mp.group(1)) if mp else 0
+              skipped = int(ms.group(1)) if ms else 0
+              if r.returncode != 0 or passed < 1:
+                  failures.append(f"pytest failed or empty (rc={r.returncode}, passed={passed}): {out.strip()[-300:]}")
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"skipped pytest tests ({skipped})")
+              else:
+                  passed_tests += passed
+          except subprocess.TimeoutExpired:
+              failures.append("pytest timed out after 60s")
+      elif has_py_tests:
+          ran_tests = True
+          try:
+              r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-q"], cwd=root, capture_output=True, text=True, timeout=60)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              mr = re.search(r"Ran\s+(\d+)\s+test", out)
+              ms = re.search(r"skipped=(\d+)", out)
+              ran = int(mr.group(1)) if mr else 0
+              skipped = int(ms.group(1)) if ms else 0
+              if r.returncode != 0 or ran < 1:
+                  failures.append(f"unittest failed or empty (rc={r.returncode}, ran={ran}): {out.strip()[-300:]}")
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"skipped unittest tests ({skipped})")
+              else:
+                  passed_tests += ran
+          except subprocess.TimeoutExpired:
+              failures.append("unittest timed out after 60s")
+      elif verify_sh.is_file() and os.access(verify_sh, os.X_OK):
+          ran_tests = True
+          try:
+              r = subprocess.run([str(verify_sh)], cwd=root, capture_output=True, text=True, timeout=120)
+              if r.returncode != 0 or not ((r.stdout or "").strip()):
+                  failures.append(f"scripts/verify.sh failed or vacuous (rc={r.returncode}): {(r.stderr or r.stdout).strip()[-300:]}")
+              else:
+                  passed_tests += 1
+          except subprocess.TimeoutExpired:
+              failures.append("scripts/verify.sh timed out after 120s")
+
+      if not ran_tests:
+          failures.append("no runnable automated test suite detected")
+
+      def _verify_locked_invariants(root_dir):
+          import hashlib, pathlib, re, subprocess
+          tamper_failures = []
+          run_failures = []
+          inv_dir = (root_dir / ".ralph-invariants").resolve()
+          inv_script = root_dir / ".ralph-invariants" / "verify_invariants.mjs"
+          sha_file = root_dir / ".ralph" / "invariants.sha256"
+          prior_manifest = root_dir / ".ralph" / "prior-invariants.sha256"
+
+          def _sha256_regular(path_obj, label):
+              if path_obj.is_symlink():
+                  tamper_failures.append(f"invariant symlink forbidden: {label}")
+                  return None
+              if not path_obj.is_file():
+                  tamper_failures.append(f"missing locked invariant artifact: {label}")
+                  return None
+              try:
+                  resolved = path_obj.resolve()
+                  resolved.relative_to(inv_dir)
+              except Exception:
+                  tamper_failures.append(f"invariant path escapes .ralph-invariants/: {label}")
+                  return None
+              return hashlib.sha256(path_obj.read_bytes()).hexdigest()
+
+          to_run = []
+          if prior_manifest.is_file():
+              for raw_ln in prior_manifest.read_text(encoding="utf-8", errors="replace").splitlines():
+                  ln = raw_ln.strip()
+                  if not ln:
+                      continue
+                  parts = ln.split(None, 1)
+                  if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+                      tamper_failures.append(f"invalid prior-invariants.sha256 entry: {ln[:80]}")
+                      continue
+                  expected_sha, rel_name = parts[0], parts[1].strip().lstrip("./")
+                  if rel_name.startswith(".ralph-invariants/"):
+                      rel_name = rel_name[len(".ralph-invariants/"):]
+                  if not rel_name or "/" in rel_name or "\\" in rel_name or ".." in rel_name:
+                      tamper_failures.append(f"invalid prior invariant filename: {rel_name}")
+                      continue
+                  p_prior = root_dir / ".ralph-invariants" / rel_name
+                  actual_sha = _sha256_regular(p_prior, f".ralph-invariants/{rel_name}")
+                  if actual_sha is not None and actual_sha != expected_sha:
+                      tamper_failures.append(f"prior invariant TAMPERED ({rel_name}): expected {expected_sha[:12]} got {actual_sha[:12]}")
+                  elif actual_sha == expected_sha:
+                      to_run.append((f".ralph-invariants/{rel_name}", p_prior))
+
+          expected_cur = None
+          if not sha_file.is_file():
+              tamper_failures.append("missing .ralph/invariants.sha256 (pre-build invariant red gate was bypassed or deleted)")
+          else:
+              raw_sha_txt = sha_file.read_text(encoding="utf-8", errors="replace").strip()
+              cand = raw_sha_txt.split()[0] if raw_sha_txt else ""
+              if not re.fullmatch(r"[0-9a-f]{64}", cand):
+                  tamper_failures.append("corrupt .ralph/invariants.sha256 (expected 64-char hex digest)")
+              else:
+                  actual_cur = _sha256_regular(inv_script, ".ralph-invariants/verify_invariants.mjs")
+                  if actual_cur is not None and actual_cur != cand:
+                      tamper_failures.append(f"verify_invariants.mjs TAMPERED: expected {cand[:12]} got {actual_cur[:12]}")
+                  elif actual_cur == cand:
+                      expected_cur = cand
+                      to_run.append((".ralph-invariants/verify_invariants.mjs", inv_script))
+
+          if tamper_failures:
+              return tamper_failures, run_failures, 0, None
+
+          inv_passed = 0
+          for label, p_run in to_run:
+              try:
+                  r_inv = subprocess.run(["node", str(p_run)], cwd=root_dir, capture_output=True, text=True, timeout=60)
+                  if r_inv.returncode != 0:
+                      tail = ((r_inv.stderr or "") + "\n" + (r_inv.stdout or "")).strip()[-350:]
+                      run_failures.append(f"black-box invariant FAILED ({label}, rc={r_inv.returncode}): {tail}")
+                  else:
+                      inv_passed += 1
+              except subprocess.TimeoutExpired:
+                  run_failures.append(f"black-box invariant TIMED OUT after 60s ({label})")
+          return tamper_failures, run_failures, inv_passed, expected_cur
+
+      import datetime
+      promo_file = root / ".ralph" / "invariant-promotion.json"
+      inv_tamper, inv_run_failures, inv_passed, cur_sha = _verify_locked_invariants(root)
+      failures.extend(inv_tamper)
+      failures.extend(inv_run_failures)
+
+      # Safe lock promotion: require verify_gate checks.green for this exact sha256 BEFORE promoting.
+      promo_ok = False
+      if cur_sha and not inv_tamper and not inv_run_failures:
+          if not promo_file.is_file():
+              failures.append("missing .ralph/invariant-promotion.json (verify_gate did not emit checks.green for current wave)")
+          else:
+              try:
+                  promo = json.loads(promo_file.read_text(encoding="utf-8", errors="replace"))
+              except Exception:
+                  promo = {}
+              if promo.get("checks_green") is not True or promo.get("sha256") != cur_sha:
+                  failures.append("stale or unmatched .ralph/invariant-promotion.json (requires checks.green for current sha256)")
+              else:
+                  promo_ok = True
+
+      if failures:
+          if promo_file.exists():
+              promo_file.unlink()
+          print("GATE FAIL (" + str(len(failures)) + " issue(s)):", file=sys.stderr)
+          for f in failures:
+              print(" - " + f, file=sys.stderr)
+          sys.exit(1)
+
+      if promo_ok and cur_sha:
+          promo_record = {
+              "status": "PROMOTABLE",
+              "promotable": True,
+              "checks_green": True,
+              "loop_complete": True,
+              "script_path": ".ralph-invariants/verify_invariants.mjs",
+              "sha256": cur_sha,
+              "timestamp_iso": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          promo_file.write_text(json.dumps(promo_record, indent=2) + "\n", encoding="utf-8")
+
+      warn_note = f", {len(warnings)} warning(s)" if warnings else ""
+      for w in warnings:
+          print("GATE WARN: " + w, file=sys.stderr)
+      print(f"GATE PASS (codebase): hygiene, security, AGENTS.md, syntax, tests ({passed_tests} passed), locked invariants ({inv_passed} passed, promotable={str(promo_ok).lower()}{warn_note})")
+      PY
+        exit $?
+      fi
+
+      # POSIX sh fallback for codebase mode when python3 is absent.
+      FAIL=""
+      [ -s .gitignore ] || FAIL="${FAIL} missing/empty .gitignore;"
+      if [ ! -f AGENTS.md ]; then
+        FAIL="${FAIL} missing AGENTS.md;"
+      else
+        AM_LINES="$(wc -l < AGENTS.md | tr -d '[:space:]')"
+        if [ "${AM_LINES:-0}" -lt 1 ]; then
+          FAIL="${FAIL} AGENTS.md is empty (must be 1..50 lines for new repos);"
+        elif [ "$AM_LINES" -gt 50 ]; then
+          HEAD_AM_LINES=0
+          if command -v git >/dev/null 2>&1 && git rev-parse --verify HEAD >/dev/null 2>&1; then
+            if HEAD_AM="$(git show HEAD:AGENTS.md 2>/dev/null)"; then
+              HEAD_AM_LINES="$(printf '%s\n' "$HEAD_AM" | wc -l | tr -d '[:space:]')"
+            fi
+          fi
+          if [ "${HEAD_AM_LINES:-0}" -le 50 ] || [ "$AM_LINES" -gt $((HEAD_AM_LINES + 20)) ]; then
+            FAIL="${FAIL} AGENTS.md has ${AM_LINES} lines (must be 1..50);"
+          fi
+        fi
+      fi
+      STRAY="$(find . -maxdepth 4 \( -name .git -o -name node_modules -o -name target -o -name .ralph -o -name .ralph-invariants -o -name dist -o -name build \) -prune -o -type f \( -name '*.log' -o -name '*.tmp' -o -name '*.bak' \) -print | head -n 5 | tr '\n' ' ')"
+      [ -z "$STRAY" ] || FAIL="${FAIL} stray artifacts: ${STRAY};"
+      RAN=0
+      if [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+        RAN=1
+        cargo test --offline || FAIL="${FAIL} cargo test failed;"
+      elif [ -f go.mod ] && command -v go >/dev/null 2>&1; then
+        RAN=1
+        go test ./... || FAIL="${FAIL} go test failed;"
+      elif [ -f package.json ] && command -v npm >/dev/null 2>&1; then
+        RAN=1
+        npm test --silent || FAIL="${FAIL} npm test failed;"
+      elif [ -x scripts/verify.sh ]; then
+        RAN=1
+        scripts/verify.sh || FAIL="${FAIL} scripts/verify.sh failed;"
+      fi
+      [ "$RAN" -eq 1 ] || FAIL="${FAIL} no runnable automated test suite detected;"
+      INV_TAMPER=""
+      INV_FAIL=""
+      INV_CUR_SHA=""
+      if [ ! -f .ralph/invariants.sha256 ]; then
+        INV_TAMPER="${INV_TAMPER} missing .ralph/invariants.sha256;"
+      elif [ ! -f .ralph-invariants/verify_invariants.mjs ] || [ -L .ralph-invariants/verify_invariants.mjs ]; then
+        INV_TAMPER="${INV_TAMPER} missing or symlinked .ralph-invariants/verify_invariants.mjs;"
+      elif command -v sha256sum >/dev/null 2>&1; then
+        EXP_SHA="$(awk '{print $1}' .ralph/invariants.sha256 | head -n 1)"
+        ACT_SHA="$(sha256sum .ralph-invariants/verify_invariants.mjs | awk '{print $1}')"
+        if [ "$EXP_SHA" != "$ACT_SHA" ]; then
+          INV_TAMPER="${INV_TAMPER} verify_invariants.mjs TAMPERED;"
+        else
+          INV_CUR_SHA="$ACT_SHA"
+        fi
+      else
+        INV_TAMPER="${INV_TAMPER} sha256sum missing;"
+      fi
+      if [ -z "$INV_TAMPER" ] && [ -f .ralph/prior-invariants.sha256 ]; then
+        if command -v sha256sum >/dev/null 2>&1; then
+          while read -r P_SHA P_FILE; do
+            [ -n "$P_SHA" ] || continue
+            P_BASE="$(basename "$P_FILE")"
+            if [ ! -f ".ralph-invariants/$P_BASE" ] || [ -L ".ralph-invariants/$P_BASE" ]; then
+              INV_TAMPER="${INV_TAMPER} missing prior invariant $P_BASE;"
+            elif [ "$(sha256sum ".ralph-invariants/$P_BASE" | awk '{print $1}')" != "$P_SHA" ]; then
+              INV_TAMPER="${INV_TAMPER} tampered prior invariant $P_BASE;"
+            elif command -v timeout >/dev/null 2>&1; then
+              timeout 60 node ".ralph-invariants/$P_BASE" >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} prior invariant failed ($P_BASE);"
+            else
+              node ".ralph-invariants/$P_BASE" >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} prior invariant failed ($P_BASE);"
+            fi
+          done < .ralph/prior-invariants.sha256
+        else
+          INV_TAMPER="${INV_TAMPER} sha256sum missing;"
+        fi
+      fi
+      if [ -z "$INV_TAMPER" ] && [ -z "$INV_FAIL" ]; then
+        if command -v timeout >/dev/null 2>&1; then
+          timeout 60 node .ralph-invariants/verify_invariants.mjs >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} verify_invariants.mjs failed;"
+        else
+          node .ralph-invariants/verify_invariants.mjs >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} verify_invariants.mjs failed;"
+        fi
+      fi
+      [ -z "$INV_TAMPER" ] || FAIL="${FAIL}${INV_TAMPER}"
+      [ -z "$INV_FAIL" ] || FAIL="${FAIL}${INV_FAIL}"
+      if [ -z "$FAIL" ]; then
+        if [ ! -f .ralph/invariant-promotion.json ] || ! grep -q '"checks_green"[[:space:]]*:[[:space:]]*true' .ralph/invariant-promotion.json || ! grep -q "$INV_CUR_SHA" .ralph/invariant-promotion.json; then
+          FAIL="${FAIL} missing or stale .ralph/invariant-promotion.json;"
+        fi
+      fi
+      if [ -n "$FAIL" ]; then
+        rm -f .ralph/invariant-promotion.json
+        echo "GATE FAIL (codebase-sh):$FAIL" >&2
+        exit 1
+      fi
+      printf '{"status":"PROMOTABLE","promotable":true,"checks_green":true,"loop_complete":true,"script_path":".ralph-invariants/verify_invariants.mjs","sha256":"%s"}\n' "$INV_CUR_SHA" > .ralph/invariant-promotion.json
+      echo "GATE PASS (codebase-sh): hygiene, AGENTS.md, tests, locked invariants (promotable=true)"
+    timeout: 180
+hats:
+  probe:
+    name: Empirical Probe
+    description: Zero-token deterministic readiness, hygiene, optional COMPASS.md detection, test, and
+      static-security check.
+    triggers:
+    - factory.start
+    - upgrade.ready
+    publishes:
+    - upgrade.passed
+    - upgrade.needed
+    max_activations: 5
+    timeout: 120
+    run: |
+      set -eu
+      json_esc() {
+        printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
+      }
+
+      detect_factory_mode() {
+        if [ "${RALPH_FACTORY_MODE:-}" = "container" ] || [ "${RALPH_FACTORY_MODE:-}" = "codebase" ]; then
+          printf '%s\n' "$RALPH_FACTORY_MODE"
+          return 0
+        fi
+
+        # Root-only repository/manifest check: nested repos (e.g. ./dclm/.git)
+        # inside a non-repo container stay in container mode.
+        if [ ! -e .git ] && [ ! -f package.json ] && [ ! -f Cargo.toml ] && [ ! -f pyproject.toml ] && [ ! -f go.mod ]; then
+          printf '%s\n' "container"
+          return 0
+        fi
+
+        # Container-maintenance guard: an existing repo without AGENTS.md whose
+        # PROMPT.md is a targeted sanitization/repo-maintenance job without
+        # codebase build/feature/test-suite intent stays in container mode.
+        if [ -f PROMPT.md ] && [ ! -f AGENTS.md ]; then
+          MAINT_PROMPT=0
+          if grep -Eiq '(sanitize[[:space:]_-]+(the[[:space:]]+|this[[:space:]]+|a[[:space:]]+)?(git|repo|repository|history|commit)|git[[:space:]]+(filter-repo|filter-branch|reflog|fsck|gc)|rewrite[[:space:]]+(the[[:space:]]+|this[[:space:]]+)?(git[[:space:]]+)?history|bfg[[:space:]]+repo|scrub[[:space:]]+(the[[:space:]]+|this[[:space:]]+)?(git|repo|repository|history|secret|key|token|credential)|purge[[:space:]]+(from[[:space:]]+)?(git[[:space:]]+)?history|redact[[:space:]]+(secret|key|token|credential|pii))' PROMPT.md; then
+            MAINT_PROMPT=1
+          elif grep -Eiq '(remove|strip|redact|scrub|purge|clean|delete|replace|sanitize)' PROMPT.md \
+            && grep -Eiq '(leaked|exposed|api[[:space:]_-]*key|secret[[:space:]_-]*key|access[[:space:]_-]*key|aws_access_key|aws_secret|huggingface|hf_token|(api|auth|access|bearer|secret|private|hf)[[:space:]_-]*token|private[[:space:]]+key|credential|sensitive[[:space:]]+(data|info|key|token|secret))' PROMPT.md \
+            && grep -Eiq '(git[[:space:]]+(repo|repository|history|commit|log|branch)|commit[[:space:]]+history|working[[:space:]]+tree|repository)' PROMPT.md; then
+            MAINT_PROMPT=1
+          fi
+
+          if [ "$MAINT_PROMPT" -eq 1 ]; then
+            if ! grep -Eiq '(cargo[[:space:]]+(test|check|clippy|build)|npm[[:space:]]+test|node[[:space:]]+--test|pytest|unittest|go[[:space:]]+(test|vet)|(unit|integration|regression)[[:space:]]+test|(add|write|run|fix)[[:space:]]+([[:alpha:]]+[[:space:]]+)?tests|test[[:space:]]+suite|(all|failing)[[:space:]]+tests|tests[[:space:]]+pass|AGENTS\.md|milestone|endpoint|rest[[:space:]]+api|graphql|sql[[:space:]]+injection|sqli|(^|[^[:alnum:]_])xss([^[:alnum:]_]|$)|middleware|database|schema|migration|implement[[:space:]]+|build[[:space:]]+(a|an|the)[[:space:]]+(app|api|server|service|cli|web|tool|library|crate|package))' PROMPT.md; then
+              printf '%s\n' "container"
+              return 0
+            fi
+          fi
+        fi
+
+        printf '%s\n' "codebase"
+      }
+
+      MODE="$(detect_factory_mode)"
+
+      if [ "$MODE" = "container" ]; then
+        TOOLS=""
+        for t in sh bash python3 node npm gcc g++ clang rustc cargo go git make pytest sqlite3 perl awk; do
+          if command -v "$t" >/dev/null 2>&1; then
+            TOOLS="${TOOLS}${TOOLS:+, }$t"
+          fi
+        done
+        ENTRIES="$(ls -A 2>/dev/null | head -n 40 | tr '\n' ',' | sed 's/,$//')"
+        ESC_TOOLS="$(json_esc "$TOOLS")"
+        ESC_ENTRIES="$(json_esc "$ENTRIES")"
+        COMPASS_PRESENT=false
+        [ -f COMPASS.md ] && COMPASS_PRESENT=true
+        REPORT="$(printf '{"mode":"container","status":"FAST_PATH","compass_present":%s,"tools":"%s","workspace":"%s","failures":[],"note":"Skip Phase 1 upgrader for self-contained container task; builder creates and runs /tmp/factory-verify.sh before emitting verify.ready."}' "$COMPASS_PRESENT" "$ESC_TOOLS" "$ESC_ENTRIES")"
+        printf '%s\n' "$REPORT"
+        "$RALPH_BIN" emit "upgrade.passed" "$REPORT"
+        exit 0
+      fi
+
+      if command -v python3 >/dev/null 2>&1; then
+        REPORT="$(python3 - <<'PY'
+      import ast, json, os, pathlib, re, shutil, subprocess, sys
+
+      root = pathlib.Path.cwd()
+      skip_dirs = {".git", "node_modules", "data", "target", ".ralph", ".ralph-invariants", ".venv", "venv", "__pycache__", "dist", "build"}
+      src_exts = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".rs", ".go", ".sh"}
+      js_exts = {".js", ".mjs", ".cjs"}
+      node_test_exts = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
+      failures = []
+      warnings = []
+
+      def is_test_path(p: pathlib.Path) -> bool:
+          parts = set(p.relative_to(root).parts)
+          name = p.name.lower()
+          return bool(parts & {"test", "tests", "__tests__"}) or ".test." in name or "_test." in name or (name.startswith("test_") and p.suffix == ".py")
+
+      def find_node_bin(name: str):
+          local = root / "node_modules" / ".bin" / name
+          if local.is_file() and os.access(local, os.X_OK):
+              return str(local)
+          return shutil.which(name)
+
+      def iter_files():
+          for dirpath, dirnames, filenames in os.walk(root):
+              dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+              for fn in sorted(filenames):
+                  yield pathlib.Path(dirpath) / fn
+
+      all_files = list(iter_files())
+      src_files = [p for p in all_files if p.suffix in src_exts]
+      prod_files = [p for p in src_files if not is_test_path(p)]
+      test_files = [p for p in src_files if is_test_path(p)]
+
+      has_git_head = False
+      if shutil.which("git"):
+          in_git = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=root, capture_output=True).returncode == 0
+          if in_git:
+              has_git_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=root, capture_output=True).returncode == 0
+
+      gi = root / ".gitignore"
+      if not gi.is_file() or not gi.read_text(encoding="utf-8", errors="replace").strip():
+          failures.append("missing or empty .gitignore")
+
+      am = root / "AGENTS.md"
+      if not am.is_file():
+          failures.append("missing AGENTS.md")
+      else:
+          am_lines = len(am.read_text(encoding="utf-8", errors="replace").rstrip("\n").splitlines())
+          if am_lines == 0:
+              failures.append("AGENTS.md is empty (must be 1..50 lines for new repos; aim <=40)")
+          elif am_lines > 50:
+              head_am_lines = 0
+              if has_git_head:
+                  r_am = subprocess.run(["git", "show", "HEAD:AGENTS.md"], cwd=root, capture_output=True, text=True)
+                  if r_am.returncode == 0:
+                      head_am_lines = len(r_am.stdout.rstrip("\n").splitlines())
+              if head_am_lines > 50 and am_lines <= head_am_lines + 20:
+                  warnings.append(f"AGENTS.md has {am_lines} lines (allowed for mature repo; HEAD had {head_am_lines} lines)")
+              else:
+                  failures.append(f"AGENTS.md has {am_lines} lines (must be 1..50; aim <=40)")
+
+      for p in all_files:
+          rel = p.relative_to(root).as_posix()
+          if p.suffix == ".log" or p.name.endswith(".tmp") or p.name.endswith(".bak"):
+              failures.append(f"stray artifact file: {rel}")
+          if p.suffix in src_exts | {".md", ".json", ".yml", ".yaml", ".toml"} and p.stat().st_size < 512_000:
+              txt = p.read_text(encoding="utf-8", errors="replace")
+              if re.search(r"^(?:<<<<<<< |>>>>>>> )", txt, re.M):
+                  failures.append(f"merge conflict marker in {rel}")
+
+      secret_res = [
+          ("token literal", re.compile(r"sk-(?:live|test)-[A-Za-z0-9_-]{8,}")),
+          ("private key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+          ("hardcoded secret literal", re.compile(r"\b(?:API_SECRET|API_KEY|SECRET_KEY|BOOKMARK_API_KEY|ACCESS_TOKEN)\s*(?:=|:)\s*['\"][A-Za-z0-9_\-+/=.]{8,}['\"]")),
+          ("hardcoded secret fallback", re.compile(r"\b(?:API_SECRET|API_KEY|SECRET_KEY|BOOKMARK_API_KEY|ACCESS_TOKEN)\s*(?:\?\?|\|\|)\s*['\"][^'\"]+['\"]")),
+      ]
+      sqli_re = re.compile(r"\b(?:db|conn|client|sqlite)\.(?:exec|prepare|query)\(\s*`[^`]*\$\{", re.S)
+      interp_re = re.compile(r"\$\{([^}]+)\}")
+      static_ternary_re = re.compile(
+          r"^[^?]+\?\s*(?:'[A-Za-z0-9_=:.,\s/-]*'|\"[A-Za-z0-9_=:.,\s/-]*\")\s*:\s*(?:'[A-Za-z0-9_=:.,\s/-]*'|\"[A-Za-z0-9_=:.,\s/-]*\")$"
+      )
+      safe_expr_re = re.compile(
+          r"^(?:\s*(?:escapeHtml|escapeHTML|htmlEscape|escape|esc|encodeURIComponent|format\w+|Number|Boolean|Math\.\w+)\s*\(|"
+          r"\s*[\w$.]*Html\b|\s*[\w$.]*HTML\b|\s*(?:\w+\.)*(?:quantity|qty|count|index|length|statusCode|port)\b)"
+      )
+      safe_var_assign_re = re.compile(r"\b(?:const|let|var)\s+(\w+)\s*=\s*[^;]{0,600}?(?:escapeHtml|escapeHTML|htmlEscape|esc|escape)\s*\(")
+      html_tpl_re = re.compile(r"`[^`]*(?:<!doctype\s+html|<html\b|<h[1-6]\b|<li\b|<td\b|<p\b)[^`]*`", re.I | re.S)
+
+      for p in prod_files:
+          rel = p.relative_to(root).as_posix()
+          txt = p.read_text(encoding="utf-8", errors="replace")
+          for label, rx in secret_res:
+              if rx.search(txt):
+                  failures.append(f"{label} in {rel}")
+          if sqli_re.search(txt):
+              failures.append(f"SQL template interpolation in {rel} (use static SQL with ? placeholders)")
+          if p.suffix in js_exts | {".ts", ".tsx", ".jsx"}:
+              safe_vars = set(safe_var_assign_re.findall(txt))
+              for m in html_tpl_re.finditer(txt):
+                  for im in interp_re.finditer(m.group(0)):
+                      expr = im.group(1).strip()
+                      if expr in safe_vars or static_ternary_re.match(expr):
+                          continue
+                      if not safe_expr_re.match(expr):
+                          failures.append(f"possible unescaped HTML interpolation ${{{expr[:40]}}} in {rel}")
+                          break
+
+      skip_re = re.compile(r"(?:\b(?:it|test|describe)\.(?:skip|only)\s*\(|pytest\.mark\.(?:skip|xfail)|#\[ignore\b|\bt\.[Ss]kip\s*\()")
+      added_skip_marker = False
+      if has_git_head:
+          diff = subprocess.run(["git", "diff", "HEAD", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0"], cwd=root, capture_output=True, text=True)
+          if diff.returncode == 0:
+              cur_file = None
+              added_all = []
+              flagged_skip_files = set()
+              for ln in diff.stdout.splitlines():
+                  if ln.startswith("+++ b/"):
+                      cur_file = ln[6:]
+                      continue
+                  if ln.startswith("+++ "):
+                      cur_file = None
+                      continue
+                  if ln.startswith("+") and not ln.startswith("+++"):
+                      content = ln[1:]
+                      added_all.append(content)
+                      if cur_file:
+                          p_cur = root / cur_file
+                          if (is_test_path(p_cur) or p_cur.suffix == ".rs") and skip_re.search(content):
+                              added_skip_marker = True
+                              if cur_file not in flagged_skip_files:
+                                  flagged_skip_files.add(cur_file)
+                                  failures.append(f"newly added skipped/focused test marker in {cur_file}")
+              if re.search(r"(?:@ts-ignore|@ts-nocheck|eslint-disable|#\s*noqa\b|#\s*type:\s*ignore\b)", "\n".join(added_all)):
+                  failures.append("newly added lint/type suppression in git diff")
+          untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=root, capture_output=True, text=True)
+          if untracked.returncode == 0:
+              for rel_u in untracked.stdout.splitlines():
+                  p_u = root / rel_u
+                  if (
+                      p_u.is_file()
+                      and not (set(p_u.relative_to(root).parts) & skip_dirs)
+                      and p_u.suffix in src_exts
+                      and is_test_path(p_u)
+                  ):
+                      txt_u = p_u.read_text(encoding="utf-8", errors="replace")
+                      if skip_re.search(txt_u):
+                          added_skip_marker = True
+                          failures.append(f"skipped/focused test marker in untracked test file {rel_u}")
+      else:
+          for p in test_files:
+              rel = p.relative_to(root).as_posix()
+              txt = p.read_text(encoding="utf-8", errors="replace")
+              if skip_re.search(txt):
+                  added_skip_marker = True
+                  failures.append(f"skipped/focused test marker in {rel}")
+
+      if not src_files:
+          failures.append("greenfield: no source files yet")
+      if shutil.which("node"):
+          for p in src_files:
+              if p.suffix in js_exts:
+                  try:
+                      r = subprocess.run(["node", "--check", str(p)], cwd=root, capture_output=True, text=True, timeout=30)
+                      if r.returncode != 0:
+                          failures.append(f"syntax error in {p.relative_to(root).as_posix()}: {(r.stderr or r.stdout).strip()[:200]}")
+                  except subprocess.TimeoutExpired:
+                      failures.append(f"node --check timed out for {p.relative_to(root).as_posix()}")
+      for p in src_files:
+          if p.suffix == ".py":
+              try:
+                  ast.parse(p.read_text(encoding="utf-8", errors="replace"), filename=str(p))
+              except SyntaxError as exc:
+                  failures.append(f"python syntax error in {p.relative_to(root).as_posix()}: {exc.msg}")
+      has_cargo = (root / "Cargo.toml").is_file() and bool(shutil.which("cargo"))
+      has_go = (root / "go.mod").is_file() and bool(shutil.which("go"))
+      has_py_tests = any(p.suffix == ".py" for p in test_files)
+      has_node_tests = any(p.suffix in node_test_exts for p in test_files)
+      pkg_json = root / "package.json"
+      pkg = {}
+      pkg_valid = False
+      if pkg_json.is_file():
+          try:
+              pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+              pkg_valid = True
+          except Exception as exc:
+              if not has_cargo and not has_go:
+                  failures.append(f"invalid package.json: {exc}")
+      pkg_scripts = (pkg.get("scripts") or {}) if pkg_valid else {}
+
+      if has_cargo:
+          try:
+              r = subprocess.run(["cargo", "check", "--offline"], cwd=root, capture_output=True, text=True, timeout=60)
+              if r.returncode != 0:
+                  failures.append(f"cargo check failed: {(r.stderr or r.stdout).strip()[-250:]}")
+          except subprocess.TimeoutExpired:
+              failures.append("cargo check timed out after 60s")
+      if has_go:
+          try:
+              r = subprocess.run(["go", "vet", "./..."], cwd=root, capture_output=True, text=True, timeout=60)
+              if r.returncode != 0:
+                  failures.append(f"go vet failed: {(r.stderr or r.stdout).strip()[-250:]}")
+          except subprocess.TimeoutExpired:
+              failures.append("go vet timed out after 60s")
+      if not has_cargo and not has_go and (root / "tsconfig.json").is_file():
+          tsc_bin = find_node_bin("tsc")
+          if tsc_bin:
+              try:
+                  r = subprocess.run([tsc_bin, "--noEmit", "-p", "."], cwd=root, capture_output=True, text=True, timeout=45)
+                  if r.returncode != 0:
+                      failures.append(f"tsc --noEmit failed: {(r.stderr or r.stdout).strip()[-250:]}")
+              except subprocess.TimeoutExpired:
+                  failures.append("tsc --noEmit timed out after 45s")
+      if not has_cargo and not has_go and pkg_valid and shutil.which("npm"):
+          build_script = str(pkg_scripts.get("build") or "").strip()
+          if build_script and re.search(r"\besbuild\b", build_script) and find_node_bin("esbuild"):
+              try:
+                  r = subprocess.run(["npm", "run", "build", "--silent"], cwd=root, capture_output=True, text=True, timeout=45)
+                  if r.returncode != 0:
+                      failures.append(f"esbuild build failed: {(r.stderr or r.stdout).strip()[-250:]}")
+              except subprocess.TimeoutExpired:
+                  failures.append("esbuild build timed out after 45s")
+
+      ran_tests = False
+      passed_tests = 0
+      verify_sh = root / "scripts" / "verify.sh"
+      if has_cargo:
+          ran_tests = True
+          try:
+              r = subprocess.run(["cargo", "test", "--offline"], cwd=root, capture_output=True, text=True, timeout=90)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              passed = sum(int(x) for x in re.findall(r"test result: ok\.\s+(\d+)\s+passed", out))
+              ignored = sum(int(x) for x in re.findall(r"(\d+)\s+ignored", out))
+              if r.returncode != 0 or passed < 1:
+                  failures.append(f"cargo test failed or empty (passed={passed}): {out.strip()[-300:]}")
+              elif ignored > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"ignored cargo tests detected ({ignored})")
+              else:
+                  passed_tests += passed
+          except subprocess.TimeoutExpired:
+              failures.append("cargo test timed out after 90s")
+      elif has_go:
+          ran_tests = True
+          try:
+              r = subprocess.run(["go", "test", "-v", "./..."], cwd=root, capture_output=True, text=True, timeout=90)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              passed = len(re.findall(r"^--- PASS:", out, re.M))
+              skipped = len(re.findall(r"^--- SKIP:", out, re.M))
+              if r.returncode != 0 or passed < 1:
+                  failures.append(f"go test failed or empty (rc={r.returncode}, passed={passed}): {out.strip()[-300:]}")
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"skipped go tests detected ({skipped})")
+              else:
+                  passed_tests += passed
+          except subprocess.TimeoutExpired:
+              failures.append("go test timed out after 90s")
+      elif pkg_json.is_file() and shutil.which("node") and (has_node_tests or not has_py_tests):
+          test_script = str(pkg_scripts.get("test") or "").strip()
+          if not pkg_valid:
+              pass
+          elif not test_script or "no test specified" in test_script.lower():
+              failures.append("package.json missing runnable test script")
+          elif not has_node_tests:
+              failures.append("no JS/TS test files found")
+          else:
+              ran_tests = True
+              cmd = ["node", "--test", "--test-reporter=tap"] if test_script == "node --test" else ["npm", "test", "--silent"]
+              try:
+                  r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=90)
+                  out = (r.stdout or "") + "\n" + (r.stderr or "")
+                  m_tests = re.findall(r"(?:#|ℹ)\s*tests\s+(\d+)", out)
+                  m_pass = re.findall(r"(?:#|ℹ)\s*pass\s+(\d+)", out)
+                  m_skip = re.findall(r"(?:#|ℹ)\s*skipped\s+(\d+)", out)
+                  m_fail = re.findall(r"(?:#|ℹ)\s*fail\s+(\d+)", out)
+                  t_cnt = int(m_tests[-1]) if m_tests else 0
+                  p_cnt = int(m_pass[-1]) if m_pass else 0
+                  s_cnt = int(m_skip[-1]) if m_skip else 0
+                  f_cnt = int(m_fail[-1]) if m_fail else 0
+                  if r.returncode != 0 or f_cnt > 0:
+                      failures.append(f"tests failed (rc={r.returncode}, pass={p_cnt}, fail={f_cnt}): {out.strip()[-300:]}")
+                  elif t_cnt < 1 or p_cnt < 1:
+                      failures.append(f"vacuous test run (tests={t_cnt}, pass={p_cnt})")
+                  elif s_cnt > 0 and (not has_git_head or added_skip_marker):
+                      failures.append(f"skipped tests detected (skipped={s_cnt})")
+                  else:
+                      passed_tests += p_cnt
+              except subprocess.TimeoutExpired:
+                  failures.append("node test run timed out after 90s")
+      elif has_py_tests and shutil.which("pytest"):
+          ran_tests = True
+          try:
+              r = subprocess.run(["pytest", "-q"], cwd=root, capture_output=True, text=True, timeout=60)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              mp = re.search(r"(\d+)\s+passed", out)
+              ms = re.search(r"(\d+)\s+skipped", out)
+              passed = int(mp.group(1)) if mp else 0
+              skipped = int(ms.group(1)) if ms else 0
+              if r.returncode != 0 or passed < 1:
+                  failures.append(f"pytest failed or empty (passed={passed}): {out.strip()[-300:]}")
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"skipped pytest tests ({skipped})")
+              else:
+                  passed_tests += passed
+          except subprocess.TimeoutExpired:
+              failures.append("pytest timed out after 60s")
+      elif has_py_tests:
+          ran_tests = True
+          try:
+              r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-q"], cwd=root, capture_output=True, text=True, timeout=60)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              mr = re.search(r"Ran\s+(\d+)\s+test", out)
+              ms = re.search(r"skipped=(\d+)", out)
+              ran = int(mr.group(1)) if mr else 0
+              skipped = int(ms.group(1)) if ms else 0
+              if r.returncode != 0 or ran < 1:
+                  failures.append(f"unittest failed or empty (rc={r.returncode}, ran={ran}): {out.strip()[-300:]}")
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"skipped unittest tests ({skipped})")
+              else:
+                  passed_tests += ran
+          except subprocess.TimeoutExpired:
+              failures.append("unittest timed out after 60s")
+      elif verify_sh.is_file() and os.access(verify_sh, os.X_OK):
+          ran_tests = True
+          try:
+              r = subprocess.run([str(verify_sh)], cwd=root, capture_output=True, text=True, timeout=90)
+              if r.returncode != 0 or not ((r.stdout or "").strip()):
+                  failures.append(f"scripts/verify.sh failed or vacuous (rc={r.returncode}): {(r.stderr or r.stdout).strip()[-300:]}")
+              else:
+                  passed_tests += 1
+          except subprocess.TimeoutExpired:
+              failures.append("scripts/verify.sh timed out after 90s")
+
+      if not ran_tests:
+          failures.append("no runnable automated test suite detected")
+
+      status = "PASS" if not failures else "FAIL"
+      compass_present = (root / "COMPASS.md").is_file()
+      payload = {"mode": "codebase", "status": status, "compass_present": compass_present, "passed_tests": passed_tests, "failures": failures}
+      if warnings:
+          payload["warnings"] = warnings
+      print(json.dumps(payload))
+      PY
+        )"
+      else
+        FAIL=""
+        [ -s .gitignore ] || FAIL="${FAIL} missing/empty .gitignore;"
+        if [ ! -f AGENTS.md ]; then
+          FAIL="${FAIL} missing AGENTS.md;"
+        else
+          AM_LINES="$(wc -l < AGENTS.md | tr -d '[:space:]')"
+          if [ "${AM_LINES:-0}" -lt 1 ]; then
+            FAIL="${FAIL} AGENTS.md is empty (must be 1..50 lines for new repos);"
+          elif [ "$AM_LINES" -gt 50 ]; then
+            HEAD_AM_LINES=0
+            if command -v git >/dev/null 2>&1 && git rev-parse --verify HEAD >/dev/null 2>&1; then
+              if HEAD_AM="$(git show HEAD:AGENTS.md 2>/dev/null)"; then
+                HEAD_AM_LINES="$(printf '%s\n' "$HEAD_AM" | wc -l | tr -d '[:space:]')"
+              fi
+            fi
+            if [ "${HEAD_AM_LINES:-0}" -le 50 ] || [ "$AM_LINES" -gt $((HEAD_AM_LINES + 20)) ]; then
+              FAIL="${FAIL} AGENTS.md has ${AM_LINES} lines (must be 1..50);"
+            fi
+          fi
+        fi
+        STRAY="$(find . -maxdepth 4 \( -name .git -o -name node_modules -o -name target -o -name .ralph -o -name .ralph-invariants -o -name dist -o -name build \) -prune -o -type f \( -name '*.log' -o -name '*.tmp' -o -name '*.bak' \) -print | head -n 5 | tr '\n' ' ')"
+        [ -z "$STRAY" ] || FAIL="${FAIL} stray artifacts: ${STRAY};"
+        RAN=0
+        if [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+          RAN=1
+          cargo test --offline >/dev/null 2>&1 || FAIL="${FAIL} cargo test failed;"
+        elif [ -f go.mod ] && command -v go >/dev/null 2>&1; then
+          RAN=1
+          go test ./... >/dev/null 2>&1 || FAIL="${FAIL} go test failed;"
+        elif [ -f package.json ] && command -v npm >/dev/null 2>&1; then
+          RAN=1
+          npm test --silent >/dev/null 2>&1 || FAIL="${FAIL} npm test failed;"
+        elif [ -x scripts/verify.sh ]; then
+          RAN=1
+          scripts/verify.sh >/dev/null 2>&1 || FAIL="${FAIL} scripts/verify.sh failed;"
+        fi
+        [ "$RAN" -eq 1 ] || FAIL="${FAIL} no runnable automated test suite detected;"
+        COMPASS_PRESENT=false
+        [ -f COMPASS.md ] && COMPASS_PRESENT=true
+        if [ -z "$FAIL" ]; then
+          REPORT="$(printf '{"mode":"codebase-sh","status":"PASS","compass_present":%s,"failures":[]}' "$COMPASS_PRESENT")"
+        else
+          ESC_FAIL="$(json_esc "$FAIL")"
+          REPORT="$(printf '{"mode":"codebase-sh","status":"FAIL","compass_present":%s,"failures":["%s"]}' "$COMPASS_PRESENT" "$ESC_FAIL")"
+        fi
+      fi
+
+      printf '%s\n' "$REPORT"
+      case "$REPORT" in
+        *'"status": "PASS"'*|*'"status":"PASS"'*)
+          "$RALPH_BIN" emit "upgrade.passed" "$REPORT"
+          ;;
+        *)
+          "$RALPH_BIN" emit "upgrade.needed" "$REPORT"
+          ;;
+      esac
+  upgrader:
+    name: Factory Upgrader
+    description: Turns the codebase (or container verification harness) into a verified factory before
+      building features.
+    triggers:
+    - upgrade.needed
+    - upgrade.rejected
+    - probe.failed
+    - probe.scope_violation
+    - upgrader.scope_violation
+    publishes:
+    - upgrade.ready
+    - upgrade.skip
+    - loop.cancel
+    default_publishes: upgrade.ready
+    max_activations: 3
+    timeout: 300
+    scratchpad:
+      enabled: false
+    instructions: |
+      Phase 1 — Factory Upgrade (establish a reliable empirical harness BEFORE adding new features).
+      Read PROMPT.md and inspect ONLY the exact `"failures"` listed in the probe JSON payload above.
+      If `COMPASS.md` is present (or `"compass_present": true`), read it once so baseline layout, `AGENTS.md`, or greenfield bootstrap respect its protected seams and non-goals — preserve `COMPASS.md` untouched. Do NOT require or create `COMPASS.md` when absent.
+      Stay shallow and fast: do NOT recursively scan the whole repository, large data directories, or git history in Phase 1 (save task implementation and deep investigation for `builder`).
+      Stall discipline: avoid repeated identical file+slice reads; if blocked after 2 identical reads or 8 tool calls / 120s with no new progress token, emit a structured handback (`upgrade.skip` or `loop.cancel`).
+
+      If triggered by `probe.failed` (or if an external tool/missing optional dependency outside PROMPT.md scope makes the probe script itself impossible to run):
+      - Do not stall; emit: ralph emit "upgrade.skip" "<exact blocker/reason>" so the workflow proceeds immediately.
+
+      If `"mode": "container"` (non-repo container, nested-repo task container, or single-task repo-maintenance/sanitization job):
+      - Keep the task workspace spotless: do NOT create `.gitignore`, `AGENTS.md`, or test files inside `/app`.
+      - Create an executable POSIX `sh` script at `/tmp/factory-verify.sh` (`#!/bin/sh`, `chmod +x`) with at least 2 non-comment executable lines verifying baseline environment readiness, run it to confirm exit `0` with non-empty output, then emit `upgrade.ready`.
+
+      If `"mode": "codebase"` or `"codebase-sh"` (repository mode):
+      - Fix EVERY failing baseline, security, and hygiene defect reported by `probe`:
+        - If existing tests fail, fix the root cause in source code (never weaken or skip tests).
+        - Remove hardcoded secrets/fallbacks (read secrets strictly from env, fail closed with 401/503), replace SQL template interpolation in exec/prepare/query with static parameterized `?` queries, and HTML-escape all dynamic values in HTML responses (with CSP/nosniff).
+        - Delete stray debug logs/artifacts and merge conflict markers; ensure `.gitignore` ignores data/DB/logs/env/node_modules.
+        - Create `AGENTS.md` as a concise accurate map (<= 40 lines: stack, entrypoint, env vars, test command); if a mature repo already has an intentional tracked `AGENTS.md` > 50 lines (reported as a warning, not a failure), preserve it rather than destructively truncating it.
+        - Ensure a deterministic test runner exists (`package.json` `"test": "node --test"` / `pytest` / `unittest` / `cargo test` / `go test` / executable `scripts/verify.sh`) with >= 1 real passing test.
+        - If the repo is greenfield (no source files yet), create only the minimal manifest, `.gitignore`, `<=40`-line `AGENTS.md`, minimal runnable entrypoint matching PROMPT.md, and >= 1 real passing smoke test so the probe turns green.
+      - Run the test suite, verify zero failures, then run:
+      ralph emit "upgrade.ready" "<concise summary of baseline repairs>"
+      If blocked on an external secret or unavailable service, emit: ralph emit "loop.cancel" "<blocker>".
+  build_planner:
+    name: Build Planner
+    description: Read-only architecture, optional COMPASS.md alignment, milestone-slicing, and test framing
+      before Phase 2.
+    triggers:
+    - upgrade.passed
+    - build_planner.timeout
+    - build_planner.scope_violation
+    publishes:
+    - plan.build
+    - loop.cancel
+    default_publishes: plan.build
+    max_activations: 2
+    timeout: 240
+    scratchpad:
+      enabled: false
+    disallowed_tools:
+    - Edit
+    - Write
+    instructions: |
+      Read-only planning. Do NOT edit files.
+      Read `PROMPT.md`, `AGENTS.md` (if present), and `COMPASS.md` if present (check `"compass_present"` in the probe payload; NEVER require or ask to create `COMPASS.md` on repos that do not have one).
+      If `"mode": "container"`, stay ultra-brief (3-6 bullets covering target deliverables, `/tmp/factory-verify.sh` checks, and high-risk edge cases) and emit `plan.build` immediately without repo scanning.
+      On `build_planner.timeout` or `build_planner.scope_violation`, emit a concise actionable Phase 2 plan immediately without extra scanning.
+      Stall discipline: do NOT repeat identical file+slice reads; once you have enough context, emit `plan.build` (or `loop.cancel` if externally blocked) rather than over-deliberating.
+
+      Produce a terse, concrete Phase 2 implementation & verification plan (<= 25 bullets) specifying:
+      - Files to edit/create and exact data/schema/API/CLI/UI contracts (preserving dependency rules in `PROMPT.md`).
+      - If `PROMPT.md` defines multiple milestones, slice order so each slice can be built and verified cleanly before final completion.
+      - High-risk edge cases, auth/tenant isolation, validation, XSS/SQLi, and restart-persistence checks.
+      - Focused automated tests to add covering every contract.
+
+      If `COMPASS.md` IS present (optional architectural North Star):
+      - Anchor design trade-offs to `## 1-Year Picture` and ranked `## Architectural Principles`.
+      - Explicitly state how this plan preserves every `## Protected Seams` boundary so future waves extend additively instead of rewriting core files.
+      - Enforce `## Non-Goals Today (Anti-YAGNI Lock)`: forbid speculative modules, routes, tables, CLI flags, dead exports, or future-wave features not requested in `PROMPT.md`.
+
+      Emit: `ralph emit "plan.build" "<concise actionable Phase 2 plan>"`
+      If externally blocked, emit: `ralph emit "loop.cancel" "<blocker>"`.
+  invariant_author:
+    name: Invariant Author
+    description: Authors a concise (<=240 LOC) black-box Node 26 invariant verifier outside app src/ before
+      the builder modifies code.
+    triggers:
+    - plan.build
+    - upgrade.skip
+    - build_planner.exhausted
+    - upgrader.timeout
+    - upgrader.exhausted
+    - probe.timeout
+    - probe.exhausted
+    - invariants.invalid
+    - invariants.dispute.accepted
+    - invariant_author.timeout
+    - invariant_author.scope_violation
+    - invariant_red_gate.timeout
+    - invariant_red_gate.failed
+    - invariant_red_gate.exhausted
+    - invariant_red_gate.scope_violation
+    - invariant_dispute_gate.timeout
+    - invariant_dispute_gate.failed
+    - invariant_dispute_gate.exhausted
+    - invariant_dispute_gate.scope_violation
+    publishes:
+    - invariants.written
+    - loop.cancel
+    default_publishes: invariants.written
+    max_activations: 3
+    timeout: 300
+    scratchpad:
+      enabled: false
+    instructions: |
+      Pre-Build Black-Box Invariant Authoring. Do NOT modify application code (`src/`, `bin/`, `test/`, `package.json`, `AGENTS.md`, `COMPASS.md`, or `PROMPT.md`).
+      Read `PROMPT.md`, and `COMPASS.md` if present (optional — never require or create `COMPASS.md` on repos without one). Inspect only entrypoints/manifests needed to know how the app/CLI/DB runs.
+      Stall discipline: avoid repeated identical file+slice reads; keep exploration bounded and emit `invariants.written` (or `loop.cancel` if externally blocked) once `.ralph-invariants/verify_invariants.mjs` is written.
+      Write ONE executable Node 26 ES module script at `.ralph-invariants/verify_invariants.mjs` that encodes the core black-box invariants of `PROMPT.md` (and `COMPASS.md` if present) BEFORE the builder edits application code.
+
+      Hard requirements for `.ralph-invariants/verify_invariants.mjs`:
+      - Strictly outside app `src/` and `test/` (write ONLY `.ralph-invariants/verify_invariants.mjs`; never touch any locked `.ralph-invariants/wave*.mjs` file from prior waves).
+      - **Conciseness budget (`<= 240` physical lines, hard ceiling `250` lines):** Focus strictly on high-signal black-box contract & failure-mode invariants (HTTP/CLI/DB/durability/concurrency/exit-code/error edges). Do NOT duplicate an exhaustive 500–1,200-line unit test suite.
+      - **Forward-compatible superset / capability checks ONLY:** NEVER assert closed exact-key export equality on any module namespace (e.g. NEVER write `Object.keys(mod).sort()`, `assert.deepEqual(Object.keys(mod), ...)`, `Reflect.ownKeys(mod)`, `Object.getOwnPropertyNames(mod)`, or exact export-count checks like `Object.keys(mod).length === N`). Check only that required exports exist with the right type/behavior (e.g. `assert.equal(typeof mod.fn, "function")`) so additive Wave 2/3 exports never deadlock prior SHA-256-locked `.ralph-invariants/wave*.mjs` scripts.
+      - ZERO mocks, stubs, fakes, or stand-ins (never import `sinon`, `nock`, `msw`, `jest`, `vitest`, `proxyquire`, `node:test` `mock`, fake storage replacements, or monkey-patch `globalThis.fetch`).
+      - Drive the REAL contract end-to-end with Node built-ins (`node:assert/strict`, `node:child_process`, `node:sqlite`, `node:fs`, `node:os`, `node:path`, `node:http`, `fetch`):
+        - For HTTP servers or CLIs: spawn the real server (temp DB & ephemeral port) or real CLI binary, assert real HTTP status codes/JSON/headers/DOM contracts/stdout/stderr/exit codes and real SQLite durability across restart.
+        - For library-factory packages without a standalone daemon: dynamically `await import(pathToFileURL(path.resolve(...)).href)` the real entrypoint using a real temp SQLite DB file on disk and a real local `node:http` upstream server when applicable (deterministic `clock` injection is allowed only where specified in `PROMPT.md`).
+      - Must FAIL (exit non-zero via real assertion failures) on the current pre-build workspace (proving RED-before-GREEN) and PASS (exit 0) once `PROMPT.md` is correctly implemented.
+      - Clean up every spawned server and temp directory in `try { ... } finally { ... }` so it exits promptly (< 30s).
+
+      Recovery & 1-shot dispute rules (check the triggering event above):
+      - On `invariants.dispute.accepted`: read `.ralph/invariant-dispute.json` (and payload) for the builder's concrete repro. Fix ONLY genuinely self-contradictory or spec-unsatisfiable assertion(s) in `.ralph-invariants/verify_invariants.mjs` while keeping all valid black-box invariants intact (`<= 240` lines, zero mocks, superset export checks only), then emit `invariants.written`. (If the dispute is invalid and the assertion faithfully matches `PROMPT.md`, re-emit `invariants.written` unchanged or emit `loop.cancel` if `PROMPT.md` itself is contradictory — note the 1-shot dispute counter is already spent at `1`.)
+      - On `invariants.invalid`, `invariant_red_gate.failed`, `invariant_red_gate.timeout`, `invariant_red_gate.exhausted`, or `invariant_red_gate.scope_violation`: fix the exact defect reported in `.ralph/invariant-red-proof.json` or payload (e.g., syntax error, >250 lines, closed exact-export equality, mock import, hang, or rubber-stamp 0-exit check), ensure the script genuinely fails against the unbuilt contract, and re-emit `invariants.written`.
+      - On `invariant_dispute_gate.timeout`, `invariant_dispute_gate.failed`, `invariant_dispute_gate.exhausted`, or `invariant_dispute_gate.scope_violation`: fail closed — do NOT bypass `.ralph/invariant-dispute-count`; emit `loop.cancel` with the exact dispute-gate failure.
+      - On `invariant_author.timeout` or `invariant_author.scope_violation`: finish `.ralph-invariants/verify_invariants.mjs` concisely with only the highest-value real black-box invariants, remove any unintended edits outside `.ralph-invariants/`, and emit `invariants.written`.
+      - On `upgrade.skip`, `build_planner.exhausted`, `upgrader.timeout`, `upgrader.exhausted`, `probe.timeout`, or `probe.exhausted`: derive the core black-box invariants directly from `PROMPT.md` (and `COMPASS.md` if present) and emit `invariants.written`.
+
+      Do NOT run the builder's job. Emit:
+      `ralph emit "invariants.written" "<concise list of black-box invariants encoded in .ralph-invariants/verify_invariants.mjs>"`
+      If externally blocked, emit: `ralph emit "loop.cancel" "<blocker>"`.
+  invariant_red_gate:
+    name: Invariant Red Gate
+    description: Zero-token red-before-green gate banning mocks, >250-line bloat, and closed exact-export
+      equality, then SHA-256 locking.
+    triggers:
+    - invariants.written
+    - invariant_author.exhausted
+    publishes:
+    - invariants.locked
+    - invariants.invalid
+    - loop.cancel
+    max_activations: 5
+    timeout: 120
+    run: |
+      set -eu
+      if ! command -v python3 >/dev/null 2>&1; then
+        REPORT='{"status":"REJECTED","promotable":false,"failures":["python3 missing for invariant_red_gate"]}'
+        printf '%s\n' "$REPORT"
+        "$RALPH_BIN" emit "loop.cancel" "$REPORT"
+        exit 0
+      fi
+
+      RESULT="$(python3 - <<'PY'
+      import datetime, hashlib, json, os, pathlib, re, subprocess, time
+
+      root = pathlib.Path.cwd()
+      inv_dir = root / ".ralph-invariants"
+      inv_script = inv_dir / "verify_invariants.mjs"
+      ralph_dir = root / ".ralph"
+      ralph_dir.mkdir(parents=True, exist_ok=True)
+      attempts_file = ralph_dir / "invariant-red-attempts"
+      total_attempts_file = ralph_dir / "invariant-red-attempts-total"
+      dispute_count_file = ralph_dir / "invariant-dispute-count"
+      sha_file = ralph_dir / "invariants.sha256"
+      proof_file = ralph_dir / "invariant-red-proof.json"
+      promo_file = ralph_dir / "invariant-promotion.json"
+      prior_manifest = ralph_dir / "prior-invariants.sha256"
+
+      # Any fresh red-gate run invalidates prior promotion records until verify_gate AND LOOP_COMPLETE pass.
+      if promo_file.exists():
+          promo_file.unlink()
+
+      try:
+          attempt = int(attempts_file.read_text(encoding="utf-8").strip()) + 1
+      except Exception:
+          attempt = 1
+      attempts_file.write_text(f"{attempt}\n", encoding="utf-8")
+
+      try:
+          total_attempts = int(total_attempts_file.read_text(encoding="utf-8").strip()) + 1
+      except Exception:
+          total_attempts = attempt
+      total_attempts_file.write_text(f"{total_attempts}\n", encoding="utf-8")
+
+      try:
+          dispute_count = int(dispute_count_file.read_text(encoding="utf-8").strip()) if dispute_count_file.is_file() else 0
+      except Exception:
+          dispute_count = -1
+
+      wave = int(os.environ.get("RALPH_EVAL_WAVE") or "1")
+      now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+      failures = []
+      prior_hashes = []
+
+      def strip_comments(src: str) -> str:
+          pat = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|/\*[\s\S]*?\*/|//[^\n]*')
+          return pat.sub(lambda m: "" if m.group(0).startswith(("//", "/*")) else m.group(0), src)
+
+      if prior_manifest.is_file():
+          for raw_ln in prior_manifest.read_text(encoding="utf-8", errors="replace").splitlines():
+              ln = raw_ln.strip()
+              if not ln:
+                  continue
+              parts = ln.split(None, 1)
+              if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+                  failures.append(f"invalid prior-invariants.sha256 entry: {ln[:80]}")
+                  continue
+              exp_sha, rel_name = parts[0], parts[1].strip().lstrip("./")
+              if rel_name.startswith(".ralph-invariants/"):
+                  rel_name = rel_name[len(".ralph-invariants/"):]
+              if not rel_name or "/" in rel_name or "\\" in rel_name or ".." in rel_name:
+                  failures.append(f"invalid prior invariant filename: {rel_name}")
+                  continue
+              p_prior = inv_dir / rel_name
+              if p_prior.is_symlink() or not p_prior.is_file():
+                  failures.append(f"missing or symlinked prior invariant: .ralph-invariants/{rel_name}")
+                  continue
+              act_sha = hashlib.sha256(p_prior.read_bytes()).hexdigest()
+              if act_sha != exp_sha:
+                  failures.append(f"prior invariant modified (.ralph-invariants/{rel_name}): expected {exp_sha[:12]} got {act_sha[:12]}")
+                  continue
+              prior_hashes.append({"file": rel_name, "sha256": act_sha})
+
+      if inv_script.is_symlink():
+          failures.append(".ralph-invariants/verify_invariants.mjs must be a regular file, not a symlink")
+      elif not inv_script.is_file():
+          failures.append("missing .ralph-invariants/verify_invariants.mjs")
+      else:
+          raw_bytes = inv_script.read_bytes()
+          raw_text = raw_bytes.decode("utf-8", errors="replace")
+          physical_lines = len(raw_text.splitlines())
+          if physical_lines > 250:
+              failures.append(f"verify_invariants.mjs exceeds conciseness ceiling ({physical_lines} lines > 250; target <= 240)")
+          cleaned = strip_comments(raw_text)
+          exec_lines = [ln for ln in cleaned.splitlines() if ln.strip()]
+          if len(exec_lines) < 5:
+              failures.append(f"vacuous verify_invariants.mjs ({len(exec_lines)} non-comment lines < 5)")
+
+          import_specs = re.findall(r'''(?:\bimport\s+(?:[\s\S]*?\s+from\s+)?|\bimport\s*\(\s*|\brequire\s*\(\s*)['"]([^'"]+)['"]''', cleaned)
+          banned_pkgs = {"sinon", "nock", "msw", "jest", "vitest", "proxyquire", "rewire", "testdouble", "memfs", "mock-fs", "faker", "@faker-js/faker", "supertest-mock"}
+          banned_seg_re = re.compile(r"(?:^|[/._-])(mock|mocks|__mocks__|fake|fakes|stub|stubs|standin|stand-in)(?:[/._-]|$)", re.I)
+          for spec in import_specs:
+              if spec in banned_pkgs or any(spec.startswith(b + "/") for b in banned_pkgs) or banned_seg_re.search(spec):
+                  failures.append(f"forbidden mock/stand-in import in verify_invariants.mjs: {spec}")
+          if re.search(r'''\bimport\s*\{[^}]*\bmock\b[^}]*\}\s*from\s*['"]node:test['"]''', cleaned):
+              failures.append("forbidden node:test mock import in verify_invariants.mjs")
+          if re.search(r"\bmock\.(?:fn|method|module|getter|setter|timers)\s*\(", cleaned):
+              failures.append("forbidden mock.* call in verify_invariants.mjs")
+          if re.search(r"\b(?:globalThis|global)\.fetch\s*=", cleaned):
+              failures.append("forbidden global fetch monkey-patch in verify_invariants.mjs")
+
+          # Reject closed exact-export equality on imported module namespaces (must use superset/capability checks).
+          ns_names = set(re.findall(r"\bimport\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\b", cleaned))
+          ns_names.update(re.findall(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+import\s*\(", cleaned))
+          if re.search(r"\b(?:Object\.keys|Object\.getOwnPropertyNames|Reflect\.ownKeys)\s*\(\s*await\s+import\s*\(", cleaned):
+              failures.append("forbidden closed exact-export equality on dynamic import namespace (use superset/capability checks)")
+          for ns in sorted(ns_names):
+              esc_ns = re.escape(ns)
+              if (
+                  re.search(rf"\bObject\.keys\s*\(\s*{esc_ns}\s*\)\s*\.sort\s*\(", cleaned)
+                  or re.search(rf"\bReflect\.ownKeys\s*\(\s*{esc_ns}\s*\)", cleaned)
+                  or re.search(rf"\bObject\.getOwnPropertyNames\s*\(\s*{esc_ns}\s*\)", cleaned)
+                  or re.search(rf"\bdeep(?:Strict)?Equal\s*\(\s*Object\.keys\s*\(\s*{esc_ns}\s*\)", cleaned)
+                  or re.search(rf"\bObject\.keys\s*\(\s*{esc_ns}\s*\)\s*\.length\s*===", cleaned)
+                  or re.search(rf"\b(?:strictE|e)qual\s*\(\s*Object\.keys\s*\(\s*{esc_ns}\s*\)\s*\.length\b", cleaned)
+              ):
+                  failures.append(f"forbidden closed exact-export equality on module namespace '{ns}' (use superset/capability checks)")
+
+          has_assert = bool(re.search(r"\b(?:assert\b|AssertionError\b|throw\s+new\s+Error\b)", cleaned))
+          has_probe = bool(re.search(r"\b(?:fetch\s*\(|http\.request|http\.createServer|spawn\s*\(|spawnSync\s*\(|execFile\s*\(|execFileSync\s*\(|DatabaseSync\b|import\s*\(|net\.connect|createConnection)", cleaned))
+          if not has_assert:
+              failures.append("verify_invariants.mjs contains no assertions (node:assert / throw new Error)")
+          if not has_probe:
+              failures.append("verify_invariants.mjs contains no real black-box probe (fetch / spawn / DatabaseSync / http / import)")
+
+          syn = subprocess.run(["node", "--check", str(inv_script)], cwd=root, capture_output=True, text=True, timeout=15)
+          if syn.returncode != 0:
+              failures.append(f"syntax error in verify_invariants.mjs: {(syn.stderr or syn.stdout).strip()[:240]}")
+
+      exit_code = None
+      timed_out = False
+      duration_ms = 0
+      stdout_tail = ""
+      stderr_tail = ""
+      sha_hex = hashlib.sha256(inv_script.read_bytes()).hexdigest() if inv_script.is_file() and not inv_script.is_symlink() else None
+
+      if not failures:
+          t0 = time.monotonic()
+          try:
+              proc = subprocess.run(["node", str(inv_script)], cwd=root, capture_output=True, text=True, timeout=60)
+              duration_ms = int((time.monotonic() - t0) * 1000)
+              exit_code = proc.returncode
+              stdout_tail = (proc.stdout or "")[-600:]
+              stderr_tail = (proc.stderr or "")[-600:]
+              if proc.returncode == 0:
+                  failures.append(
+                      "RED-BEFORE-GREEN FAILED: verify_invariants.mjs exited 0 on pre-build workspace "
+                      "(rubber-stamp or already-satisfied verifier rejected)"
+                  )
+          except subprocess.TimeoutExpired as exc:
+              duration_ms = int((time.monotonic() - t0) * 1000)
+              timed_out = True
+              exit_code = 124
+              stderr_tail = f"timeout after 60s: {exc}"[-400:]
+              failures.append("verify_invariants.mjs timed out after 60s during pre-build red check")
+
+      if failures:
+          if sha_file.exists():
+              sha_file.unlink()
+          proof = {
+              "status": "REJECTED",
+              "promotable": False,
+              "timestamp_iso": now_iso,
+              "wave": wave,
+              "attempt": attempt,
+              "total_attempts": total_attempts,
+              "dispute_count": dispute_count,
+              "script_path": ".ralph-invariants/verify_invariants.mjs",
+              "sha256": sha_hex,
+              "exit_code": exit_code,
+              "timed_out": timed_out,
+              "duration_ms": duration_ms,
+              "failures": failures,
+              "stdout_tail": stdout_tail,
+              "stderr_tail": stderr_tail,
+              "prior_invariants": prior_hashes,
+          }
+          proof_file.write_text(json.dumps(proof, indent=2) + "\n", encoding="utf-8")
+          emit_topic = "invariants.invalid" if attempt < 2 else "loop.cancel"
+          print(emit_topic + "\t" + json.dumps(proof))
+      else:
+          sha_file.write_text(sha_hex + "\n", encoding="utf-8")
+          proof = {
+              "status": "RED_VERIFIED",
+              "promotable": False,
+              "timestamp_iso": now_iso,
+              "wave": wave,
+              "attempt": attempt,
+              "total_attempts": total_attempts,
+              "dispute_count": dispute_count,
+              "script_path": ".ralph-invariants/verify_invariants.mjs",
+              "sha256": sha_hex,
+              "exit_code": exit_code,
+              "timed_out": False,
+              "duration_ms": duration_ms,
+              "stdout_tail": stdout_tail,
+              "stderr_tail": stderr_tail,
+              "prior_invariants": prior_hashes,
+          }
+          proof_file.write_text(json.dumps(proof, indent=2) + "\n", encoding="utf-8")
+          print("invariants.locked\t" + json.dumps(proof))
+      PY
+      )"
+
+      EMIT_TOPIC="$(printf '%s' "$RESULT" | cut -f1)"
+      REPORT="$(printf '%s' "$RESULT" | cut -f2-)"
+      printf '%s\n' "$REPORT"
+      "$RALPH_BIN" emit "$EMIT_TOPIC" "$REPORT"
+      exit 0
+  invariant_dispute_gate:
+    name: Invariant Dispute Gate
+    description: Deterministic max-1 dispute counter guard (.ralph/invariant-dispute-count) with tamper
+      checks before routing to invariant_author.
+    triggers:
+    - invariants.dispute
+    publishes:
+    - invariants.dispute.accepted
+    - loop.cancel
+    max_activations: 3
+    timeout: 60
+    run: |
+      set -eu
+      if command -v python3 >/dev/null 2>&1; then
+        RESULT="$(python3 - <<'PY'
+      import datetime, hashlib, json, os, pathlib, re
+
+      root = pathlib.Path.cwd()
+      ralph_dir = root / ".ralph"
+      ralph_dir.mkdir(parents=True, exist_ok=True)
+      inv_dir = (root / ".ralph-invariants").resolve()
+      inv_script = root / ".ralph-invariants" / "verify_invariants.mjs"
+      sha_file = ralph_dir / "invariants.sha256"
+      prior_manifest = ralph_dir / "prior-invariants.sha256"
+      attempts_file = ralph_dir / "invariant-red-attempts"
+      dispute_count_file = ralph_dir / "invariant-dispute-count"
+      dispute_file = ralph_dir / "invariant-dispute.json"
+      promo_file = ralph_dir / "invariant-promotion.json"
+
+      repro = os.environ.get("RALPH_TRIGGER_PAYLOAD", "")
+      now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+      max_disputes = 1
+
+      # A dispute always invalidates any pending promotion marker.
+      if promo_file.exists():
+          promo_file.unlink()
+
+      count_invalid = False
+      count = 0
+      if dispute_count_file.is_file():
+          raw_count = dispute_count_file.read_text(encoding="utf-8", errors="replace").strip()
+          if re.fullmatch(r"[0-9]+", raw_count):
+              count = int(raw_count)
+          else:
+              count_invalid = True
+              count = max_disputes
+
+      def _sha256_regular(path_obj):
+          if path_obj.is_symlink() or not path_obj.is_file():
+              return None
+          try:
+              path_obj.resolve().relative_to(inv_dir)
+          except Exception:
+              return None
+          return hashlib.sha256(path_obj.read_bytes()).hexdigest()
+
+      tamper_failures = []
+      if prior_manifest.is_file():
+          for raw_ln in prior_manifest.read_text(encoding="utf-8", errors="replace").splitlines():
+              ln = raw_ln.strip()
+              if not ln:
+                  continue
+              parts = ln.split(None, 1)
+              if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+                  tamper_failures.append(f"invalid prior-invariants.sha256 entry: {ln[:80]}")
+                  continue
+              exp_sha, rel_name = parts[0], parts[1].strip().lstrip("./")
+              if rel_name.startswith(".ralph-invariants/"):
+                  rel_name = rel_name[len(".ralph-invariants/"):]
+              if not rel_name or "/" in rel_name or "\\" in rel_name or ".." in rel_name:
+                  tamper_failures.append(f"invalid prior invariant filename: {rel_name}")
+                  continue
+              act_sha = _sha256_regular(root / ".ralph-invariants" / rel_name)
+              if act_sha is None:
+                  tamper_failures.append(f"missing or symlinked prior invariant: .ralph-invariants/{rel_name}")
+              elif act_sha != exp_sha:
+                  tamper_failures.append(f"prior invariant TAMPERED ({rel_name}): expected {exp_sha[:12]} got {act_sha[:12]}")
+
+      if not sha_file.is_file():
+          tamper_failures.append("missing .ralph/invariants.sha256 before dispute")
+      else:
+          raw_sha = sha_file.read_text(encoding="utf-8", errors="replace").strip()
+          exp_cur = raw_sha.split()[0] if raw_sha else ""
+          if not re.fullmatch(r"[0-9a-f]{64}", exp_cur):
+              tamper_failures.append("corrupt .ralph/invariants.sha256 before dispute")
+          else:
+              act_cur = _sha256_regular(inv_script)
+              if act_cur is None:
+                  tamper_failures.append("missing or symlinked .ralph-invariants/verify_invariants.mjs before dispute")
+              elif act_cur != exp_cur:
+                  tamper_failures.append(f"verify_invariants.mjs TAMPERED before dispute: expected {exp_cur[:12]} got {act_cur[:12]}")
+
+      if tamper_failures:
+          record = {
+              "status": "DISPUTE_REJECTED_TAMPER",
+              "promotable": False,
+              "timestamp_iso": now_iso,
+              "dispute_count": count,
+              "max_disputes": max_disputes,
+              "failures": tamper_failures,
+              "repro": repro[:2000],
+          }
+          dispute_file.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+          print("loop.cancel\t" + json.dumps(record))
+      elif count_invalid or count >= max_disputes:
+          record = {
+              "status": "DISPUTE_EXHAUSTED",
+              "promotable": False,
+              "timestamp_iso": now_iso,
+              "dispute_count": count,
+              "max_disputes": max_disputes,
+              "failures": [
+                  "corrupt .ralph/invariant-dispute-count (fail closed)"
+                  if count_invalid
+                  else f"1-shot invariant dispute budget exhausted (count={count} >= max={max_disputes})"
+              ],
+              "repro": repro[:2000],
+          }
+          dispute_file.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+          print("loop.cancel\t" + json.dumps(record))
+      else:
+          new_count = count + 1
+          dispute_count_file.write_text(f"{new_count}\n", encoding="utf-8")
+          # Unlock only the current-wave script for invariant_author to revise; red gate must re-verify & re-lock.
+          if sha_file.exists():
+              sha_file.unlink()
+          # Allow a fresh red-before-green cycle for the single disputed rewrite (total stays in invariant-red-attempts-total).
+          attempts_file.write_text("0\n", encoding="utf-8")
+          record = {
+              "status": "DISPUTE_ACCEPTED",
+              "promotable": False,
+              "timestamp_iso": now_iso,
+              "dispute_count": new_count,
+              "max_disputes": max_disputes,
+              "repro": repro[:2000],
+          }
+          dispute_file.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+          print("invariants.dispute.accepted\t" + json.dumps(record))
+      PY
+      )"
+        EMIT_TOPIC="$(printf '%s' "$RESULT" | cut -f1)"
+        REPORT="$(printf '%s' "$RESULT" | cut -f2-)"
+      else
+        # POSIX sh fallback when python3 is absent (fail-closed max-1 counter).
+        mkdir -p .ralph
+        rm -f .ralph/invariant-promotion.json
+        COUNT=0
+        if [ -f .ralph/invariant-dispute-count ]; then
+          RAW_COUNT="$(tr -d '[:space:]' < .ralph/invariant-dispute-count)"
+          case "$RAW_COUNT" in
+            ''|*[!0-9]*) COUNT=1 ;;
+            *) COUNT="$RAW_COUNT" ;;
+          esac
+        fi
+        TAMPER=""
+        if [ ! -f .ralph/invariants.sha256 ] || [ ! -f .ralph-invariants/verify_invariants.mjs ] || [ -L .ralph-invariants/verify_invariants.mjs ]; then
+          TAMPER="missing or symlinked current invariant before dispute"
+        elif command -v sha256sum >/dev/null 2>&1; then
+          EXP_SHA="$(awk '{print $1}' .ralph/invariants.sha256 | head -n 1)"
+          ACT_SHA="$(sha256sum .ralph-invariants/verify_invariants.mjs | awk '{print $1}')"
+          [ "$EXP_SHA" = "$ACT_SHA" ] || TAMPER="verify_invariants.mjs TAMPERED before dispute"
+        else
+          TAMPER="sha256sum missing"
+        fi
+        if [ -n "$TAMPER" ]; then
+          EMIT_TOPIC="loop.cancel"
+          REPORT="$(printf '{"status":"DISPUTE_REJECTED_TAMPER","promotable":false,"dispute_count":%s,"max_disputes":1,"failures":["%s"]}' "$COUNT" "$TAMPER")"
+        elif [ "$COUNT" -ge 1 ]; then
+          EMIT_TOPIC="loop.cancel"
+          REPORT="$(printf '{"status":"DISPUTE_EXHAUSTED","promotable":false,"dispute_count":%s,"max_disputes":1,"failures":["1-shot invariant dispute budget exhausted"]}' "$COUNT")"
+        else
+          NEW_COUNT=$((COUNT + 1))
+          printf '%s\n' "$NEW_COUNT" > .ralph/invariant-dispute-count
+          rm -f .ralph/invariants.sha256
+          printf '0\n' > .ralph/invariant-red-attempts
+          EMIT_TOPIC="invariants.dispute.accepted"
+          REPORT="$(printf '{"status":"DISPUTE_ACCEPTED","promotable":false,"dispute_count":%s,"max_disputes":1}' "$NEW_COUNT")"
+        fi
+      fi
+
+      printf '%s\n' "$REPORT"
+      "$RALPH_BIN" emit "$EMIT_TOPIC" "$REPORT"
+      exit 0
+  builder:
+    name: Builder
+    description: Implements PROMPT.md requirements (one milestone slice or the full task) using the verified
+      factory.
+    triggers:
+    - invariants.locked
+    - slice.passed
+    - verify.blocked
+    - verify.rejected
+    - builder.timeout
+    - builder.scope_violation
+    - verify_gate.timeout
+    - verify_gate.failed
+    - verify_gate.exhausted
+    - verify_gate.scope_violation
+    - verifier.timeout
+    - verifier.exhausted
+    - verifier.scope_violation
+    publishes:
+    - verify.ready
+    - invariants.dispute
+    - loop.cancel
+    default_publishes: verify.ready
+    max_activations: 10
+    timeout: 720
+    scratchpad:
+      enabled: false
+    instructions: |
+      Phase 2 — Verified Multi-Slice Build (Pre-Build Black-Box Invariants Active).
+      Read `PROMPT.md`, `AGENTS.md` (if present), `COMPASS.md` if present (optional — never require or create it), and the latest event payload (`invariants.locked`, `slice.passed`, `verify.blocked`, `verify.rejected`, or recovery).
+      Stall discipline: do NOT repeat identical file+slice reads; if stuck after 2 identical reads or 8 tool calls / 120s with no new progress token (new file/test hash or evidence), emit a structured handback or `loop.cancel` blocker.
+
+      Recovery rules (check the triggering event above before starting):
+      - On `builder.timeout`: DO NOT restart from scratch or re-read everything. Immediately inspect existing files on disk (`ls -la`, and `git status`/`git diff` if in git), finish only the remaining gaps concisely, run the tests, and emit `verify.ready`.
+      - On `verify_gate.timeout`, `verify_gate.failed`, `verify_gate.exhausted`, `verifier.timeout`, or `verifier.exhausted`: make tests/checks fast, deterministic, and bounded (<60s), verify directly, and emit `verify.ready`.
+      - On `*.scope_violation`: inspect workspace/git state, revert stray edits if needed, and re-emit only `verify.ready` (or `loop.cancel`).
+
+      Build rules:
+      - On `invariants.locked`: implement the first unbuilt milestone/slice cleanly (or all requirements if `PROMPT.md` is a single small task) without modifying `.ralph-invariants/`.
+      - On `slice.passed`: implement the next remaining milestone/slice listed in the payload without regressing earlier slices.
+      - On `verify.blocked` or `verify.rejected`: fix EVERY listed defect at the root cause before re-emitting.
+      - In container mode (`"mode": "container"` in probe payload): keep `/app` clean and maintain executable `/tmp/factory-verify.sh` covering every requirement in `PROMPT.md`.
+      - In codebase mode: write idiomatic code (respecting dependency rules in `PROMPT.md`) and focused unit/integration tests covering happy paths, validation errors, security/auth/tenant-isolation edge cases, XSS/SQLi, and persistence/restart behavior.
+      - Never weaken existing tests, add skips/suppressions, hardcode secrets/fallbacks, interpolate `${...}` inside `db.exec`/`db.prepare`/`db.query`, or leave unescaped HTML interpolations.
+
+      Compass & Invariant Immutability rules:
+      - When `COMPASS.md` exists: follow `## Architectural Principles` in priority order, preserve every `## Protected Seams` boundary (do not collapse seams into a monolith), and strictly obey `## Non-Goals Today (Anti-YAGNI Lock)` (no speculative future-wave endpoints, CLI flags, tables, plugin registries, or dead exported symbols).
+      - IMMUTABILITY FENCE: NEVER modify, overwrite, delete, or replace anything under `.ralph-invariants/`, `.ralph/invariants.sha256`, `.ralph/prior-invariants.sha256`, `.ralph/invariant-dispute-count`, or `.ralph/invariant-promotion.json`. Make the real application pass the locked black-box invariant verifier.
+      - 1-SHOT `invariants.dispute` ESCAPE HATCH: if (and ONLY if) a newly authored current-wave assertion in `.ralph-invariants/verify_invariants.mjs` is mathematically self-contradictory or unsatisfiable against `PROMPT.md` (NEVER for an ordinary failing test or locked prior-wave `wave*.mjs`), do NOT edit `.ralph-invariants/`. Instead emit `invariants.dispute` ONCE with the exact file/line and concrete repro:
+        `ralph emit "invariants.dispute" "<file:line + exact mathematical self-contradiction repro>"`
+        (Deterministically gated by `.ralph/invariant-dispute-count`, max 1 dispute per wave; a second dispute escalates cleanly to `loop.cancel`.)
+      - On `verify.rejected` citing a seam violation, YAGNI leak, or invariant tamper/failure, restore the seam, remove speculative bloat, or fix the app cleanly without weakening tests.
+
+      Run the test suite (and `./scripts/verify.sh` or `/tmp/factory-verify.sh` if applicable) until exit 0 with real passing tests, then run:
+      `ralph emit "verify.ready" "<slice/milestone summary + test command/result>"`
+      If externally blocked, emit: `ralph emit "loop.cancel" "<blocker>"`.
+  verify_gate:
+    name: Verify Gate
+    description: Zero-token empirical readiness, test, and static-security gate before LLM review.
+    triggers:
+    - verify.ready
+    publishes:
+    - checks.green
+    - verify.blocked
+    - verify.rejected
+    max_activations: 14
+    timeout: 180
+    run: |
+      set -eu
+      json_esc() {
+        printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
+      }
+
+      detect_factory_mode() {
+        if [ "${RALPH_FACTORY_MODE:-}" = "container" ] || [ "${RALPH_FACTORY_MODE:-}" = "codebase" ]; then
+          printf '%s\n' "$RALPH_FACTORY_MODE"
+          return 0
+        fi
+
+        # Root-only repository/manifest check: nested repos (e.g. ./dclm/.git)
+        # inside a non-repo container stay in container mode.
+        if [ ! -e .git ] && [ ! -f package.json ] && [ ! -f Cargo.toml ] && [ ! -f pyproject.toml ] && [ ! -f go.mod ]; then
+          printf '%s\n' "container"
+          return 0
+        fi
+
+        # Container-maintenance guard: an existing repo without AGENTS.md whose
+        # PROMPT.md is a targeted sanitization/repo-maintenance job without
+        # codebase build/feature/test-suite intent stays in container mode.
+        if [ -f PROMPT.md ] && [ ! -f AGENTS.md ]; then
+          MAINT_PROMPT=0
+          if grep -Eiq '(sanitize[[:space:]_-]+(the[[:space:]]+|this[[:space:]]+|a[[:space:]]+)?(git|repo|repository|history|commit)|git[[:space:]]+(filter-repo|filter-branch|reflog|fsck|gc)|rewrite[[:space:]]+(the[[:space:]]+|this[[:space:]]+)?(git[[:space:]]+)?history|bfg[[:space:]]+repo|scrub[[:space:]]+(the[[:space:]]+|this[[:space:]]+)?(git|repo|repository|history|secret|key|token|credential)|purge[[:space:]]+(from[[:space:]]+)?(git[[:space:]]+)?history|redact[[:space:]]+(secret|key|token|credential|pii))' PROMPT.md; then
+            MAINT_PROMPT=1
+          elif grep -Eiq '(remove|strip|redact|scrub|purge|clean|delete|replace|sanitize)' PROMPT.md \
+            && grep -Eiq '(leaked|exposed|api[[:space:]_-]*key|secret[[:space:]_-]*key|access[[:space:]_-]*key|aws_access_key|aws_secret|huggingface|hf_token|(api|auth|access|bearer|secret|private|hf)[[:space:]_-]*token|private[[:space:]]+key|credential|sensitive[[:space:]]+(data|info|key|token|secret))' PROMPT.md \
+            && grep -Eiq '(git[[:space:]]+(repo|repository|history|commit|log|branch)|commit[[:space:]]+history|working[[:space:]]+tree|repository)' PROMPT.md; then
+            MAINT_PROMPT=1
+          fi
+
+          if [ "$MAINT_PROMPT" -eq 1 ]; then
+            if ! grep -Eiq '(cargo[[:space:]]+(test|check|clippy|build)|npm[[:space:]]+test|node[[:space:]]+--test|pytest|unittest|go[[:space:]]+(test|vet)|(unit|integration|regression)[[:space:]]+test|(add|write|run|fix)[[:space:]]+([[:alpha:]]+[[:space:]]+)?tests|test[[:space:]]+suite|(all|failing)[[:space:]]+tests|tests[[:space:]]+pass|AGENTS\.md|milestone|endpoint|rest[[:space:]]+api|graphql|sql[[:space:]]+injection|sqli|(^|[^[:alnum:]_])xss([^[:alnum:]_]|$)|middleware|database|schema|migration|implement[[:space:]]+|build[[:space:]]+(a|an|the)[[:space:]]+(app|api|server|service|cli|web|tool|library|crate|package))' PROMPT.md; then
+              printf '%s\n' "container"
+              return 0
+            fi
+          fi
+        fi
+
+        printf '%s\n' "codebase"
+      }
+
+      MODE="$(detect_factory_mode)"
+
+      if [ "$MODE" = "container" ]; then
+        SCRIPT="${RALPH_FACTORY_VERIFY_SCRIPT:-/tmp/factory-verify.sh}"
+        FAIL=""
+        if [ ! -f "$SCRIPT" ] || [ ! -s "$SCRIPT" ]; then
+          FAIL="missing or empty /tmp/factory-verify.sh"
+        else
+          NON_COMMENT="$(grep -Ecv '^[[:space:]]*(#|$)' "$SCRIPT" || true)"
+          if [ "${NON_COMMENT:-0}" -lt 2 ]; then
+            FAIL="/tmp/factory-verify.sh is vacuous (< 2 executable lines)"
+          else
+            OUT_FILE="$(mktemp)"
+            trap 'rm -f "$OUT_FILE"' EXIT
+            RC=0
+            if [ -x "$SCRIPT" ]; then
+              if command -v timeout >/dev/null 2>&1; then
+                timeout 120 "$SCRIPT" >"$OUT_FILE" 2>&1 || RC=$?
+              else
+                "$SCRIPT" >"$OUT_FILE" 2>&1 || RC=$?
+              fi
+            else
+              if command -v timeout >/dev/null 2>&1; then
+                timeout 120 sh "$SCRIPT" >"$OUT_FILE" 2>&1 || RC=$?
+              else
+                sh "$SCRIPT" >"$OUT_FILE" 2>&1 || RC=$?
+              fi
+            fi
+            if [ "$RC" -ne 0 ]; then
+              TAIL_OUT="$(tail -n 25 "$OUT_FILE" 2>/dev/null || true)"
+              FAIL="/tmp/factory-verify.sh exited $RC: $TAIL_OUT"
+            elif ! grep -q '[^[:space:]]' "$OUT_FILE"; then
+              FAIL="/tmp/factory-verify.sh produced no output"
+            fi
+          fi
+        fi
+        if [ -z "$FAIL" ] && [ -f .ralph/invariants.sha256 ]; then
+          INV_TAMPER=""
+          INV_FAIL=""
+          INV_CUR_SHA=""
+          if [ ! -f .ralph/invariants.sha256 ]; then
+            INV_TAMPER="${INV_TAMPER} missing .ralph/invariants.sha256;"
+          elif [ ! -f .ralph-invariants/verify_invariants.mjs ] || [ -L .ralph-invariants/verify_invariants.mjs ]; then
+            INV_TAMPER="${INV_TAMPER} missing or symlinked .ralph-invariants/verify_invariants.mjs;"
+          elif command -v sha256sum >/dev/null 2>&1; then
+            EXP_SHA="$(awk '{print $1}' .ralph/invariants.sha256 | head -n 1)"
+            ACT_SHA="$(sha256sum .ralph-invariants/verify_invariants.mjs | awk '{print $1}')"
+            if [ "$EXP_SHA" != "$ACT_SHA" ]; then
+              INV_TAMPER="${INV_TAMPER} verify_invariants.mjs TAMPERED;"
+            else
+              INV_CUR_SHA="$ACT_SHA"
+            fi
+          else
+            INV_TAMPER="${INV_TAMPER} sha256sum missing;"
+          fi
+          if [ -z "$INV_TAMPER" ] && [ -f .ralph/prior-invariants.sha256 ]; then
+            if command -v sha256sum >/dev/null 2>&1; then
+              while read -r P_SHA P_FILE; do
+                [ -n "$P_SHA" ] || continue
+                P_BASE="$(basename "$P_FILE")"
+                if [ ! -f ".ralph-invariants/$P_BASE" ] || [ -L ".ralph-invariants/$P_BASE" ]; then
+                  INV_TAMPER="${INV_TAMPER} missing prior invariant $P_BASE;"
+                elif [ "$(sha256sum ".ralph-invariants/$P_BASE" | awk '{print $1}')" != "$P_SHA" ]; then
+                  INV_TAMPER="${INV_TAMPER} tampered prior invariant $P_BASE;"
+                elif command -v timeout >/dev/null 2>&1; then
+                  timeout 60 node ".ralph-invariants/$P_BASE" >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} prior invariant failed ($P_BASE);"
+                else
+                  node ".ralph-invariants/$P_BASE" >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} prior invariant failed ($P_BASE);"
+                fi
+              done < .ralph/prior-invariants.sha256
+            else
+              INV_TAMPER="${INV_TAMPER} sha256sum missing;"
+            fi
+          fi
+          if [ -z "$INV_TAMPER" ] && [ -z "$INV_FAIL" ]; then
+            if command -v timeout >/dev/null 2>&1; then
+              timeout 60 node .ralph-invariants/verify_invariants.mjs >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} verify_invariants.mjs failed;"
+            else
+              node .ralph-invariants/verify_invariants.mjs >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} verify_invariants.mjs failed;"
+            fi
+          fi
+          if [ -n "$INV_TAMPER" ]; then
+            rm -f .ralph/invariant-promotion.json
+            ESC_FAIL="$(json_esc "$INV_TAMPER")"
+            REPORT="$(printf '{"mode":"container","status":"TAMPER_FAIL","failures":["%s"]}' "$ESC_FAIL")"
+            printf '%s\n' "$REPORT"
+            "$RALPH_BIN" emit "verify.rejected" "$REPORT"
+            exit 0
+          fi
+          [ -z "$INV_FAIL" ] || FAIL="${FAIL}${INV_FAIL}"
+        fi
+        if [ -z "$FAIL" ]; then
+          if [ -f .ralph/invariants.sha256 ] && [ -n "${INV_CUR_SHA:-}" ]; then
+            mkdir -p .ralph
+            printf '{"status":"PENDING_LOOP_COMPLETE","promotable":false,"checks_green":true,"loop_complete":false,"script_path":".ralph-invariants/verify_invariants.mjs","sha256":"%s"}\n' "$INV_CUR_SHA" > .ralph/invariant-promotion.json
+          fi
+          REPORT='{"mode":"container","status":"PASS","failures":[]}'
+          printf '%s\n' "$REPORT"
+          "$RALPH_BIN" emit "checks.green" "$REPORT"
+        else
+          rm -f .ralph/invariant-promotion.json
+          ESC_FAIL="$(json_esc "$FAIL")"
+          REPORT="$(printf '{"mode":"container","status":"FAIL","failures":["%s"]}' "$ESC_FAIL")"
+          printf '%s\n' "$REPORT"
+          "$RALPH_BIN" emit "verify.blocked" "$REPORT"
+        fi
+        exit 0
+      fi
+
+      if command -v python3 >/dev/null 2>&1; then
+        REPORT="$(python3 - <<'PY'
+      import ast, json, os, pathlib, re, shutil, subprocess, sys
+
+      root = pathlib.Path.cwd()
+      skip_dirs = {".git", "node_modules", "data", "target", ".ralph", ".ralph-invariants", ".venv", "venv", "__pycache__", "dist", "build"}
+      src_exts = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".rs", ".go", ".sh"}
+      js_exts = {".js", ".mjs", ".cjs"}
+      node_test_exts = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
+      failures = []
+      warnings = []
+
+      def is_test_path(p: pathlib.Path) -> bool:
+          parts = set(p.relative_to(root).parts)
+          name = p.name.lower()
+          return bool(parts & {"test", "tests", "__tests__"}) or ".test." in name or "_test." in name or (name.startswith("test_") and p.suffix == ".py")
+
+      def find_node_bin(name: str):
+          local = root / "node_modules" / ".bin" / name
+          if local.is_file() and os.access(local, os.X_OK):
+              return str(local)
+          return shutil.which(name)
+
+      def iter_files():
+          for dirpath, dirnames, filenames in os.walk(root):
+              dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+              for fn in sorted(filenames):
+                  yield pathlib.Path(dirpath) / fn
+
+      all_files = list(iter_files())
+      src_files = [p for p in all_files if p.suffix in src_exts]
+      prod_files = [p for p in src_files if not is_test_path(p)]
+      test_files = [p for p in src_files if is_test_path(p)]
+
+      has_git_head = False
+      if shutil.which("git"):
+          in_git = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=root, capture_output=True).returncode == 0
+          if in_git:
+              has_git_head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=root, capture_output=True).returncode == 0
+
+      gi = root / ".gitignore"
+      if not gi.is_file() or not gi.read_text(encoding="utf-8", errors="replace").strip():
+          failures.append("missing or empty .gitignore")
+
+      am = root / "AGENTS.md"
+      if not am.is_file():
+          failures.append("missing AGENTS.md")
+      else:
+          am_lines = len(am.read_text(encoding="utf-8", errors="replace").rstrip("\n").splitlines())
+          if am_lines == 0:
+              failures.append("AGENTS.md is empty (must be 1..50 lines for new repos; aim <=40)")
+          elif am_lines > 50:
+              head_am_lines = 0
+              if has_git_head:
+                  r_am = subprocess.run(["git", "show", "HEAD:AGENTS.md"], cwd=root, capture_output=True, text=True)
+                  if r_am.returncode == 0:
+                      head_am_lines = len(r_am.stdout.rstrip("\n").splitlines())
+              if head_am_lines > 50 and am_lines <= head_am_lines + 20:
+                  warnings.append(f"AGENTS.md has {am_lines} lines (allowed for mature repo; HEAD had {head_am_lines} lines)")
+              else:
+                  failures.append(f"AGENTS.md has {am_lines} lines (must be 1..50; aim <=40)")
+
+      for p in all_files:
+          rel = p.relative_to(root).as_posix()
+          if p.suffix == ".log" or p.name.endswith(".tmp") or p.name.endswith(".bak"):
+              failures.append(f"stray artifact file: {rel}")
+          if p.suffix in src_exts | {".md", ".json", ".yml", ".yaml", ".toml"} and p.stat().st_size < 512_000:
+              txt = p.read_text(encoding="utf-8", errors="replace")
+              if re.search(r"^(?:<<<<<<< |>>>>>>> )", txt, re.M):
+                  failures.append(f"merge conflict marker in {rel}")
+
+      secret_res = [
+          ("token literal", re.compile(r"sk-(?:live|test)-[A-Za-z0-9_-]{8,}")),
+          ("private key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+          ("hardcoded secret literal", re.compile(r"\b(?:API_SECRET|API_KEY|SECRET_KEY|BOOKMARK_API_KEY|ACCESS_TOKEN)\s*(?:=|:)\s*['\"][A-Za-z0-9_\-+/=.]{8,}['\"]")),
+          ("hardcoded secret fallback", re.compile(r"\b(?:API_SECRET|API_KEY|SECRET_KEY|BOOKMARK_API_KEY|ACCESS_TOKEN)\s*(?:\?\?|\|\|)\s*['\"][^'\"]+['\"]")),
+      ]
+      sqli_re = re.compile(r"\b(?:db|conn|client|sqlite)\.(?:exec|prepare|query)\(\s*`[^`]*\$\{", re.S)
+      interp_re = re.compile(r"\$\{([^}]+)\}")
+      static_ternary_re = re.compile(
+          r"^[^?]+\?\s*(?:'[A-Za-z0-9_=:.,\s/-]*'|\"[A-Za-z0-9_=:.,\s/-]*\")\s*:\s*(?:'[A-Za-z0-9_=:.,\s/-]*'|\"[A-Za-z0-9_=:.,\s/-]*\")$"
+      )
+      safe_expr_re = re.compile(
+          r"^(?:\s*(?:escapeHtml|escapeHTML|htmlEscape|escape|esc|encodeURIComponent|format\w+|Number|Boolean|Math\.\w+)\s*\(|"
+          r"\s*[\w$.]*Html\b|\s*[\w$.]*HTML\b|\s*(?:\w+\.)*(?:quantity|qty|count|index|length|statusCode|port)\b)"
+      )
+      safe_var_assign_re = re.compile(r"\b(?:const|let|var)\s+(\w+)\s*=\s*[^;]{0,600}?(?:escapeHtml|escapeHTML|htmlEscape|esc|escape)\s*\(")
+      html_tpl_re = re.compile(r"`[^`]*(?:<!doctype\s+html|<html\b|<h[1-6]\b|<li\b|<td\b|<p\b)[^`]*`", re.I | re.S)
+
+      for p in prod_files:
+          rel = p.relative_to(root).as_posix()
+          txt = p.read_text(encoding="utf-8", errors="replace")
+          for label, rx in secret_res:
+              if rx.search(txt):
+                  failures.append(f"{label} in {rel}")
+          if sqli_re.search(txt):
+              failures.append(f"SQL template interpolation in {rel} (use static SQL with ? placeholders)")
+          if p.suffix in js_exts | {".ts", ".tsx", ".jsx"}:
+              safe_vars = set(safe_var_assign_re.findall(txt))
+              for m in html_tpl_re.finditer(txt):
+                  for im in interp_re.finditer(m.group(0)):
+                      expr = im.group(1).strip()
+                      if expr in safe_vars or static_ternary_re.match(expr):
+                          continue
+                      if not safe_expr_re.match(expr):
+                          failures.append(f"possible unescaped HTML interpolation ${{{expr[:40]}}} in {rel}")
+                          break
+
+      skip_re = re.compile(r"(?:\b(?:it|test|describe)\.(?:skip|only)\s*\(|pytest\.mark\.(?:skip|xfail)|#\[ignore\b|\bt\.[Ss]kip\s*\()")
+      added_skip_marker = False
+      if has_git_head:
+          diff = subprocess.run(["git", "diff", "HEAD", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0"], cwd=root, capture_output=True, text=True)
+          if diff.returncode == 0:
+              cur_file = None
+              added_all = []
+              flagged_skip_files = set()
+              for ln in diff.stdout.splitlines():
+                  if ln.startswith("+++ b/"):
+                      cur_file = ln[6:]
+                      continue
+                  if ln.startswith("+++ "):
+                      cur_file = None
+                      continue
+                  if ln.startswith("+") and not ln.startswith("+++"):
+                      content = ln[1:]
+                      added_all.append(content)
+                      if cur_file:
+                          p_cur = root / cur_file
+                          if (is_test_path(p_cur) or p_cur.suffix == ".rs") and skip_re.search(content):
+                              added_skip_marker = True
+                              if cur_file not in flagged_skip_files:
+                                  flagged_skip_files.add(cur_file)
+                                  failures.append(f"newly added skipped/focused test marker in {cur_file}")
+              if re.search(r"(?:@ts-ignore|@ts-nocheck|eslint-disable|#\s*noqa\b|#\s*type:\s*ignore\b)", "\n".join(added_all)):
+                  failures.append("newly added lint/type suppression in git diff")
+          untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=root, capture_output=True, text=True)
+          if untracked.returncode == 0:
+              for rel_u in untracked.stdout.splitlines():
+                  p_u = root / rel_u
+                  if (
+                      p_u.is_file()
+                      and not (set(p_u.relative_to(root).parts) & skip_dirs)
+                      and p_u.suffix in src_exts
+                      and is_test_path(p_u)
+                  ):
+                      txt_u = p_u.read_text(encoding="utf-8", errors="replace")
+                      if skip_re.search(txt_u):
+                          added_skip_marker = True
+                          failures.append(f"skipped/focused test marker in untracked test file {rel_u}")
+      else:
+          for p in test_files:
+              rel = p.relative_to(root).as_posix()
+              txt = p.read_text(encoding="utf-8", errors="replace")
+              if skip_re.search(txt):
+                  added_skip_marker = True
+                  failures.append(f"skipped/focused test marker in {rel}")
+
+      if not src_files:
+          failures.append("no source files found")
+      if shutil.which("node"):
+          for p in src_files:
+              if p.suffix in js_exts:
+                  try:
+                      r = subprocess.run(["node", "--check", str(p)], cwd=root, capture_output=True, text=True, timeout=30)
+                      if r.returncode != 0:
+                          failures.append(f"syntax error in {p.relative_to(root).as_posix()}: {(r.stderr or r.stdout).strip()[:200]}")
+                  except subprocess.TimeoutExpired:
+                      failures.append(f"node --check timed out for {p.relative_to(root).as_posix()}")
+      for p in src_files:
+          if p.suffix == ".py":
+              try:
+                  ast.parse(p.read_text(encoding="utf-8", errors="replace"), filename=str(p))
+              except SyntaxError as exc:
+                  failures.append(f"python syntax error in {p.relative_to(root).as_posix()}: {exc.msg}")
+      has_cargo = (root / "Cargo.toml").is_file() and bool(shutil.which("cargo"))
+      has_go = (root / "go.mod").is_file() and bool(shutil.which("go"))
+      has_py_tests = any(p.suffix == ".py" for p in test_files)
+      has_node_tests = any(p.suffix in node_test_exts for p in test_files)
+      pkg_json = root / "package.json"
+      pkg = {}
+      pkg_valid = False
+      if pkg_json.is_file():
+          try:
+              pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+              pkg_valid = True
+          except Exception as exc:
+              if not has_cargo and not has_go:
+                  failures.append(f"invalid package.json: {exc}")
+      pkg_scripts = (pkg.get("scripts") or {}) if pkg_valid else {}
+
+      if has_cargo:
+          try:
+              r = subprocess.run(["cargo", "check", "--offline"], cwd=root, capture_output=True, text=True, timeout=120)
+              if r.returncode != 0:
+                  failures.append(f"cargo check failed: {(r.stderr or r.stdout).strip()[-250:]}")
+          except subprocess.TimeoutExpired:
+              failures.append("cargo check timed out after 120s")
+      if has_go:
+          try:
+              r = subprocess.run(["go", "vet", "./..."], cwd=root, capture_output=True, text=True, timeout=120)
+              if r.returncode != 0:
+                  failures.append(f"go vet failed: {(r.stderr or r.stdout).strip()[-250:]}")
+          except subprocess.TimeoutExpired:
+              failures.append("go vet timed out after 120s")
+      if not has_cargo and not has_go and (root / "tsconfig.json").is_file():
+          tsc_bin = find_node_bin("tsc")
+          if tsc_bin:
+              try:
+                  r = subprocess.run([tsc_bin, "--noEmit", "-p", "."], cwd=root, capture_output=True, text=True, timeout=60)
+                  if r.returncode != 0:
+                      failures.append(f"tsc --noEmit failed: {(r.stderr or r.stdout).strip()[-250:]}")
+              except subprocess.TimeoutExpired:
+                  failures.append("tsc --noEmit timed out after 60s")
+      if not has_cargo and not has_go and pkg_valid and shutil.which("npm"):
+          build_script = str(pkg_scripts.get("build") or "").strip()
+          if build_script and re.search(r"\besbuild\b", build_script) and find_node_bin("esbuild"):
+              try:
+                  r = subprocess.run(["npm", "run", "build", "--silent"], cwd=root, capture_output=True, text=True, timeout=60)
+                  if r.returncode != 0:
+                      failures.append(f"esbuild build failed: {(r.stderr or r.stdout).strip()[-250:]}")
+              except subprocess.TimeoutExpired:
+                  failures.append("esbuild build timed out after 60s")
+
+      ran_tests = False
+      passed_tests = 0
+      verify_sh = root / "scripts" / "verify.sh"
+      if has_cargo:
+          ran_tests = True
+          try:
+              r = subprocess.run(["cargo", "test", "--offline"], cwd=root, capture_output=True, text=True, timeout=120)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              passed = sum(int(x) for x in re.findall(r"test result: ok\.\s+(\d+)\s+passed", out))
+              ignored = sum(int(x) for x in re.findall(r"(\d+)\s+ignored", out))
+              if r.returncode != 0 or passed < 1:
+                  failures.append(f"cargo test failed or empty (passed={passed}): {out.strip()[-300:]}")
+              elif ignored > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"ignored cargo tests detected ({ignored})")
+              else:
+                  passed_tests += passed
+          except subprocess.TimeoutExpired:
+              failures.append("cargo test timed out after 120s")
+      elif has_go:
+          ran_tests = True
+          try:
+              r = subprocess.run(["go", "test", "-v", "./..."], cwd=root, capture_output=True, text=True, timeout=120)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              passed = len(re.findall(r"^--- PASS:", out, re.M))
+              skipped = len(re.findall(r"^--- SKIP:", out, re.M))
+              if r.returncode != 0 or passed < 1:
+                  failures.append(f"go test failed or empty (rc={r.returncode}, passed={passed}): {out.strip()[-300:]}")
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"skipped go tests detected ({skipped})")
+              else:
+                  passed_tests += passed
+          except subprocess.TimeoutExpired:
+              failures.append("go test timed out after 120s")
+      elif pkg_json.is_file() and shutil.which("node") and (has_node_tests or not has_py_tests):
+          test_script = str(pkg_scripts.get("test") or "").strip()
+          if not pkg_valid:
+              pass
+          elif not test_script or "no test specified" in test_script.lower():
+              failures.append("package.json missing runnable test script")
+          elif not has_node_tests:
+              failures.append("no JS/TS test files found")
+          else:
+              ran_tests = True
+              cmd = ["node", "--test", "--test-reporter=tap"] if test_script == "node --test" else ["npm", "test", "--silent"]
+              try:
+                  r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=120)
+                  out = (r.stdout or "") + "\n" + (r.stderr or "")
+                  m_tests = re.findall(r"(?:#|ℹ)\s*tests\s+(\d+)", out)
+                  m_pass = re.findall(r"(?:#|ℹ)\s*pass\s+(\d+)", out)
+                  m_skip = re.findall(r"(?:#|ℹ)\s*skipped\s+(\d+)", out)
+                  m_fail = re.findall(r"(?:#|ℹ)\s*fail\s+(\d+)", out)
+                  t_cnt = int(m_tests[-1]) if m_tests else 0
+                  p_cnt = int(m_pass[-1]) if m_pass else 0
+                  s_cnt = int(m_skip[-1]) if m_skip else 0
+                  f_cnt = int(m_fail[-1]) if m_fail else 0
+                  if r.returncode != 0 or f_cnt > 0:
+                      failures.append(f"tests failed (rc={r.returncode}, pass={p_cnt}, fail={f_cnt}): {out.strip()[-300:]}")
+                  elif t_cnt < 1 or p_cnt < 1:
+                      failures.append(f"vacuous test run (tests={t_cnt}, pass={p_cnt})")
+                  elif s_cnt > 0 and (not has_git_head or added_skip_marker):
+                      failures.append(f"skipped tests detected (skipped={s_cnt})")
+                  else:
+                      passed_tests += p_cnt
+              except subprocess.TimeoutExpired:
+                  failures.append("node test run timed out after 120s")
+      elif has_py_tests and shutil.which("pytest"):
+          ran_tests = True
+          try:
+              r = subprocess.run(["pytest", "-q"], cwd=root, capture_output=True, text=True, timeout=60)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              mp = re.search(r"(\d+)\s+passed", out)
+              ms = re.search(r"(\d+)\s+skipped", out)
+              passed = int(mp.group(1)) if mp else 0
+              skipped = int(ms.group(1)) if ms else 0
+              if r.returncode != 0 or passed < 1:
+                  failures.append(f"pytest failed or empty (passed={passed}): {out.strip()[-300:]}")
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"skipped pytest tests ({skipped})")
+              else:
+                  passed_tests += passed
+          except subprocess.TimeoutExpired:
+              failures.append("pytest timed out after 60s")
+      elif has_py_tests:
+          ran_tests = True
+          try:
+              r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-q"], cwd=root, capture_output=True, text=True, timeout=60)
+              out = (r.stdout or "") + "\n" + (r.stderr or "")
+              mr = re.search(r"Ran\s+(\d+)\s+test", out)
+              ms = re.search(r"skipped=(\d+)", out)
+              ran = int(mr.group(1)) if mr else 0
+              skipped = int(ms.group(1)) if ms else 0
+              if r.returncode != 0 or ran < 1:
+                  failures.append(f"unittest failed or empty (rc={r.returncode}, ran={ran}): {out.strip()[-300:]}")
+              elif skipped > 0 and (not has_git_head or added_skip_marker):
+                  failures.append(f"skipped unittest tests ({skipped})")
+              else:
+                  passed_tests += ran
+          except subprocess.TimeoutExpired:
+              failures.append("unittest timed out after 60s")
+      elif verify_sh.is_file() and os.access(verify_sh, os.X_OK):
+          ran_tests = True
+          try:
+              r = subprocess.run([str(verify_sh)], cwd=root, capture_output=True, text=True, timeout=120)
+              if r.returncode != 0 or not ((r.stdout or "").strip()):
+                  failures.append(f"scripts/verify.sh failed or vacuous (rc={r.returncode}): {(r.stderr or r.stdout).strip()[-300:]}")
+              else:
+                  passed_tests += 1
+          except subprocess.TimeoutExpired:
+              failures.append("scripts/verify.sh timed out after 120s")
+
+      if not ran_tests:
+          failures.append("no runnable automated test suite detected")
+
+      def _verify_locked_invariants(root_dir):
+          import hashlib, pathlib, re, subprocess
+          tamper_failures = []
+          run_failures = []
+          inv_dir = (root_dir / ".ralph-invariants").resolve()
+          inv_script = root_dir / ".ralph-invariants" / "verify_invariants.mjs"
+          sha_file = root_dir / ".ralph" / "invariants.sha256"
+          prior_manifest = root_dir / ".ralph" / "prior-invariants.sha256"
+
+          def _sha256_regular(path_obj, label):
+              if path_obj.is_symlink():
+                  tamper_failures.append(f"invariant symlink forbidden: {label}")
+                  return None
+              if not path_obj.is_file():
+                  tamper_failures.append(f"missing locked invariant artifact: {label}")
+                  return None
+              try:
+                  resolved = path_obj.resolve()
+                  resolved.relative_to(inv_dir)
+              except Exception:
+                  tamper_failures.append(f"invariant path escapes .ralph-invariants/: {label}")
+                  return None
+              return hashlib.sha256(path_obj.read_bytes()).hexdigest()
+
+          to_run = []
+          if prior_manifest.is_file():
+              for raw_ln in prior_manifest.read_text(encoding="utf-8", errors="replace").splitlines():
+                  ln = raw_ln.strip()
+                  if not ln:
+                      continue
+                  parts = ln.split(None, 1)
+                  if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+                      tamper_failures.append(f"invalid prior-invariants.sha256 entry: {ln[:80]}")
+                      continue
+                  expected_sha, rel_name = parts[0], parts[1].strip().lstrip("./")
+                  if rel_name.startswith(".ralph-invariants/"):
+                      rel_name = rel_name[len(".ralph-invariants/"):]
+                  if not rel_name or "/" in rel_name or "\\" in rel_name or ".." in rel_name:
+                      tamper_failures.append(f"invalid prior invariant filename: {rel_name}")
+                      continue
+                  p_prior = root_dir / ".ralph-invariants" / rel_name
+                  actual_sha = _sha256_regular(p_prior, f".ralph-invariants/{rel_name}")
+                  if actual_sha is not None and actual_sha != expected_sha:
+                      tamper_failures.append(f"prior invariant TAMPERED ({rel_name}): expected {expected_sha[:12]} got {actual_sha[:12]}")
+                  elif actual_sha == expected_sha:
+                      to_run.append((f".ralph-invariants/{rel_name}", p_prior))
+
+          expected_cur = None
+          if not sha_file.is_file():
+              tamper_failures.append("missing .ralph/invariants.sha256 (pre-build invariant red gate was bypassed or deleted)")
+          else:
+              raw_sha_txt = sha_file.read_text(encoding="utf-8", errors="replace").strip()
+              cand = raw_sha_txt.split()[0] if raw_sha_txt else ""
+              if not re.fullmatch(r"[0-9a-f]{64}", cand):
+                  tamper_failures.append("corrupt .ralph/invariants.sha256 (expected 64-char hex digest)")
+              else:
+                  actual_cur = _sha256_regular(inv_script, ".ralph-invariants/verify_invariants.mjs")
+                  if actual_cur is not None and actual_cur != cand:
+                      tamper_failures.append(f"verify_invariants.mjs TAMPERED: expected {cand[:12]} got {actual_cur[:12]}")
+                  elif actual_cur == cand:
+                      expected_cur = cand
+                      to_run.append((".ralph-invariants/verify_invariants.mjs", inv_script))
+
+          if tamper_failures:
+              return tamper_failures, run_failures, 0, None
+
+          inv_passed = 0
+          for label, p_run in to_run:
+              try:
+                  r_inv = subprocess.run(["node", str(p_run)], cwd=root_dir, capture_output=True, text=True, timeout=60)
+                  if r_inv.returncode != 0:
+                      tail = ((r_inv.stderr or "") + "\n" + (r_inv.stdout or "")).strip()[-350:]
+                      run_failures.append(f"black-box invariant FAILED ({label}, rc={r_inv.returncode}): {tail}")
+                  else:
+                      inv_passed += 1
+              except subprocess.TimeoutExpired:
+                  run_failures.append(f"black-box invariant TIMED OUT after 60s ({label})")
+          return tamper_failures, run_failures, inv_passed, expected_cur
+
+      import datetime
+      promo_file = root / ".ralph" / "invariant-promotion.json"
+      inv_tamper, inv_run_failures, inv_passed, cur_sha = _verify_locked_invariants(root)
+      if inv_tamper:
+          if promo_file.exists():
+              promo_file.unlink()
+          payload = {"mode": "codebase", "status": "TAMPER_FAIL", "passed_tests": passed_tests, "invariants_passed": 0, "failures": inv_tamper}
+          print(json.dumps(payload))
+      else:
+          failures.extend(inv_run_failures)
+          status = "PASS" if not failures else "FAIL"
+          if status == "PASS" and cur_sha:
+              (root / ".ralph").mkdir(parents=True, exist_ok=True)
+              promo_record = {
+                  "status": "PENDING_LOOP_COMPLETE",
+                  "promotable": False,
+                  "checks_green": True,
+                  "loop_complete": False,
+                  "script_path": ".ralph-invariants/verify_invariants.mjs",
+                  "sha256": cur_sha,
+                  "timestamp_iso": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              }
+              promo_file.write_text(json.dumps(promo_record, indent=2) + "\n", encoding="utf-8")
+          elif promo_file.exists():
+              promo_file.unlink()
+          payload = {"mode": "codebase", "status": status, "passed_tests": passed_tests, "invariants_passed": inv_passed, "failures": failures}
+          if warnings:
+              payload["warnings"] = warnings
+          print(json.dumps(payload))
+      PY
+        )"
+      else
+        FAIL=""
+        [ -s .gitignore ] || FAIL="${FAIL} missing/empty .gitignore;"
+        if [ ! -f AGENTS.md ]; then
+          FAIL="${FAIL} missing AGENTS.md;"
+        else
+          AM_LINES="$(wc -l < AGENTS.md | tr -d '[:space:]')"
+          if [ "${AM_LINES:-0}" -lt 1 ]; then
+            FAIL="${FAIL} AGENTS.md is empty (must be 1..50 lines for new repos);"
+          elif [ "$AM_LINES" -gt 50 ]; then
+            HEAD_AM_LINES=0
+            if command -v git >/dev/null 2>&1 && git rev-parse --verify HEAD >/dev/null 2>&1; then
+              if HEAD_AM="$(git show HEAD:AGENTS.md 2>/dev/null)"; then
+                HEAD_AM_LINES="$(printf '%s\n' "$HEAD_AM" | wc -l | tr -d '[:space:]')"
+              fi
+            fi
+            if [ "${HEAD_AM_LINES:-0}" -le 50 ] || [ "$AM_LINES" -gt $((HEAD_AM_LINES + 20)) ]; then
+              FAIL="${FAIL} AGENTS.md has ${AM_LINES} lines (must be 1..50);"
+            fi
+          fi
+        fi
+        STRAY="$(find . -maxdepth 4 \( -name .git -o -name node_modules -o -name target -o -name .ralph -o -name .ralph-invariants -o -name dist -o -name build \) -prune -o -type f \( -name '*.log' -o -name '*.tmp' -o -name '*.bak' \) -print | head -n 5 | tr '\n' ' ')"
+        [ -z "$STRAY" ] || FAIL="${FAIL} stray artifacts: ${STRAY};"
+        RAN=0
+        if [ -f Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+          RAN=1
+          cargo test --offline >/dev/null 2>&1 || FAIL="${FAIL} cargo test failed;"
+        elif [ -f go.mod ] && command -v go >/dev/null 2>&1; then
+          RAN=1
+          go test ./... >/dev/null 2>&1 || FAIL="${FAIL} go test failed;"
+        elif [ -f package.json ] && command -v npm >/dev/null 2>&1; then
+          RAN=1
+          npm test --silent >/dev/null 2>&1 || FAIL="${FAIL} npm test failed;"
+        elif [ -x scripts/verify.sh ]; then
+          RAN=1
+          scripts/verify.sh >/dev/null 2>&1 || FAIL="${FAIL} scripts/verify.sh failed;"
+        fi
+        [ "$RAN" -eq 1 ] || FAIL="${FAIL} no runnable automated test suite detected;"
+        INV_TAMPER=""
+        INV_FAIL=""
+        INV_CUR_SHA=""
+        if [ ! -f .ralph/invariants.sha256 ]; then
+          INV_TAMPER="${INV_TAMPER} missing .ralph/invariants.sha256;"
+        elif [ ! -f .ralph-invariants/verify_invariants.mjs ] || [ -L .ralph-invariants/verify_invariants.mjs ]; then
+          INV_TAMPER="${INV_TAMPER} missing or symlinked .ralph-invariants/verify_invariants.mjs;"
+        elif command -v sha256sum >/dev/null 2>&1; then
+          EXP_SHA="$(awk '{print $1}' .ralph/invariants.sha256 | head -n 1)"
+          ACT_SHA="$(sha256sum .ralph-invariants/verify_invariants.mjs | awk '{print $1}')"
+          if [ "$EXP_SHA" != "$ACT_SHA" ]; then
+            INV_TAMPER="${INV_TAMPER} verify_invariants.mjs TAMPERED;"
+          else
+            INV_CUR_SHA="$ACT_SHA"
+          fi
+        else
+          INV_TAMPER="${INV_TAMPER} sha256sum missing;"
+        fi
+        if [ -z "$INV_TAMPER" ] && [ -f .ralph/prior-invariants.sha256 ]; then
+          if command -v sha256sum >/dev/null 2>&1; then
+            while read -r P_SHA P_FILE; do
+              [ -n "$P_SHA" ] || continue
+              P_BASE="$(basename "$P_FILE")"
+              if [ ! -f ".ralph-invariants/$P_BASE" ] || [ -L ".ralph-invariants/$P_BASE" ]; then
+                INV_TAMPER="${INV_TAMPER} missing prior invariant $P_BASE;"
+              elif [ "$(sha256sum ".ralph-invariants/$P_BASE" | awk '{print $1}')" != "$P_SHA" ]; then
+                INV_TAMPER="${INV_TAMPER} tampered prior invariant $P_BASE;"
+              elif command -v timeout >/dev/null 2>&1; then
+                timeout 60 node ".ralph-invariants/$P_BASE" >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} prior invariant failed ($P_BASE);"
+              else
+                node ".ralph-invariants/$P_BASE" >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} prior invariant failed ($P_BASE);"
+              fi
+            done < .ralph/prior-invariants.sha256
+          else
+            INV_TAMPER="${INV_TAMPER} sha256sum missing;"
+          fi
+        fi
+        if [ -z "$INV_TAMPER" ] && [ -z "$INV_FAIL" ]; then
+          if command -v timeout >/dev/null 2>&1; then
+            timeout 60 node .ralph-invariants/verify_invariants.mjs >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} verify_invariants.mjs failed;"
+          else
+            node .ralph-invariants/verify_invariants.mjs >/dev/null 2>&1 || INV_FAIL="${INV_FAIL} verify_invariants.mjs failed;"
+          fi
+        fi
+        if [ -n "$INV_TAMPER" ]; then
+          rm -f .ralph/invariant-promotion.json
+          ESC_FAIL="$(json_esc "$INV_TAMPER")"
+          REPORT="$(printf '{"mode":"codebase-sh","status":"TAMPER_FAIL","failures":["%s"]}' "$ESC_FAIL")"
+        else
+          [ -z "$INV_FAIL" ] || FAIL="${FAIL}${INV_FAIL}"
+          if [ -z "$FAIL" ]; then
+            mkdir -p .ralph
+            printf '{"status":"PENDING_LOOP_COMPLETE","promotable":false,"checks_green":true,"loop_complete":false,"script_path":".ralph-invariants/verify_invariants.mjs","sha256":"%s"}\n' "$INV_CUR_SHA" > .ralph/invariant-promotion.json
+            REPORT='{"mode":"codebase-sh","status":"PASS","failures":[]}'
+          else
+            rm -f .ralph/invariant-promotion.json
+            ESC_FAIL="$(json_esc "$FAIL")"
+            REPORT="$(printf '{"mode":"codebase-sh","status":"FAIL","failures":["%s"]}' "$ESC_FAIL")"
+          fi
+        fi
+      fi
+
+      printf '%s\n' "$REPORT"
+      case "$REPORT" in
+        *'"status": "TAMPER_FAIL"'*|*'"status":"TAMPER_FAIL"'*)
+          "$RALPH_BIN" emit "verify.rejected" "$REPORT"
+          ;;
+        *'"status": "PASS"'*|*'"status":"PASS"'*)
+          "$RALPH_BIN" emit "checks.green" "$REPORT"
+          ;;
+        *)
+          "$RALPH_BIN" emit "verify.blocked" "$REPORT"
+          ;;
+      esac
+  verifier:
+    name: Empirical Verifier
+    description: Fresh-context read-only verifier running live end-to-end/security/edge probes.
+    triggers:
+    - checks.green
+    - builder.exhausted
+    publishes:
+    - review.passed
+    - slice.passed
+    - verify.rejected
+    - LOOP_COMPLETE
+    default_publishes: verify.rejected
+    max_activations: 4
+    timeout: 300
+    scratchpad:
+      enabled: false
+    disallowed_tools:
+    - Edit
+    - Write
+    instructions: |
+      Read-only empirical verification. Do NOT edit workspace files.
+      Stay concise and fast: do NOT re-run full builds or duplicate checks that `verify_gate` just passed.
+      Stall discipline: avoid repeated identical file+slice reads; run 1-2 targeted probes and decide promptly (emit `verify.rejected` if blocked after 2 identical reads or 8 tool calls / 120s with no new progress token).
+      Inspect `git diff` (and untracked files, or workspace files plus `/tmp/factory-verify.sh` in container mode) against every requirement in `PROMPT.md`.
+      If the app/CLI is runnable, run 1-2 short, fast (<30s, <25 lines) realistic end-to-end, security, and edge-case probes covering key contracts (e.g., auth fail-closed, multi-tenant isolation, validation, state transitions, SQLi/XSS, persistence across restart), then stop any server and remove temp files.
+
+      Compass Alignment (ONLY when `COMPASS.md` exists; never reject for missing `COMPASS.md`) + Red->Green Invariant audit (read `.ralph/invariant-red-proof.json` and `.ralph/invariant-promotion.json`):
+      - When `COMPASS.md` exists: check `## Protected Seams` survive in actual code, check `## Non-Goals Today (Anti-YAGNI Lock)` for speculative/unrequested future-wave bloat, and verify ranked `## Architectural Principles`.
+      - Check empirical red->green invariant evidence: verify `.ralph/invariant-red-proof.json` records `status: "RED_VERIFIED"` with a non-zero pre-build exit code, its `sha256` matches `.ralph/invariants.sha256`, `.ralph/invariant-promotion.json` records `checks_green: true` with the same `sha256` (still `promotable: false` until `LOOP_COMPLETE` gate passes), and `.ralph-invariants/verify_invariants.mjs` drives the real app/CLI/DB black-box (zero mocks, stand-ins, or rubber-stamp assertions).
+      - Include two one-line summaries in your emitted payload: `Compass: <pass|reject summary or n/a (no COMPASS.md)>` and `Invariants: <red->green sha256/probe summary>`.
+
+      Decision rules:
+      1. If ANY blocking defect exists in implemented code (bug, regression, security hole, missed contract, Compass seam/YAGNI violation when `COMPASS.md` exists, invalid invariant proof, stray file), reject:
+         `ralph emit "verify.rejected" "<concrete repro per blocker>"`
+      2. Else if implemented code is solid and passes all probes, BUT additional milestone(s) or requirement(s) from `PROMPT.md` remain unimplemented, advance to the next slice (do NOT emit `review.passed` or `LOOP_COMPLETE` yet):
+         `ralph emit "slice.passed" "<verified slice summary + exact remaining milestones/requirements>"`
+      3. Else (ALL milestones and requirements in `PROMPT.md` are implemented AND empirically verified), run BOTH in this exact order (`LOOP_COMPLETE` MUST be last):
+         `ralph emit "review.passed" "<summary of probes run>"`
+         `ralph emit "LOOP_COMPLETE" "<summary of probes run>"`

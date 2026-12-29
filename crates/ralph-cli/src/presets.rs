@@ -85,8 +85,14 @@ const PRESETS: &[EmbeddedPreset] = &[
     },
     EmbeddedPreset {
         name: "software-factory",
-        description: "Two-phase empirical factory: probe and upgrade baseline hygiene/security/tests, then build with gated read-only verification",
+        description: "Two-phase empirical factory v2.4 (Fences + optional COMPASS.md): probe and upgrade baseline hygiene/security/tests, plan, build, and verify",
         content: include_str!("../presets/software-factory.yml"),
+        public: true,
+    },
+    EmbeddedPreset {
+        name: "software-factory-invariants",
+        description: "Risk-tiered software factory v2.4-invariants: adds pre-build black-box invariant verifiers, 1-shot dispute gate, and safe lock promotion",
+        content: include_str!("../presets/software-factory-invariants.yml"),
         public: true,
     },
 ];
@@ -152,7 +158,7 @@ mod tests {
     #[test]
     fn test_list_presets_returns_all() {
         let presets = list_presets();
-        assert_eq!(presets.len(), 9, "Expected 9 public presets");
+        assert_eq!(presets.len(), 10, "Expected 10 public presets");
     }
 
     #[test]
@@ -226,7 +232,7 @@ mod tests {
     #[test]
     fn test_preset_names_returns_all_names() {
         let names = preset_names();
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
         assert!(names.contains(&"code-assist-astra"));
         assert!(names.contains(&"code-assist-multimodel"));
         assert!(names.contains(&"autoresearch"));
@@ -236,6 +242,7 @@ mod tests {
         assert!(names.contains(&"review"));
         assert!(names.contains(&"pdd-to-code-assist"));
         assert!(names.contains(&"software-factory"));
+        assert!(names.contains(&"software-factory-invariants"));
     }
 
     #[test]
@@ -843,6 +850,24 @@ mod tests {
         assert_eq!(upgrader.timeout, Some(300));
         assert_eq!(upgrader.max_activations, Some(3));
 
+        let build_planner = config
+            .hats
+            .get("build_planner")
+            .expect("build_planner hat should exist");
+        assert_eq!(build_planner.disallowed_tools, strings(&["Edit", "Write"]));
+        assert_eq!(
+            build_planner.default_publishes.as_deref(),
+            Some("plan.build")
+        );
+        assert!(build_planner.instructions.contains("COMPASS.md"));
+        assert!(
+            config
+                .core
+                .guardrails
+                .iter()
+                .any(|g| g.contains("Progress-Token Stall Detector"))
+        );
+
         let verify_gate = config
             .hats
             .get("verify_gate")
@@ -884,10 +909,19 @@ mod tests {
         assert!(verifier.publishes.contains(&"review.passed".to_string()));
         assert!(verifier.publishes.contains(&"LOOP_COMPLETE".to_string()));
 
-        // Every published/starting/gate-blocked event (except terminal/required events)
-        // and every synthetic hat lifecycle event must route to an explicit scoped hat
-        // and never fall through to the unscoped catch-all `ralph` hat.
-        let registry = ralph_core::HatRegistry::from_config(&config);
+        assert_no_catch_all_and_all_events_routed(&config);
+    }
+
+    fn assert_no_catch_all_and_all_events_routed(config: &RalphConfig) {
+        for (hat_id, hat_cfg) in &config.hats {
+            for trig in &hat_cfg.triggers {
+                assert!(
+                    !trig.contains('*'),
+                    "hat '{hat_id}' must not declare catch-all trigger '{trig}'"
+                );
+            }
+        }
+        let registry = ralph_core::HatRegistry::from_config(config);
         let starting = config
             .event_loop
             .starting_event
@@ -1622,5 +1656,421 @@ mod tests {
                     .contains("tsc --noEmit failed")
             );
         }
+    }
+
+    #[test]
+    fn test_software_factory_invariants_topology_sync_and_scripts() {
+        let preset = get_preset("software-factory-invariants")
+            .expect("software-factory-invariants should exist");
+        assert!(
+            !preset.content.contains("/home/"),
+            "software-factory-invariants preset must not embed personal machine paths"
+        );
+
+        let canonical_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../presets/software-factory-invariants.yml");
+        let canonical = std::fs::read_to_string(&canonical_path)
+            .expect("canonical software-factory-invariants.yml");
+        assert_eq!(
+            preset.content, canonical,
+            "embedded software-factory-invariants.yml must stay byte-for-byte synced with presets/"
+        );
+
+        let config =
+            RalphConfig::parse_yaml(preset.content).expect("embedded preset YAML should parse");
+        config
+            .validate()
+            .expect("software-factory-invariants preset should pass validation");
+
+        assert!(config.event_loop.enforce_hat_scope);
+        assert_eq!(config.hats.len(), 9);
+        assert!(config.hats.contains_key("build_planner"));
+        assert!(config.hats.contains_key("invariant_author"));
+        assert!(config.hats.contains_key("invariant_red_gate"));
+        assert!(config.hats.contains_key("invariant_dispute_gate"));
+        assert!(
+            config.hats["invariant_author"]
+                .instructions
+                .contains("<= 240")
+        );
+        assert!(
+            config.hats["invariant_author"]
+                .instructions
+                .contains("Object.keys(mod).sort()")
+        );
+        assert!(
+            config.hats["builder"]
+                .publishes
+                .contains(&"invariants.dispute".to_string())
+        );
+        assert!(
+            config.hats["verify_gate"].max_activations.unwrap()
+                > config.hats["builder"].max_activations.unwrap()
+        );
+        assert_no_catch_all_and_all_events_routed(&config);
+
+        #[cfg(unix)]
+        {
+            let gate_script = config
+                .gates
+                .iter()
+                .find(|g| g.event == "LOOP_COMPLETE")
+                .and_then(|g| g.requires.first())
+                .and_then(|r| match r {
+                    ralph_core::GateRequirement::Command(cmd) => {
+                        cmd.command.last().map(String::as_str)
+                    }
+                    ralph_core::GateRequirement::Field(_) => None,
+                })
+                .expect("LOOP_COMPLETE gate script");
+            for (name, hat_id) in [
+                ("probe", "probe"),
+                ("invariant_red_gate", "invariant_red_gate"),
+                ("invariant_dispute_gate", "invariant_dispute_gate"),
+                ("verify_gate", "verify_gate"),
+            ] {
+                let script = match config.hats[hat_id].run.as_ref() {
+                    Some(ralph_core::HatRun::Shell(s)) => s.as_str(),
+                    other => panic!("expected {name} shell script, got {other:?}"),
+                };
+                let out = std::process::Command::new("sh")
+                    .arg("-n")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .and_then(|mut child| {
+                        use std::io::Write;
+                        child
+                            .stdin
+                            .as_mut()
+                            .expect("stdin")
+                            .write_all(script.as_bytes())?;
+                        child.wait_with_output()
+                    })
+                    .expect("run sh -n");
+                assert!(
+                    out.status.success(),
+                    "{name} script failed POSIX sh -n check: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            let out = std::process::Command::new("sh")
+                .arg("-n")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write;
+                    child
+                        .stdin
+                        .as_mut()
+                        .expect("stdin")
+                        .write_all(gate_script.as_bytes())?;
+                    child.wait_with_output()
+                })
+                .expect("run sh -n");
+            assert!(
+                out.status.success(),
+                "LOOP_COMPLETE gate script failed POSIX sh -n check: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_software_factory_v24_compass_optional_detection() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let preset = get_preset("software-factory").expect("software-factory should exist");
+        let config =
+            RalphConfig::parse_yaml(preset.content).expect("embedded preset YAML should parse");
+        let (probe_script, _, _) = extract_software_factory_scripts(&config);
+
+        let stub_dir = tempfile::tempdir().expect("stub dir");
+        let fake_ralph = stub_dir.path().join("fake-ralph.sh");
+        std::fs::write(
+            &fake_ralph,
+            "#!/bin/sh\nset -eu\nprintf '%s\\t%s\\n' \"$2\" \"$3\" >> \"$FAKE_EMIT_LOG\"\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_ralph).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ralph, perms).unwrap();
+
+        let run_probe = |dir: &std::path::Path| {
+            let emit_log = dir.join(".emit-log");
+            let _ = std::fs::remove_file(&emit_log);
+            let out = std::process::Command::new("sh")
+                .args(["-eu", "-c", probe_script])
+                .current_dir(dir)
+                .env_remove("RALPH_FACTORY_MODE")
+                .env("RALPH_BIN", &fake_ralph)
+                .env("FAKE_EMIT_LOG", &emit_log)
+                .output()
+                .expect("run probe");
+            assert!(out.status.success());
+            let emitted = std::fs::read_to_string(&emit_log).unwrap();
+            let _ = std::fs::remove_file(&emit_log);
+            let (topic, payload) = emitted.trim().split_once('\t').unwrap();
+            (
+                topic.to_string(),
+                serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+            )
+        };
+
+        let dir = tempfile::tempdir().expect("js app");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("test")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "# app\n").unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"type":"module","scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/app.js"), "export const v = 1;\n").unwrap();
+        std::fs::write(
+            dir.path().join("test/app.test.js"),
+            "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n",
+        )
+        .unwrap();
+
+        let (topic, report) = run_probe(dir.path());
+        assert_eq!(topic, "upgrade.passed");
+        assert_eq!(report["compass_present"], false);
+
+        std::fs::write(
+            dir.path().join("COMPASS.md"),
+            "## Protected Seams\nKeep src/app.js pure.\n",
+        )
+        .unwrap();
+        let (topic, report) = run_probe(dir.path());
+        assert_eq!(topic, "upgrade.passed");
+        assert_eq!(report["compass_present"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_software_factory_invariants_offline_smoke_fixtures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let preset = get_preset("software-factory-invariants")
+            .expect("software-factory-invariants should exist");
+        let config =
+            RalphConfig::parse_yaml(preset.content).expect("embedded preset YAML should parse");
+        let red_gate = match config.hats["invariant_red_gate"].run.as_ref() {
+            Some(ralph_core::HatRun::Shell(s)) => s.as_str(),
+            other => panic!("expected invariant_red_gate script, got {other:?}"),
+        };
+        let dispute_gate = match config.hats["invariant_dispute_gate"].run.as_ref() {
+            Some(ralph_core::HatRun::Shell(s)) => s.as_str(),
+            other => panic!("expected invariant_dispute_gate script, got {other:?}"),
+        };
+        let (_, verify_gate, gate_script) = extract_software_factory_scripts(&config);
+
+        let stub_dir = tempfile::tempdir().expect("stub dir");
+        let fake_ralph = stub_dir.path().join("fake-ralph.sh");
+        std::fs::write(
+            &fake_ralph,
+            "#!/bin/sh\nset -eu\nprintf '%s\\t%s\\n' \"$2\" \"$3\" >> \"$FAKE_EMIT_LOG\"\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_ralph).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ralph, perms).unwrap();
+
+        let run_script = |dir: &std::path::Path, script: &str, payload_env: Option<&str>| {
+            let emit_log = dir.join(".emit-log");
+            let _ = std::fs::remove_file(&emit_log);
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-eu", "-c", script])
+                .current_dir(dir)
+                .env_remove("RALPH_FACTORY_MODE")
+                .env("RALPH_BIN", &fake_ralph)
+                .env("FAKE_EMIT_LOG", &emit_log);
+            if let Some(p) = payload_env {
+                cmd.env("RALPH_TRIGGER_PAYLOAD", p);
+            }
+            let out = cmd.output().expect("run script");
+            assert!(
+                out.status.success(),
+                "script failed {:?}\nstdout:\n{}\nstderr:\n{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let emitted = std::fs::read_to_string(&emit_log).unwrap();
+            let _ = std::fs::remove_file(&emit_log);
+            let (topic, payload) = emitted.trim().split_once('\t').unwrap();
+            (
+                topic.to_string(),
+                serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+            )
+        };
+
+        let dir = tempfile::tempdir().expect("inv fixture");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("test")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".ralph-invariants")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "# app\n").unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"type":"module","scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/mod.mjs"),
+            "export const add = (a, b) => 0;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("test/mod.test.mjs"),
+            "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1, 1));\n",
+        )
+        .unwrap();
+
+        let inv_path = dir.path().join(".ralph-invariants/verify_invariants.mjs");
+
+        // 1. Rubber-stamp 0-exit script rejected on attempt 1 -> invariants.invalid.
+        std::fs::write(
+            &inv_path,
+            "import assert from 'node:assert/strict';\nimport { pathToFileURL } from 'node:url';\nimport path from 'node:path';\nconst mod = await import(pathToFileURL(path.resolve('src/mod.mjs')).href);\nassert.equal(typeof mod.add, 'function');\n",
+        )
+        .unwrap();
+        let (topic, report) = run_script(dir.path(), red_gate, None);
+        assert_eq!(topic, "invariants.invalid", "{report}");
+        assert_eq!(report["promotable"], false);
+        assert!(!dir.path().join(".ralph/invariants.sha256").exists());
+
+        // 2. Closed exact-export equality rejected; attempt 2 -> loop.cancel.
+        std::fs::write(
+            &inv_path,
+            "import assert from 'node:assert/strict';\nimport * as mod from '../src/mod.mjs';\nassert.deepEqual(Object.keys(mod).sort(), ['add']);\nassert.equal(mod.add(1, 2), 3);\nawait import('../src/mod.mjs');\n",
+        )
+        .unwrap();
+        let (topic, report) = run_script(dir.path(), red_gate, None);
+        assert_eq!(topic, "loop.cancel", "{report}");
+        assert!(
+            report["failures"]
+                .to_string()
+                .contains("closed exact-export equality")
+        );
+
+        // 3. Reset attempts and verify >250 lines rejected.
+        std::fs::write(dir.path().join(".ralph/invariant-red-attempts"), "0\n").unwrap();
+        std::fs::write(&inv_path, "// filler\n".repeat(255)).unwrap();
+        let (topic, report) = run_script(dir.path(), red_gate, None);
+        assert_eq!(topic, "invariants.invalid", "{report}");
+        assert!(report["failures"].to_string().contains("255 lines > 250"));
+
+        // 4. Genuine red-before-green invariant passes red gate and locks SHA-256 (promotable=false).
+        std::fs::write(dir.path().join(".ralph/invariant-red-attempts"), "0\n").unwrap();
+        std::fs::write(
+            &inv_path,
+            "import assert from 'node:assert/strict';\nimport { pathToFileURL } from 'node:url';\nimport path from 'node:path';\nconst mod = await import(pathToFileURL(path.resolve('src/mod.mjs')).href);\nassert.equal(typeof mod.add, 'function');\nassert.equal(mod.add(2, 3), 5);\n",
+        )
+        .unwrap();
+        let (topic, report) = run_script(dir.path(), red_gate, None);
+        assert_eq!(topic, "invariants.locked", "{report}");
+        assert_eq!(report["status"], "RED_VERIFIED");
+        assert_eq!(report["promotable"], false);
+        let locked_sha = std::fs::read_to_string(dir.path().join(".ralph/invariants.sha256"))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(locked_sha.len(), 64);
+
+        // 5. Tampered invariant before dispute is rejected -> loop.cancel.
+        let orig_inv = std::fs::read_to_string(&inv_path).unwrap();
+        std::fs::write(&inv_path, format!("{orig_inv}// tamper\n")).unwrap();
+        let (topic, report) = run_script(dir.path(), dispute_gate, Some("bad repro"));
+        assert_eq!(topic, "loop.cancel", "{report}");
+        assert_eq!(report["status"], "DISPUTE_REJECTED_TAMPER");
+        std::fs::write(&inv_path, &orig_inv).unwrap();
+
+        // 6. 1st legitimate dispute accepted -> count=1, unlocks invariants.sha256.
+        let (topic, report) = run_script(
+            dir.path(),
+            dispute_gate,
+            Some("line 6 contradicts PROMPT.md"),
+        );
+        assert_eq!(topic, "invariants.dispute.accepted", "{report}");
+        assert_eq!(report["dispute_count"], 1);
+        assert!(!dir.path().join(".ralph/invariants.sha256").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".ralph/invariant-dispute-count"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+
+        // Re-lock invariant after accepted dispute.
+        let (topic, report) = run_script(dir.path(), red_gate, None);
+        assert_eq!(topic, "invariants.locked", "{report}");
+
+        // 7. 2nd dispute rejected -> loop.cancel (max 1).
+        let (topic, report) = run_script(dir.path(), dispute_gate, Some("second dispute"));
+        assert_eq!(topic, "loop.cancel", "{report}");
+        assert_eq!(report["status"], "DISPUTE_EXHAUSTED");
+
+        // 8. Implement app cleanly, verify_gate marks PENDING_LOOP_COMPLETE (promotable=false),
+        // then gates.LOOP_COMPLETE promotes to PROMOTABLE (promotable=true).
+        std::fs::write(
+            dir.path().join("src/mod.mjs"),
+            "export const add = (a, b) => a + b;\n",
+        )
+        .unwrap();
+
+        // Gate must FAIL if verify_gate never emitted checks.green (no promotion record).
+        let gate_no_promo = std::process::Command::new("sh")
+            .args(["-eu", "-c", gate_script])
+            .current_dir(dir.path())
+            .env_remove("RALPH_FACTORY_MODE")
+            .output()
+            .unwrap();
+        assert!(!gate_no_promo.status.success());
+
+        // Run verify_gate -> checks.green + promotable=false.
+        let (topic, report) = run_script(dir.path(), verify_gate, None);
+        assert_eq!(topic, "checks.green", "{report}");
+        let promo_mid: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(".ralph/invariant-promotion.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(promo_mid["checks_green"], true);
+        assert_eq!(promo_mid["loop_complete"], false);
+        assert_eq!(promo_mid["promotable"], false);
+
+        // Run LOOP_COMPLETE gate -> promotes to PROMOTABLE.
+        let gate_ok = std::process::Command::new("sh")
+            .args(["-eu", "-c", gate_script])
+            .current_dir(dir.path())
+            .env_remove("RALPH_FACTORY_MODE")
+            .output()
+            .unwrap();
+        assert!(
+            gate_ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&gate_ok.stderr)
+        );
+        let promo_final: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(".ralph/invariant-promotion.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(promo_final["status"], "PROMOTABLE");
+        assert_eq!(promo_final["promotable"], true);
+        assert_eq!(promo_final["checks_green"], true);
+        assert_eq!(promo_final["loop_complete"], true);
+
+        // Tampering with verify_invariants.mjs fails verify_gate (verify.rejected) and clears promotion.
+        std::fs::write(&inv_path, format!("{orig_inv}// tampered\n")).unwrap();
+        let (topic, report) = run_script(dir.path(), verify_gate, None);
+        assert_eq!(topic, "verify.rejected", "{report}");
+        assert_eq!(report["status"], "TAMPER_FAIL");
+        assert!(!dir.path().join(".ralph/invariant-promotion.json").exists());
     }
 }

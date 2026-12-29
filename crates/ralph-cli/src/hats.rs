@@ -602,8 +602,11 @@ fn check_topology<W: Write>(
     for hat in registry.all() {
         for pub_event in &hat.publishes {
             let topic = pub_event.as_str();
-            // Ignore loop completion promise
-            if topic == config.event_loop.completion_promise {
+            // Ignore loop completion/cancellation promises and required gate events
+            if topic == config.event_loop.completion_promise
+                || topic == config.event_loop.cancellation_promise
+                || config.event_loop.required_events.iter().any(|e| e == topic)
+            {
                 continue;
             }
             // Ignore if Ralph subscribes (task.start, etc - though Ralph usually PUBLISHES task.start)
@@ -1672,6 +1675,32 @@ mod tests {
             output.contains("Event 'build.done' published by 'Builder' has no hat subscribers")
         );
         assert!(output.contains("Result: Valid (1 warnings)"));
+    }
+
+    #[test]
+    fn test_validate_hats_ignores_cancellation_and_required_events() {
+        let mut registry = HatRegistry::new();
+        registry.register(mock_hat(
+            "Builder",
+            &["build.start"],
+            &["review.passed", "loop.cancel", "LOOP_COMPLETE"],
+        ));
+
+        let mut config = RalphConfig::default();
+        config.event_loop.starting_event = Some("build.start".to_string());
+        config.event_loop.completion_promise = "LOOP_COMPLETE".to_string();
+        config.event_loop.cancellation_promise = "loop.cancel".to_string();
+        config.event_loop.required_events = vec!["review.passed".to_string()];
+
+        let mut buf = Vec::new();
+        validate_hats(&mut buf, &config, &registry, false, None).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+
+        assert!(
+            output.contains("Result: Valid (0 warnings)")
+                || (output.contains("Result: Valid") && !output.contains("[warn]")),
+            "expected 0 warnings for terminal/required events, got:\n{output}"
+        );
     }
 
     #[test]

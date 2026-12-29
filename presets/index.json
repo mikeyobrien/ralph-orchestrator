@@ -36,7 +36,12 @@
   },
   {
     "name": "software-factory",
-    "description": "Two-phase empirical factory: probe and upgrade baseline hygiene/security/tests, then build with gated read-only verification",
+    "description": "Two-phase empirical factory v2.4 (Fences + optional COMPASS.md): probe and upgrade baseline hygiene/security/tests, plan, build, and verify",
+    "category": "development"
+  },
+  {
+    "name": "software-factory-invariants",
+    "description": "Risk-tiered software factory v2.4-invariants: adds pre-build black-box invariant verifiers, 1-shot dispute gate, and safe lock promotion",
     "category": "development"
   }
 ]
