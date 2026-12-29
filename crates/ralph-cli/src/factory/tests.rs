@@ -1,0 +1,380 @@
+use super::checks::{
+    find_unsafe_html_interpolation, has_unsafe_sql_interpolation, run_gate, run_probe, run_verify,
+};
+use super::detect::{FactoryMode, compass_present, detect_mode, discover_stack};
+use super::init::scaffold_factory;
+use super::invariants::{
+    run_dispute_gate, run_red_gate, sha256_bytes, strip_js_comments, validate_invariant_source,
+};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+
+fn git_init_commit(dir: &Path) {
+    Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .status()
+        .expect("git init");
+    Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(dir)
+        .status()
+        .expect("git email");
+    Command::new("git")
+        .args(["config", "user.name", "Test User"])
+        .current_dir(dir)
+        .status()
+        .expect("git name");
+    Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(dir)
+        .status()
+        .expect("git add");
+    Command::new("git")
+        .args(["commit", "-q", "-m", "init"])
+        .current_dir(dir)
+        .status()
+        .expect("git commit");
+}
+
+fn write_clean_node_repo(dir: &Path, with_compass: bool) {
+    fs::write(dir.join(".gitignore"), "node_modules/\n.ralph/\n").unwrap();
+    fs::write(
+        dir.join("AGENTS.md"),
+        "# AGENTS\n- Stack: Node\n- Test: npm test\n",
+    )
+    .unwrap();
+    if with_compass {
+        fs::write(dir.join("COMPASS.md"), "# COMPASS\n## Goals\n- Clean\n").unwrap();
+    }
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"demo","type":"module","scripts":{"test":"node --test"}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("test")).unwrap();
+    fs::write(
+        dir.join("src/index.mjs"),
+        "export const add = (a, b) => a + b;\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("test/index.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/index.mjs';\ntest('add', () => assert.equal(add(2, 3), 5));\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn scaffold_refuses_clobber_and_overwrites_with_force() {
+    let dir = TempDir::new().unwrap();
+    let outcome = scaffold_factory(dir.path(), false, false).expect("initial scaffold");
+    assert_eq!(outcome.preset_name, "software-factory");
+    assert!(
+        outcome.compass_lines <= 30,
+        "lines={}",
+        outcome.compass_lines
+    );
+    let compass = fs::read_to_string(dir.path().join("COMPASS.md")).unwrap();
+    assert!(compass.contains("## Goals"));
+    assert!(compass.contains("## 1-Year North Star"));
+    assert!(compass.contains("## Protected Seams"));
+    assert!(compass.contains("## Anti-YAGNI Boundary"));
+
+    let config = fs::read_to_string(dir.path().join("ralph.yml")).unwrap();
+    assert!(config.contains("builtin:software-factory"));
+
+    fs::write(dir.path().join("COMPASS.md"), "custom\n").unwrap();
+    assert!(scaffold_factory(dir.path(), true, false).is_err());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("COMPASS.md")).unwrap(),
+        "custom\n"
+    );
+
+    let inv = scaffold_factory(dir.path(), true, true).expect("force overwrite");
+    assert_eq!(inv.preset_name, "software-factory-invariants");
+    let inv_cfg = fs::read_to_string(dir.path().join("ralph.yml")).unwrap();
+    assert!(inv_cfg.contains("builtin:software-factory-invariants"));
+    assert!(inv_cfg.contains("max_iterations: 24"));
+}
+
+#[test]
+fn detect_mode_handles_container_maintenance_and_blood() {
+    let empty = TempDir::new().unwrap();
+    assert_eq!(detect_mode(empty.path(), None), FactoryMode::Container);
+    assert_eq!(
+        detect_mode(empty.path(), Some("codebase")),
+        FactoryMode::Codebase
+    );
+
+    let maint = TempDir::new().unwrap();
+    fs::create_dir_all(maint.path().join(".git")).unwrap();
+    fs::write(
+        maint.path().join("PROMPT.md"),
+        "Sanitize the git history by scrubbing exposed HF_TOKEN values.",
+    )
+    .unwrap();
+    assert_eq!(detect_mode(maint.path(), None), FactoryMode::Container);
+
+    fs::write(
+        maint.path().join("PROMPT.md"),
+        "Sanitize the git repo and add unit tests for the REST API endpoint.",
+    )
+    .unwrap();
+    assert_eq!(detect_mode(maint.path(), None), FactoryMode::Codebase);
+
+    let blood = TempDir::new().unwrap();
+    fs::write(blood.path().join("package.blood"), "name = \"demo\"\n").unwrap();
+    assert_eq!(detect_mode(blood.path(), None), FactoryMode::Codebase);
+    let _ = discover_stack(blood.path(), false, false);
+}
+
+#[test]
+fn sql_and_html_static_scanners_match_v25_rules() {
+    assert!(!has_unsafe_sql_interpolation(
+        "db.prepare(`SELECT ${USER_COLUMNS} FROM users WHERE id = ?`);"
+    ));
+    assert!(has_unsafe_sql_interpolation(
+        "db.prepare(`SELECT ${userCols} FROM users WHERE id = ?`);"
+    ));
+    assert!(has_unsafe_sql_interpolation(
+        "db.exec(`DELETE FROM users WHERE id = ${USER_ID}`);"
+    ));
+    assert!(has_unsafe_sql_interpolation(
+        "db.query(`SELECT ${USER_COLUMNS} FROM users WHERE id = ${id}`);"
+    ));
+
+    assert!(
+        find_unsafe_html_interpolation(
+            "const s = `<li class=\"${done ? 'active' : 'idle'}\">${escapeHtml(name)}</li>`;"
+        )
+        .is_none()
+    );
+    assert!(find_unsafe_html_interpolation("const s = `<p>${userName}</p>`;").is_some());
+}
+
+#[test]
+fn probe_detects_optional_compass_and_mature_agents_md() {
+    let greenfield = TempDir::new().unwrap();
+    fs::write(greenfield.path().join("package.json"), "{}").unwrap();
+    let res = run_probe(greenfield.path(), None, None);
+    assert_eq!(res.event_topic, "upgrade.needed");
+    assert_eq!(res.report.compass_present, Some(false));
+    assert!(res.report.failures.iter().any(|f| f.contains("greenfield")));
+
+    let mature = TempDir::new().unwrap();
+    write_clean_node_repo(mature.path(), true);
+    let long_agents = (1..=65)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(mature.path().join("AGENTS.md"), &long_agents).unwrap();
+    git_init_commit(mature.path());
+    assert!(compass_present(mature.path()));
+
+    let res = run_probe(mature.path(), None, None);
+    assert_eq!(res.event_topic, "upgrade.passed", "{:?}", res.report);
+    assert_eq!(res.report.compass_present, Some(true));
+    assert_eq!(res.report.stack, Some("node"));
+    assert!(
+        res.report
+            .warnings
+            .iter()
+            .any(|w| w.contains("mature repo"))
+    );
+}
+
+#[test]
+fn verify_and_gate_block_untracked_skip_marker_and_allow_safe_patterns() {
+    let dir = TempDir::new().unwrap();
+    write_clean_node_repo(dir.path(), false);
+    fs::write(
+        dir.path().join("src/index.mjs"),
+        "export const add = (a, b) => a + b;\nexport const COLS = 'a, b';\nexport const q = (db) => db.prepare(`SELECT ${COLS} FROM t WHERE id = ?`);\nexport const html = (ok, esc) => `<p class=\"${ok ? 'ok' : 'bad'}\">${escapeHtml(esc)}</p>`;\n",
+    )
+    .unwrap();
+    git_init_commit(dir.path());
+
+    let ver = run_verify(dir.path(), None, None, false);
+    assert_eq!(ver.event_topic, "checks.green", "{:?}", ver.report);
+    let gate = run_gate(dir.path(), None, None, false);
+    assert!(gate.is_ok(), "{gate:?}");
+
+    fs::write(
+        dir.path().join("test/extra.test.mjs"),
+        "import test from 'node:test';\ntest('s', (t) => { t.skip('later'); });\n",
+    )
+    .unwrap();
+    let ver2 = run_verify(dir.path(), None, None, false);
+    assert_eq!(ver2.event_topic, "verify.blocked");
+    assert!(
+        ver2.report
+            .failures
+            .iter()
+            .any(|f| f.contains("untracked test file"))
+    );
+    assert!(run_gate(dir.path(), None, None, false).is_err());
+}
+
+#[test]
+fn invariant_source_validation_allows_pkg_keys_but_rejects_mocks_and_closed_exports() {
+    let clean = strip_js_comments(
+        r"
+        import assert from 'node:assert/strict';
+        // Object.keys(mod).sort() inside comment is ignored
+        const mod = await import('../src/index.mjs');
+        const pkg = JSON.parse('{}');
+        assert.equal(typeof mod.add, 'function');
+        assert.deepEqual(Object.keys(pkg.dependencies), []);
+        ",
+    );
+    assert!(validate_invariant_source(&clean).is_empty(), "{clean}");
+
+    let mocked = strip_js_comments(
+        "import { mock } from 'node:test';\nimport assert from 'node:assert/strict';\nimport('../x.mjs');\nassert.ok(mock);\n",
+    );
+    assert!(
+        validate_invariant_source(&mocked)
+            .iter()
+            .any(|f| f.contains("node:test mock"))
+    );
+
+    let closed_sort = strip_js_comments(
+        "import * as mod from '../src/index.mjs';\nimport assert from 'node:assert/strict';\nassert.deepEqual(Object.keys(mod).sort(), ['add']);\n",
+    );
+    assert!(
+        validate_invariant_source(&closed_sort)
+            .iter()
+            .any(|f| f.contains("closed exact-export equality"))
+    );
+
+    let closed_reflect = strip_js_comments(
+        "const api = await import('../src/index.mjs');\nimport assert from 'node:assert/strict';\nassert.equal(Reflect.ownKeys(api).length, 1);\n",
+    );
+    assert!(
+        validate_invariant_source(&closed_reflect)
+            .iter()
+            .any(|f| f.contains("closed exact-export equality"))
+    );
+}
+
+#[test]
+fn invariant_red_dispute_verify_and_gate_lifecycle() {
+    let dir = TempDir::new().unwrap();
+    write_clean_node_repo(dir.path(), true);
+    let inv_dir = dir.path().join(".ralph-invariants");
+    fs::create_dir_all(&inv_dir).unwrap();
+    let inv_script = inv_dir.join("verify_invariants.mjs");
+
+    // Prior locked wave1.mjs (passes cleanly).
+    let wave1 = inv_dir.join("wave1.mjs");
+    let wave1_src = "import assert from 'node:assert/strict';\nconst m = await import('../src/index.mjs');\nassert.equal(m.add(2, 3), 5);\n";
+    fs::write(&wave1, wave1_src).unwrap();
+    let wave1_sha = sha256_bytes(wave1_src.as_bytes());
+    fs::create_dir_all(dir.path().join(".ralph")).unwrap();
+    fs::write(
+        dir.path().join(".ralph/prior-invariants.sha256"),
+        format!("{wave1_sha} wave1.mjs\n"),
+    )
+    .unwrap();
+
+    // >250 line script rejected on attempt 1 -> invariants.invalid.
+    let bloated = (0..255)
+        .map(|i| format!("// line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\nimport assert from 'node:assert/strict';\nconst m = await import('../src/index.mjs');\nassert.equal(m.add(1, 1), 3);\n";
+    fs::write(&inv_script, bloated).unwrap();
+    let r1 = run_red_gate(dir.path(), 2);
+    assert_eq!(r1.event_topic, "invariants.invalid");
+
+    // Valid red-before-green script (fails pre-build).
+    let red_src = "\
+import assert from 'node:assert/strict';
+const m = await import('../src/index.mjs');
+assert.equal(typeof m.sub, 'function');
+assert.equal(m.sub(5, 2), 3);
+console.log('ok');
+";
+    fs::write(&inv_script, red_src).unwrap();
+    let r2 = run_red_gate(dir.path(), 2);
+    assert_eq!(r2.event_topic, "invariants.locked", "{:?}", r2.payload);
+    assert_eq!(r2.payload["status"], "RED_VERIFIED");
+    assert_eq!(r2.payload["promotable"], false);
+
+    // First dispute succeeds, resets red-attempts while preserving total.
+    let d1 = run_dispute_gate(dir.path(), "self-contradiction repro");
+    assert_eq!(d1.event_topic, "invariants.dispute.accepted");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".ralph/invariant-red-attempts"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".ralph/invariant-red-attempts-total"))
+            .unwrap()
+            .trim(),
+        "2"
+    );
+
+    // Post-dispute green verifier preserves prior_red_status: "RED_VERIFIED".
+    let green_src = "\
+import assert from 'node:assert/strict';
+const m = await import('../src/index.mjs');
+assert.equal(typeof m.add, 'function');
+assert.equal(m.add(2, 2), 4);
+console.log('ok');
+";
+    fs::write(&inv_script, green_src).unwrap();
+    let r3 = run_red_gate(dir.path(), 2);
+    assert_eq!(r3.event_topic, "invariants.locked", "{:?}", r3.payload);
+    assert_eq!(r3.payload["status"], "DISPUTE_REVERIFIED_GREEN");
+    assert_eq!(r3.payload["prior_red_status"], "RED_VERIFIED");
+
+    // Second dispute fails closed with loop.cancel.
+    let d2 = run_dispute_gate(dir.path(), "second dispute");
+    assert_eq!(d2.event_topic, "loop.cancel");
+    assert_eq!(d2.payload["status"], "DISPUTE_EXHAUSTED");
+
+    // Gate without prior verify fails closed.
+    assert!(run_gate(dir.path(), None, None, true).is_err());
+
+    // verify --invariants writes PENDING_LOOP_COMPLETE -> gate --invariants promotes to PROMOTABLE.
+    let v_ok = run_verify(dir.path(), None, None, true);
+    assert_eq!(v_ok.event_topic, "checks.green", "{:?}", v_ok.report);
+    let pending: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(dir.path().join(".ralph/invariant-promotion.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pending["status"], "PENDING_LOOP_COMPLETE");
+    assert_eq!(pending["promotable"], false);
+    assert_eq!(pending["checks_green"], true);
+
+    let g_ok = run_gate(dir.path(), None, None, true);
+    assert!(g_ok.is_ok(), "{g_ok:?}");
+    let promoted: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(dir.path().join(".ralph/invariant-promotion.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(promoted["status"], "PROMOTABLE");
+    assert_eq!(promoted["promotable"], true);
+    assert_eq!(promoted["loop_complete"], true);
+
+    // Tampering prior wave1.mjs blocks verify with verify.rejected and deletes promotion record.
+    fs::write(&wave1, "// tampered\n").unwrap();
+    let v_tamper = run_verify(dir.path(), None, None, true);
+    assert_eq!(v_tamper.event_topic, "verify.rejected");
+    assert_eq!(v_tamper.report.status, "TAMPER_FAIL");
+    assert!(!dir.path().join(".ralph/invariant-promotion.json").exists());
+
+    // Corrupt dispute counter fails closed.
+    fs::write(&wave1, wave1_src).unwrap();
+    fs::write(dir.path().join(".ralph/invariant-dispute-count"), "abc\n").unwrap();
+    let d_corrupt = run_dispute_gate(dir.path(), "corrupt");
+    assert_eq!(d_corrupt.event_topic, "loop.cancel");
+    assert_eq!(d_corrupt.payload["status"], "DISPUTE_EXHAUSTED");
+}

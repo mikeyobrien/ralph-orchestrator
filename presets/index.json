@@ -36,12 +36,12 @@
   },
   {
     "name": "software-factory",
-    "description": "Two-phase empirical factory v2.4 (Fences + optional COMPASS.md): probe and upgrade baseline hygiene/security/tests, plan, build, and verify",
+    "description": "Two-phase empirical factory v2.5 (native Rust `ralph factory` gates + optional COMPASS.md): probe, upgrade, plan, build, and verify",
     "category": "development"
   },
   {
     "name": "software-factory-invariants",
-    "description": "Risk-tiered software factory v2.4-invariants: adds pre-build black-box invariant verifiers, 1-shot dispute gate, and safe lock promotion",
+    "description": "Risk-tiered software factory v2.5-invariants (native Rust `ralph factory` gates): adds pre-build black-box invariant verifiers, 1-shot dispute gate, and safe lock promotion",
     "category": "development"
   }
 ]

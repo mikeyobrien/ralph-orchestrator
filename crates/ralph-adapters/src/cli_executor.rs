@@ -426,7 +426,10 @@ impl CliExecutor {
         })
     }
 
-    /// Terminates the child process with SIGTERM, then SIGKILL if it ignores graceful shutdown.
+    /// Terminates the child process group with SIGTERM, waits up to grace with
+    /// the leader unreaped (preventing PID/PGID reuse), then unconditionally
+    /// sends SIGKILL to `-pgid` before reaping so surviving grandchildren
+    /// cannot outlive the timed-out leader and emit stale events.
     async fn terminate_child_and_wait(
         child: &mut Child,
     ) -> std::io::Result<std::process::ExitStatus> {
@@ -437,20 +440,46 @@ impl CliExecutor {
         }
 
         #[cfg(unix)]
-        if let Some(pid) = child.id() {
+        if let Some(pid_u32) = child.id() {
+            use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+
             #[allow(clippy::cast_possible_wrap)]
-            let pid = Pid::from_raw(pid as i32);
+            let pid = Pid::from_raw(pid_u32 as i32);
             let pgid = Pid::from_raw(-pid.as_raw());
             debug!(%pid, "Sending SIGTERM to child process group");
             let _ = kill(pgid, Signal::SIGTERM);
-            match tokio::time::timeout(TERMINATION_GRACE_TIMEOUT, child.wait()).await {
-                Ok(status) => status,
-                Err(_) => {
-                    warn!(%pid, "Child process ignored SIGTERM, sending SIGKILL");
-                    let _ = kill(pgid, Signal::SIGKILL);
-                    child.wait().await
+
+            let start = Instant::now();
+            let mut leader_gone = false;
+            let mut leader_exited = false;
+            while start.elapsed() < TERMINATION_GRACE_TIMEOUT {
+                match waitid(
+                    Id::Pid(pid),
+                    WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+                ) {
+                    Ok(WaitStatus::StillAlive) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Ok(_) => {
+                        leader_exited = true;
+                        break;
+                    }
+                    Err(_) => {
+                        leader_gone = true;
+                        break;
+                    }
                 }
             }
+
+            if !leader_gone {
+                if leader_exited {
+                    debug!(%pid, "Leader exited on SIGTERM; sending SIGKILL to process group for survivors");
+                } else {
+                    warn!(%pid, "Child process ignored SIGTERM, sending SIGKILL to process group");
+                }
+                let _ = kill(pgid, Signal::SIGKILL);
+            }
+            child.wait().await
         } else {
             child.wait().await
         }
@@ -1239,6 +1268,41 @@ mod tests {
         assert!(
             reason.contains("OMP"),
             "OMP mismatch must be OMP-labelled: {reason}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_timeout_kills_grandchild_ignoring_sigterm_after_leader_exits() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let sentinel = temp_dir.path().join("late-emit");
+        let script = format!(
+            "trap 'exit 0' TERM; \
+             (trap '' TERM; sleep 1.2; printf stale > '{}') & \
+             while :; do sleep 0.1; done",
+            sentinel.display()
+        );
+        let backend = CliBackend {
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            prompt_mode: PromptMode::Arg,
+            prompt_flag: None,
+            output_format: OutputFormat::Text,
+            env_vars: vec![],
+        };
+        let mut executor = CliExecutor::new(backend);
+        executor.set_wall_limit(Duration::from_millis(300));
+
+        let result = executor
+            .execute_capture_with_timeout("", Some(Duration::from_secs(5)))
+            .await
+            .expect("execute returns timed-out result");
+        assert!(result.timed_out);
+
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(
+            !sentinel.exists(),
+            "grandchild ignoring SIGTERM must be SIGKILLed even when leader exits on SIGTERM"
         );
     }
 }

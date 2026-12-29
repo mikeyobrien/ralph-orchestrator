@@ -1,0 +1,193 @@
+//! Native Rust implementation of the Software Factory v2.5 CLI subcommands.
+//!
+//! Moves all deterministic probe, verify, final gate, red-gate, dispute-gate,
+//! and scaffolding logic out of inline YAML bash/Python heredocs into compiled,
+//! unit-tested Rust with zero Python dependency for non-Python repositories.
+
+mod checks;
+mod detect;
+mod init;
+mod invariants;
+#[cfg(test)]
+mod tests;
+
+use crate::ColorMode;
+use crate::EmitArgs;
+use crate::emit_command_with_root;
+use anyhow::Result;
+use clap::{Args, Subcommand};
+use std::path::{Path, PathBuf};
+
+/// Arguments for `ralph factory`.
+#[derive(Args, Debug)]
+pub(crate) struct FactoryArgs {
+    #[command(subcommand)]
+    pub(crate) command: FactoryCommand,
+}
+
+/// Subcommands under `ralph factory`.
+#[derive(Subcommand, Debug)]
+pub(crate) enum FactoryCommand {
+    /// Run polyglot workspace readiness, hygiene, security, and optional COMPASS.md probe.
+    Probe,
+
+    /// Run deterministic pre-review verification (tests, hygiene, security, optional invariants).
+    Verify(InvariantsFlagArgs),
+
+    /// Run final LOOP_COMPLETE gate (shares verification core with `verify`; promotes invariant lock).
+    Gate(InvariantsFlagArgs),
+
+    /// Manage pre-build black-box invariant verifier gates.
+    Invariants(InvariantsArgs),
+
+    /// Scaffold a concise COMPASS.md (<=30 lines) and clean ralph.yml.
+    Init(FactoryInitArgs),
+}
+
+/// Shared `--invariants` flag for `verify` and `gate`.
+#[derive(Args, Debug, Default)]
+pub(crate) struct InvariantsFlagArgs {
+    /// Enforce SHA-256-locked `.ralph-invariants/*.mjs` integrity, execution, and promotion state.
+    #[arg(long)]
+    pub(crate) invariants: bool,
+}
+
+/// Arguments for `ralph factory invariants`.
+#[derive(Args, Debug)]
+pub(crate) struct InvariantsArgs {
+    #[command(subcommand)]
+    pub(crate) command: InvariantsCommand,
+}
+
+/// Subcommands under `ralph factory invariants`.
+#[derive(Subcommand, Debug)]
+pub(crate) enum InvariantsCommand {
+    /// Run pre-build red-before-green validation and write `.ralph/invariants.sha256`.
+    RedGate,
+
+    /// Run 1-shot `invariants.dispute` escape-hatch gate (max 1 dispute per wave).
+    DisputeGate,
+}
+
+/// Arguments for `ralph factory init`.
+#[derive(Args, Debug, Default)]
+pub(crate) struct FactoryInitArgs {
+    /// Configure the risk-tiered `software-factory-invariants` preset instead of `software-factory`.
+    #[arg(long)]
+    pub(crate) with_invariants: bool,
+
+    /// Overwrite existing `COMPASS.md` and `ralph.yml`.
+    #[arg(long)]
+    pub(crate) force: bool,
+}
+
+/// Dispatches `ralph factory ...` subcommands.
+pub(crate) fn execute(args: FactoryArgs, color_mode: ColorMode) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let mode_override = std::env::var("RALPH_FACTORY_MODE").ok();
+    let verify_script_override = std::env::var("RALPH_FACTORY_VERIFY_SCRIPT").ok();
+    let trigger_payload = std::env::var("RALPH_TRIGGER_PAYLOAD").unwrap_or_default();
+    let eval_wave = std::env::var("RALPH_EVAL_WAVE")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+
+    match args.command {
+        FactoryCommand::Probe => {
+            let result = checks::run_probe(
+                &cwd,
+                mode_override.as_deref(),
+                verify_script_override.as_deref(),
+            );
+            let json = serde_json::to_string(&result.report)?;
+            println!("{json}");
+            emit_event(color_mode, &cwd, result.event_topic, &json)?;
+            Ok(())
+        }
+        FactoryCommand::Verify(flags) => {
+            let result = checks::run_verify(
+                &cwd,
+                mode_override.as_deref(),
+                verify_script_override.as_deref(),
+                flags.invariants,
+            );
+            let json = serde_json::to_string(&result.report)?;
+            println!("{json}");
+            emit_event(color_mode, &cwd, result.event_topic, &json)?;
+            Ok(())
+        }
+        FactoryCommand::Gate(flags) => {
+            let outcome = checks::run_gate(
+                &cwd,
+                mode_override.as_deref(),
+                verify_script_override.as_deref(),
+                flags.invariants,
+            );
+            match outcome {
+                Ok(summary) => {
+                    for warning in &summary.warnings {
+                        eprintln!("GATE WARN: {warning}");
+                    }
+                    println!("{}", summary.message);
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!("GATE FAIL ({} issue(s)):", err.failures.len());
+                    for failure in &err.failures {
+                        eprintln!(" - {failure}");
+                    }
+                    anyhow::bail!("{}", err.summary)
+                }
+            }
+        }
+        FactoryCommand::Invariants(inv) => match inv.command {
+            InvariantsCommand::RedGate => {
+                let result = invariants::run_red_gate(&cwd, eval_wave);
+                let json = serde_json::to_string(&result.payload)?;
+                println!("{json}");
+                emit_event(color_mode, &cwd, result.event_topic, &json)?;
+                Ok(())
+            }
+            InvariantsCommand::DisputeGate => {
+                let result = invariants::run_dispute_gate(&cwd, &trigger_payload);
+                let json = serde_json::to_string(&result.payload)?;
+                println!("{json}");
+                emit_event(color_mode, &cwd, result.event_topic, &json)?;
+                Ok(())
+            }
+        },
+        FactoryCommand::Init(init_args) => {
+            let outcome = init::scaffold_factory(&cwd, init_args.with_invariants, init_args.force)?;
+            let use_colors = color_mode.should_use_colors();
+            crate::print_success(
+                use_colors,
+                format_args!(
+                    "Scaffolded COMPASS.md ({} lines) and ralph.yml ({})",
+                    outcome.compass_lines, outcome.preset_name
+                ),
+            );
+            println!("Next: edit COMPASS.md and PROMPT.md, then run:");
+            println!(
+                "  ralph run -c ralph.yml -H builtin:{}",
+                outcome.preset_name
+            );
+            Ok(())
+        }
+    }
+}
+
+fn emit_event(color_mode: ColorMode, root: &Path, topic: &str, payload: &str) -> Result<()> {
+    let events_override = std::env::var("RALPH_EVENTS_FILE")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let root_buf = root.to_path_buf();
+    let args = EmitArgs {
+        topic: topic.to_string(),
+        payload: payload.to_string(),
+        json: false,
+        ts: None,
+        file: PathBuf::from(".ralph/events.jsonl"),
+    };
+    emit_command_with_root(color_mode, args, Some(&root_buf), events_override)
+}

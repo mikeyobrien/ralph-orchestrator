@@ -23,6 +23,7 @@ mod bot;
 mod config_resolution;
 mod display;
 mod doctor;
+mod factory;
 mod hats;
 mod hooks;
 mod init;
@@ -674,6 +675,9 @@ enum Commands {
     /// Emit an event to the current run's events file with proper JSON formatting
     Emit(EmitArgs),
 
+    /// Run Software Factory v2.5 probes, verification gates, invariant gates, and scaffolding
+    Factory(factory::FactoryArgs),
+
     /// Start a Prompt-Driven Development planning session
     Plan(PlanArgs),
 
@@ -1203,6 +1207,7 @@ async fn main() -> Result<()> {
         Some(Commands::Init(args)) => init_command(cli.color, args),
         Some(Commands::Clean(args)) => clean_command(&config_sources, cli.color, args),
         Some(Commands::Emit(args)) => emit_command(cli.color, args),
+        Some(Commands::Factory(args)) => factory::execute(args, cli.color),
         Some(Commands::Plan(args)) => {
             sop_command(
                 &config_sources,
@@ -2383,7 +2388,7 @@ fn emit_command(color_mode: ColorMode, args: EmitArgs) -> Result<()> {
     emit_command_with_root(color_mode, args, None, events_override)
 }
 
-fn emit_command_with_root(
+pub(crate) fn emit_command_with_root(
     color_mode: ColorMode,
     args: EmitArgs,
     root: Option<&PathBuf>,

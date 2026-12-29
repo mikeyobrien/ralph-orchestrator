@@ -1074,27 +1074,46 @@ impl PtyExecutor {
         let pgid = Pid::from_raw(-pid.as_raw());
 
         if graceful {
+            use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+
             debug!(pid = %pid, "Sending SIGTERM to process group");
             let _ = kill(pgid, Signal::SIGTERM);
 
-            // Wait up to 5 seconds for graceful exit (reduced from 5s for better UX)
+            // Wait up to 2s with the leader unreaped (WNOWAIT prevents PID/PGID
+            // reuse), then unconditionally send SIGKILL to -pgid below so any
+            // grandchild that ignored SIGTERM or outlived the leader is killed.
             let grace_period = Duration::from_secs(2);
             let start = Instant::now();
+            let mut leader_gone = false;
+            let mut leader_exited = false;
 
             while start.elapsed() < grace_period {
-                if child
-                    .try_wait()
-                    .map_err(|e| io::Error::other(e.to_string()))?
-                    .is_some()
-                {
-                    return Ok(());
+                match waitid(
+                    Id::Pid(pid),
+                    WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+                ) {
+                    Ok(WaitStatus::StillAlive) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Ok(_) => {
+                        leader_exited = true;
+                        break;
+                    }
+                    Err(_) => {
+                        leader_gone = true;
+                        break;
+                    }
                 }
-                // Use async sleep to avoid blocking the tokio runtime
-                tokio::time::sleep(Duration::from_millis(50)).await;
             }
 
-            // Still running after grace period - force kill
-            debug!(pid = %pid, "Grace period expired, sending SIGKILL to process group");
+            if leader_gone {
+                return Ok(());
+            }
+            if leader_exited {
+                debug!(pid = %pid, "Leader exited on SIGTERM; sending SIGKILL to process group for survivors");
+            } else {
+                debug!(pid = %pid, "Grace period expired, sending SIGKILL to process group");
+            }
         }
 
         debug!(pid = %pid, "Sending SIGKILL to process group");
