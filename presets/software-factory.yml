@@ -72,7 +72,7 @@ hats:
       Read-only planning — do NOT edit files. Read `PROMPT.md`, `AGENTS.md` (if present), and `COMPASS.md` only if present.
       In container mode or on recovery (`build_planner.timeout` / `build_planner.scope_violation`), emit a brief 3-6 bullet plan immediately.
       Otherwise write a terse <=25-bullet Phase 2 plan: files/contracts, milestone slice order, edge/security/persistence checks, and focused tests.
-      When `COMPASS.md` exists: align trade-offs with `## 1-Year North Star` / `## 1-Year Picture` and `## Architectural Principles`, preserve `## Protected Seams`, and enforce `## Anti-YAGNI Boundary` / `## Non-Goals Today`.
+      When `COMPASS.md` exists: align trade-offs with `## 1-Year North Star` / `## 1-Year Picture` and `## Architectural Principles`, preserve `## Protected Seams`, and carry forward every concrete numeric/LOC cap, forbidden flag/subsystem/export, and modularity constraint from `## Anti-YAGNI Boundary` / `## Non-Goals Today` into the plan.
       Emit `ralph emit "plan.build" "<plan>"` (or `ralph emit "loop.cancel" "<blocker>"`).
   builder:
     name: Builder
@@ -85,7 +85,7 @@ hats:
     scratchpad: { enabled: false }
     instructions: |
       Phase 2 — implement `PROMPT.md` cleanly (one complete milestone slice at a time if multi-milestone). Read `COMPASS.md` only if present.
-      When `COMPASS.md` exists: honor `## Architectural Principles`, preserve `## Protected Seams` (no monolithic shortcuts), and obey `## Anti-YAGNI Boundary` / `## Non-Goals Today` (no speculative routes/flags/tables/dead exports).
+      When `COMPASS.md` exists: honor `## Architectural Principles`, preserve `## Protected Seams` (no monolithic shortcuts), and obey `## Anti-YAGNI Boundary` / `## Non-Goals Today` (no speculative routes/flags/tables/dead exports); empirically check every explicit `COMPASS.md` limit (e.g. `wc -l` for LOC caps, exports/flags check) and trim bloat before emitting `verify.ready`.
       Recovery: on `builder.timeout`, inspect disk/git and finish remaining gaps without restarting; on `probe`/`upgrader`/`build_planner` recovery, inspect workspace directly and build `PROMPT.md`; on `verify_gate`/`verifier` recovery, keep checks fast (<60s); on `*.scope_violation`, clean stray edits and re-emit `verify.ready`.
       Container mode: keep `/app` spotless and maintain executable `/tmp/factory-verify.sh` covering all requirements.
       Codebase mode: add focused tests (happy path, validation, security/auth, persistence), no skips/suppressions, no secrets, no dynamic SQL interpolation (static `?` params; constant `SELECT ${UPPER_CONST}` only), no unescaped HTML.
@@ -111,7 +111,7 @@ hats:
     instructions: |
       Read-only — do NOT edit files or re-run full suites already passed by `verify_gate`.
       Inspect `git diff` + untracked files (or `/tmp/factory-verify.sh` in container mode) against `PROMPT.md`. Run 1-2 fast (<30s) live edge/security/persistence probes if runnable; clean up temp files and processes.
-      When `COMPASS.md` exists, audit `## Protected Seams`, `## Anti-YAGNI Boundary` / `## Non-Goals Today`, and `## Architectural Principles`; emit `Compass: <pass|reject summary>` (else `Compass: n/a (no COMPASS.md)`).
+      When `COMPASS.md` exists, audit `## Protected Seams`, `## Anti-YAGNI Boundary` / `## Non-Goals Today`, and `## Architectural Principles`: empirically measure every explicit numeric/LOC limit (`wc -l`) and forbidden subsystem/flag/export listed in `COMPASS.md`, reject via `verify.rejected` if any cap or boundary is exceeded, and include the measured figures in `Compass: <pass|reject summary>` (else `Compass: n/a (no COMPASS.md)`).
       Block only on reproducible defects (missed contract, bug, security hole, seam/YAGNI violation, vacuous check, stray file): `ralph emit "verify.rejected" "<command, file:line, repro>"`.
       More milestones remaining: `ralph emit "slice.passed" "<verified slice + remaining>"`.
       All complete: emit in exact order — `ralph emit "review.passed" "<summary>"` then `ralph emit "LOOP_COMPLETE" "<summary>"`.
