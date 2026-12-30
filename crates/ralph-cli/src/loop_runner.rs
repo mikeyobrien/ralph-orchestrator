@@ -1085,13 +1085,19 @@ pub(crate) async fn run_loop_impl(
         // Step 3: R13 per-worker timeout — active hat.timeout, else the resolved
         // adapter settings timeout for the effective backend (override → default
         // → built-in 300s). aggregate.timeout is excluded (aggregator-wait only).
-        let timeout_secs = config.per_worker_timeout_secs(
-            hat_config_opt.and_then(|c| c.timeout),
-            &backend_name_for_timeout,
-        );
+        let hat_timeout = hat_config_opt.and_then(|c| c.timeout);
+        let timeout_secs = config.per_worker_timeout_secs(hat_timeout, &backend_name_for_timeout);
         let timeout = Some(Duration::from_secs(timeout_secs));
-        if astra && let Some(exec) = pty_executor.as_mut() {
-            exec.set_wall_limit(Duration::from_secs(timeout_secs));
+        // `timeout` above bounds *inactivity*: every emitted line resets it, so a
+        // backend that keeps talking never trips it. A declared
+        // `hats.<hat>.timeout` is an execution bound, so also enforce it as
+        // elapsed time — the same bound wave workers already get.
+        let wall_limit = sequential_wall_limit(hat_timeout);
+        if let Some(exec) = pty_executor.as_mut() {
+            match wall_limit {
+                Some(limit) => exec.set_wall_limit(limit),
+                None => exec.clear_wall_limit(),
+            }
         }
         let backend_label = if script_triggers.is_some() {
             SCRIPT_BACKEND.to_string()
@@ -1195,8 +1201,8 @@ pub(crate) async fn run_loop_impl(
                 .map(|outcome| (outcome, None))
             } else {
                 let mut executor = CliExecutor::new(effective_backend.clone());
-                if astra {
-                    executor.set_wall_limit(Duration::from_secs(timeout_secs));
+                if let Some(limit) = wall_limit {
+                    executor.set_wall_limit(limit);
                 }
                 let result = executor
                     .execute(&prompt, stdout(), timeout, verbosity == Verbosity::Verbose)
@@ -3221,6 +3227,17 @@ async fn execute_acp(
         context_tokens,
         num_turns: pty_result.num_turns,
     })
+}
+
+/// Elapsed-time bound for a sequential activation, derived from `hats.<hat>.timeout`.
+///
+/// A declared hat timeout is the same number the wave path enforces per worker
+/// (`RalphConfig::per_worker_timeout_secs`), so both derive from one field. An
+/// unset hat timeout yields no elapsed bound: the adapter setting is documented as
+/// an *inactivity* timeout, and turning its 300 s default into a wall clock would
+/// truncate legitimate long sequential hats.
+fn sequential_wall_limit(hat_timeout: Option<u32>) -> Option<Duration> {
+    hat_timeout.map(|secs| Duration::from_secs(u64::from(secs)))
 }
 
 async fn execute_pty(
@@ -8797,6 +8814,42 @@ hats:
             BackendOutputFormat::OmpStreamJson,
         );
         assert_eq!(delta.as_deref(), Some("ok"));
+    }
+
+    /// Sequential and wave activations take their bound from the same field, so a
+    /// declared `hats.<hat>.timeout` must cut both at the same number. This pins
+    /// the two paths together: changing one without the other fails here.
+    #[test]
+    fn test_sequential_and_wave_timeouts_share_the_hat_timeout() {
+        let config: RalphConfig = serde_yaml::from_str(
+            r"
+adapters:
+  default:
+    timeout: 450
+  claude:
+    timeout: 999
+",
+        )
+        .expect("parse config");
+
+        for (hat_timeout, backend) in [
+            (Some(60_u32), "claude"),
+            (Some(1800), "pi"),
+            (Some(5), "custom"),
+        ] {
+            let wave_bound = config.per_worker_timeout_secs(hat_timeout, backend);
+            assert_eq!(
+                sequential_wall_limit(hat_timeout),
+                Some(Duration::from_secs(wave_bound)),
+                "hat.timeout={hat_timeout:?} backend={backend} must bound the sequential \
+                 activation the way it bounds a wave worker"
+            );
+        }
+
+        // No declared hat timeout: the adapter setting stays a documented
+        // *inactivity* timeout, so the sequential path adds no elapsed bound.
+        assert_eq!(sequential_wall_limit(None), None);
+        assert_eq!(config.per_worker_timeout_secs(None, "claude"), 999);
     }
 
     #[cfg(unix)]

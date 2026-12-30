@@ -234,6 +234,14 @@ impl PtyExecutor {
         self.deadline = Some(Instant::now() + limit);
     }
 
+    /// Drop the wall-clock deadline when a turn has no elapsed-time bound.
+    ///
+    /// A reused executor would otherwise carry the previous turn's deadline into
+    /// a hat that declares no timeout, cutting it immediately.
+    pub fn clear_wall_limit(&mut self) {
+        self.deadline = None;
+    }
+
     fn remaining(&self, idle: Option<Duration>, activity: Instant) -> Option<Duration> {
         idle.map(|duration| activity + duration)
             .into_iter()
@@ -2092,6 +2100,35 @@ mod tests {
             pty.run_observe(prompt, rx).await.unwrap().termination,
             TerminationType::IdleTimeout
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_wall_limit_drops_the_previous_turn_deadline() {
+        let mut pty = PtyExecutor::new(
+            CliBackend {
+                command: "sh".to_string(),
+                args: vec!["-c".into()],
+                prompt_mode: PromptMode::Arg,
+                prompt_flag: None,
+                output_format: OutputFormat::Text,
+                env_vars: vec![],
+            },
+            PtyConfig {
+                interactive: false,
+                ..Default::default()
+            },
+        );
+        let activity = Instant::now();
+        assert_eq!(pty.remaining(None, activity), None);
+
+        pty.set_wall_limit(Duration::from_secs(5));
+        assert!(pty.remaining(None, activity).is_some());
+
+        // A reused executor must not leak the previous turn's bound into a hat
+        // that declares no timeout.
+        pty.clear_wall_limit();
+        assert_eq!(pty.remaining(None, activity), None);
     }
 
     #[cfg(unix)]

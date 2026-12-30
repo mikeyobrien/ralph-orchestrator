@@ -361,6 +361,83 @@ event_loop:
     );
 }
 
+/// `hats.<hat>.timeout` bounds elapsed time on the sequential path too.
+///
+/// The backend streams a line every 100 ms for about ten seconds, so the
+/// inactivity timer cannot fire — only an elapsed-time cap can end this
+/// activation early. Without one the hat streams for the backend's full run,
+/// which is what the elapsed assertion below rejects.
+#[cfg(unix)]
+#[test]
+fn test_run_sequential_hat_timeout_cuts_a_continuously_emitting_activation() {
+    use std::time::{Duration, Instant};
+
+    let temp_dir = TempDir::new().expect("temp dir");
+    let temp_path = temp_dir.path();
+    let backend_script = temp_path.join("endless-heartbeat.sh");
+    let activation_counter = temp_path.join("activation-count");
+
+    std::fs::write(
+        &backend_script,
+        format!(
+            "#!/bin/sh\nset -eu\ncat >/dev/null\ncounter=\"{}\"\nn=0\nif [ -f \"$counter\" ]; then n=$(cat \"$counter\"); fi\nn=$((n + 1))\nprintf '%s\\n' \"$n\" > \"$counter\"\ni=0\nwhile [ \"$i\" -lt 100 ]; do\n  printf 'endless-heartbeat\\n'\n  sleep 0.1\n  i=$((i + 1))\ndone\n",
+            activation_counter.display()
+        ),
+    )
+    .expect("write backend script");
+    make_executable(&backend_script);
+
+    std::fs::write(
+        temp_path.join("ralph.yml"),
+        r#"
+cli:
+  backend: custom
+  command: "./endless-heartbeat.sh"
+  prompt_mode: stdin
+event_loop:
+  completion_promise: "LOOP_COMPLETE"
+  starting_event: work.start
+  max_iterations: 5
+  max_runtime_seconds: 30
+  max_consecutive_failures: 1
+hats:
+  worker:
+    name: Worker
+    description: Streams output until the hat timeout cuts it
+    triggers: ["work.start"]
+    publishes: ["work.done"]
+    timeout: 1
+    instructions: |
+      Keep working.
+"#,
+    )
+    .expect("write config");
+
+    let started = Instant::now();
+    let output = autonomous_run(temp_path, "endless sequential activation");
+    let elapsed = started.elapsed();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("endless-heartbeat"),
+        "the backend must stream output for the test to be meaningful\nstdout:{stdout}\nstderr:{stderr}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "a `timeout: 1` hat must be cut at about 1 s even while it keeps emitting, \
+         not stream for the backend's full run; elapsed={elapsed:?}\n\
+         stdout:{stdout}\nstderr:{stderr}"
+    );
+    let activations = std::fs::read_to_string(&activation_counter).expect("read activation count");
+    assert_eq!(
+        activations.trim(),
+        "1",
+        "the cut activation must not be retried past `max_consecutive_failures: 1`; \
+         stdout:{stdout}\nstderr:{stderr}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn test_run_text_backend_exits_promptly_after_event_emitted_even_if_backend_lingers() {
