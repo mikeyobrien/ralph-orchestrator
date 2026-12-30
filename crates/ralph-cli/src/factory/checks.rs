@@ -274,11 +274,12 @@ static BLOOD_SKIP_RE: LazyLock<Regex> =
 static ESBUILD_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\besbuild\b").expect("esbuild regex"));
 
-/// Executes `ralph factory probe`.
+/// Executes `ralph factory probe [--invariants]`.
 pub(crate) fn run_probe(
     root: &Path,
     mode_override: Option<&str>,
     verify_script_override: Option<&str>,
+    with_invariants: bool,
 ) -> FactoryActionResult {
     let _ = verify_script_override;
     let mode = detect_mode(root, mode_override);
@@ -306,7 +307,12 @@ pub(crate) fn run_probe(
         };
     }
 
-    let eval = evaluate_codebase(root, true, PROBE_TIMEOUTS);
+    let mut eval = evaluate_codebase(root, true, PROBE_TIMEOUTS);
+    if with_invariants && eval.stack == "node"
+        && let Err(err) = invariants::ensure_node_helpers(root)
+    {
+        eval.failures.push(err);
+    }
     let passed = eval.failures.is_empty();
     FactoryActionResult {
         event_topic: if passed {

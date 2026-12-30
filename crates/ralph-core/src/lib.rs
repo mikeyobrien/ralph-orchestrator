@@ -19,6 +19,7 @@ mod event_logger;
 mod event_loop;
 mod event_parser;
 mod event_reader;
+pub mod factory_sugar;
 pub mod file_lock;
 pub mod gates;
 mod git_ops;
@@ -85,6 +86,9 @@ pub use event_loop::{
 };
 pub use event_parser::EventParser;
 pub use event_reader::{Event, EventReader, MalformedLine, ParseResult};
+pub use factory_sugar::{
+    FACTORY_GUARDRAILS, FactoryPlanningMode, FactorySugarConfig, expand_factory_yaml_value,
+};
 pub use file_lock::{FileLock, LockGuard as FileLockGuard, LockedFile};
 pub use git_ops::{
     AutoCommitResult, GitOpsError, auto_commit_changes, clean_stashes, get_commit_summary,

@@ -32,7 +32,7 @@ pub(crate) struct FactoryArgs {
 #[derive(Subcommand, Debug)]
 pub(crate) enum FactoryCommand {
     /// Run polyglot workspace readiness, hygiene, security, and optional COMPASS.md probe.
-    Probe,
+    Probe(InvariantsFlagArgs),
 
     /// Run deterministic pre-review verification (tests, hygiene, security, optional invariants).
     Verify(VerifyArgs),
@@ -89,14 +89,21 @@ pub(crate) enum InvariantsCommand {
 
     /// Run 1-shot `invariants.dispute` escape-hatch gate (max 1 dispute per wave).
     DisputeGate,
+
+    /// Materialize or verify read-only `.ralph-invariants/_helpers.mjs`.
+    Helpers,
 }
 
 /// Arguments for `ralph factory init`.
 #[derive(Args, Debug, Default)]
 pub(crate) struct FactoryInitArgs {
-    /// Configure the risk-tiered `software-factory-invariants` preset instead of `software-factory`.
+    /// Enable pre-build black-box invariant verifier gates (`factory.invariants: true`).
     #[arg(long)]
     pub(crate) with_invariants: bool,
+
+    /// Enable 2x parallel read-only aspect verifiers + Live Board + veto_on_fail (`factory.parallel_verify: true`).
+    #[arg(long)]
+    pub(crate) parallel_verify: bool,
 
     /// Overwrite existing `COMPASS.md` and `ralph.yml`.
     #[arg(long)]
@@ -115,11 +122,12 @@ pub(crate) fn execute(args: FactoryArgs, color_mode: ColorMode) -> Result<()> {
         .unwrap_or(1);
 
     match args.command {
-        FactoryCommand::Probe => {
+        FactoryCommand::Probe(flags) => {
             let result = checks::run_probe(
                 &cwd,
                 mode_override.as_deref(),
                 verify_script_override.as_deref(),
+                flags.invariants,
             );
             let json = serde_json::to_string(&result.report)?;
             println!("{json}");
@@ -220,22 +228,34 @@ pub(crate) fn execute(args: FactoryArgs, color_mode: ColorMode) -> Result<()> {
                 emit_event(color_mode, &cwd, result.event_topic, &json)?;
                 Ok(())
             }
+            InvariantsCommand::Helpers => {
+                let sha256 = invariants::ensure_node_helpers(&cwd).map_err(anyhow::Error::msg)?;
+                let json = serde_json::json!({
+                    "path": invariants::INV_HELPERS_REL,
+                    "sha256": sha256,
+                });
+                println!("{json}");
+                Ok(())
+            }
         },
         FactoryCommand::Init(init_args) => {
-            let outcome = init::scaffold_factory(&cwd, init_args.with_invariants, init_args.force)?;
+            let outcome = init::scaffold_factory(
+                &cwd,
+                init_args.with_invariants,
+                init_args.parallel_verify,
+                init_args.force,
+            )?;
             let use_colors = color_mode.should_use_colors();
             crate::print_success(
                 use_colors,
                 format_args!(
-                    "Scaffolded COMPASS.md ({} lines) and ralph.yml ({})",
-                    outcome.compass_lines, outcome.preset_name
+                    "Scaffolded COMPASS.md ({} lines) and ralph.yml ({} lines, {})",
+                    outcome.compass_lines, outcome.config_lines, outcome.preset_name
                 ),
             );
             println!("Next: edit COMPASS.md and PROMPT.md, then run:");
-            println!(
-                "  ralph run -c ralph.yml -H builtin:{}",
-                outcome.preset_name
-            );
+            println!("  ralph run -c ralph.yml");
+            println!("Inspect compiled hats: ralph hats list -c ralph.yml && ralph hats validate -i -c ralph.yml");
             Ok(())
         }
     }

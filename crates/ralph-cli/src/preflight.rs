@@ -339,13 +339,16 @@ async fn load_core_value(
         }
     };
 
-    let mut merged = config_resolution::default_core_value()?;
+    let mut explicit = Value::Mapping(Mapping::new());
     if let Some((user_value, _)) = &user_layer {
-        merged = config_resolution::merge_yaml_values(merged, user_value.clone())?;
+        explicit = config_resolution::merge_yaml_values(explicit, user_value.clone())?;
     }
     if let Some(primary_value) = primary_value {
-        merged = config_resolution::merge_yaml_values(merged, primary_value)?;
+        explicit = config_resolution::merge_yaml_values(explicit, primary_value)?;
     }
+    ralph_core::expand_factory_yaml_value(&mut explicit)?;
+    let merged =
+        config_resolution::merge_yaml_values(config_resolution::default_core_value()?, explicit)?;
 
     let merged_label = config_resolution::compose_core_label(
         user_layer.as_ref().map(|(_, label)| label.as_str()),
@@ -1703,8 +1706,10 @@ hats:
         )
         .await
         .expect("merged swarm invariants preset should load");
-        assert!(cfg.event_loop.swarm.allow_parallel_hats);
-        assert_eq!(cfg.event_loop.swarm.max_parallel_workers, 3);
+        assert!(!cfg.event_loop.swarm.allow_parallel_hats);
+        assert_eq!(cfg.event_loop.swarm.max_parallel_workers, 2);
+        assert!(!cfg.hats.contains_key("build_planner"));
+        assert!(cfg.hats.contains_key("verdict"));
         let warnings = cfg.validate().expect("merged config should validate");
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
     }

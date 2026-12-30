@@ -13,6 +13,8 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 const INV_DIR_REL: &str = ".ralph-invariants";
+const INV_HELPERS_NAME: &str = "_helpers.mjs";
+pub(crate) const INV_HELPERS_REL: &str = ".ralph-invariants/_helpers.mjs";
 const INV_SCRIPT_REL: &str = ".ralph-invariants/verify_invariants.mjs";
 const SHA_FILE_REL: &str = ".ralph/invariants.sha256";
 const PRIOR_MANIFEST_REL: &str = ".ralph/prior-invariants.sha256";
@@ -24,6 +26,94 @@ const RED_PROOF_REL: &str = ".ralph/invariant-red-proof.json";
 const PROMOTION_REL: &str = ".ralph/invariant-promotion.json";
 const MAX_DISPUTES: u64 = 1;
 const HARD_LINE_CEILING: usize = 250;
+
+/// Zero-dependency read-only Node ESM helper module materialized at `.ralph-invariants/_helpers.mjs`.
+pub(crate) const NODE_HELPERS_TEMPLATE: &str = "\
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+
+export async function withTempDir(fn, prefix = 'ralph-inv-') {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  try {
+    return await fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export function runCli(cmd, args = [], opts = {}) {
+  const { cwd, input, env, timeoutMs = 15_000 } = opts;
+  const res = spawnSync(cmd, args, {
+    cwd,
+    input,
+    env: env ? { ...process.env, ...env } : process.env,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+  });
+  return {
+    status: res.status,
+    stdout: res.stdout ?? '',
+    stderr: res.stderr ?? '',
+    signal: res.signal ?? null,
+    error: res.error ?? null,
+  };
+}
+
+export async function withHttpServer(server, fn) {
+  if (!server.listening) {
+    await new Promise((resolve, reject) => {
+      const onError = (err) => { server.off('listening', onListening); reject(err); };
+      const onListening = () => { server.off('error', onError); resolve(); };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(0, '127.0.0.1');
+    });
+  }
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const url = `http://127.0.0.1:${port}`;
+  try {
+    return await fn(url, port);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+}
+
+export async function withSqliteDb(fn) {
+  return withTempDir((dir) => fn(join(dir, 'test.sqlite'), dir), 'ralph-db-');
+}
+
+function isTestRelPath(rel) {
+  const parts = rel.split(/[\\\\/]/);
+  if (parts.some((p) => p === 'test' || p === 'tests' || p === '__tests__')) return true;
+  const base = parts[parts.length - 1].toLowerCase();
+  return base.includes('.test.') || base.includes('_test.') || base.startsWith('test_');
+}
+
+export function countNonTestLoc(root, dirs = ['bin', 'src']) {
+  let total = 0;
+  const walk = (dir) => {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) { walk(full); continue; }
+      if (!entry.isFile() || isTestRelPath(relative(root, full))) continue;
+      const buf = readFileSync(full);
+      for (let i = 0; i < buf.length; i++) if (buf[i] === 10) total++;
+    }
+  };
+  for (const sub of dirs) {
+    const target = join(root, sub);
+    try { if (statSync(target).isDirectory()) walk(target); } catch { /* absent */ }
+  }
+  return total;
+}
+";
 
 const BANNED_MOCK_PKGS: &[&str] = &[
     "sinon",
@@ -81,7 +171,7 @@ static ASSERT_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PROBE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(?:fetch\s*\(|http\.request|http\.createServer|spawn\s*\(|spawnSync\s*\(|execFile\s*\(|execFileSync\s*\(|DatabaseSync\b|import\s*\(|net\.connect|createConnection)",
+        r"\b(?:fetch\s*\(|http\.request|http\.createServer|spawn\s*\(|spawnSync\s*\(|execFile\s*\(|execFileSync\s*\(|DatabaseSync\b|import\s*\(|net\.connect|createConnection|runCli\s*\(|withHttpServer\s*\(|withSqliteDb\s*\()",
     )
     .expect("valid probe regex")
 });
@@ -122,6 +212,119 @@ struct PromotionRecord {
 /// Returns true if `.ralph/invariants.sha256` exists.
 pub(crate) fn has_current_lock(root: &Path) -> bool {
     root.join(SHA_FILE_REL).is_file()
+}
+
+/// Returns the SHA-256 hex digest of the compiled-in `_helpers.mjs` template.
+pub(crate) fn expected_helpers_sha256() -> String {
+    sha256_bytes(NODE_HELPERS_TEMPLATE.as_bytes())
+}
+
+/// Materializes read-only `.ralph-invariants/_helpers.mjs` if absent, or verifies
+/// its integrity fail-closed against the compiled-in template if already present.
+pub(crate) fn ensure_node_helpers(root: &Path) -> Result<String, String> {
+    let inv_dir = root.join(INV_DIR_REL);
+    fs::create_dir_all(&inv_dir)
+        .map_err(|e| format!("failed to create {INV_DIR_REL}/ for _helpers.mjs: {e}"))?;
+    let helper_path = inv_dir.join(INV_HELPERS_NAME);
+    let expected = expected_helpers_sha256();
+
+    if fs::symlink_metadata(&helper_path).is_ok() {
+        let actual = sha256_regular_in_dir(&inv_dir, &helper_path, INV_HELPERS_REL)?;
+        if actual != expected {
+            return Err(format!(
+                "{INV_HELPERS_REL} TAMPERED: expected {} got {}",
+                &expected[..12],
+                &actual[..12]
+            ));
+        }
+        set_readonly_mode(&helper_path);
+        return Ok(actual);
+    }
+
+    fs::write(&helper_path, NODE_HELPERS_TEMPLATE)
+        .map_err(|e| format!("failed to write {INV_HELPERS_REL}: {e}"))?;
+    set_readonly_mode(&helper_path);
+    Ok(expected)
+}
+
+#[cfg(unix)]
+fn set_readonly_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        perms.set_mode(0o444);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
+#[cfg(not(unix))]
+fn set_readonly_mode(_path: &Path) {}
+
+fn read_helpers_sha_from_lock(sha_file: &Path) -> Result<Option<String>, String> {
+    if !sha_file.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(sha_file).unwrap_or_default();
+    for line in raw.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let norm_name = name
+            .trim()
+            .trim_start_matches("./")
+            .trim_start_matches(".ralph-invariants/");
+        if norm_name == INV_HELPERS_NAME {
+            if !HEX64_RE.is_match(hash) {
+                return Err(format!(
+                    "corrupt {INV_HELPERS_NAME} entry in {SHA_FILE_REL}"
+                ));
+            }
+            return Ok(Some(hash.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn check_helpers_integrity(
+    inv_dir: &Path,
+    sha_file: &Path,
+    context: Option<&str>,
+) -> Result<Option<String>, String> {
+    let helper_path = inv_dir.join(INV_HELPERS_NAME);
+    let lock_sha = read_helpers_sha_from_lock(sha_file)?;
+    let helper_exists = fs::symlink_metadata(&helper_path).is_ok();
+    if lock_sha.is_none() && !helper_exists {
+        return Ok(None);
+    }
+    let suffix = context.map_or_else(String::new, |c| format!(" {c}"));
+    let actual = sha256_regular_in_dir(inv_dir, &helper_path, INV_HELPERS_REL)
+        .map_err(|err| format!("{err}{suffix}"))?;
+    let expected_builtin = expected_helpers_sha256();
+    if actual != expected_builtin {
+        return Err(format!(
+            "{INV_HELPERS_REL} TAMPERED{suffix}: expected {} got {}",
+            &expected_builtin[..12],
+            &actual[..12]
+        ));
+    }
+    if let Some(expected_lock) = lock_sha
+        && actual != expected_lock
+    {
+        return Err(format!(
+            "{INV_HELPERS_REL} TAMPERED{suffix}: lock expected {} got {}",
+            &expected_lock[..12],
+            &actual[..12]
+        ));
+    }
+    Ok(Some(actual))
 }
 
 /// Deletes `.ralph/invariant-promotion.json` if present (fail closed).
@@ -194,6 +397,10 @@ pub(crate) fn verify_locked_invariants(root: &Path) -> InvariantVerifyResult {
     let (prior_tamper, mut to_run, _prior_hashes) = check_prior_invariants(root, &inv_dir);
     result.tamper_failures.extend(prior_tamper);
 
+    if let Err(err) = check_helpers_integrity(&inv_dir, &sha_file, None) {
+        result.tamper_failures.push(err);
+    }
+
     match check_current_invariant_lock(&sha_file, &inv_dir, &inv_script, None) {
         Ok(actual) => {
             result.current_sha256 = Some(actual);
@@ -253,6 +460,16 @@ pub(crate) fn run_red_gate(root: &Path, wave: u32) -> GateEventResult {
     let proof_file = root.join(RED_PROOF_REL);
 
     let (mut failures, _to_run, prior_hashes) = check_prior_invariants(root, &inv_dir);
+
+    let mut helpers_sha: Option<String> = None;
+    let should_have_helpers = root.join("package.json").is_file()
+        || fs::symlink_metadata(inv_dir.join(INV_HELPERS_NAME)).is_ok();
+    if should_have_helpers {
+        match ensure_node_helpers(root) {
+            Ok(h) => helpers_sha = Some(h),
+            Err(err) => failures.push(err),
+        }
+    }
 
     let inv_meta = fs::symlink_metadata(&inv_script);
     let mut sha_hex: Option<String> = None;
@@ -397,7 +614,11 @@ pub(crate) fn run_red_gate(root: &Path, wave: u32) -> GateEventResult {
     }
 
     if let Some(hex) = sha_hex.as_deref() {
-        let _ = fs::write(&sha_file, format!("{hex}\n"));
+        let lock_body = match helpers_sha.as_deref() {
+            Some(h) => format!("{hex}  verify_invariants.mjs\n{h}  {INV_HELPERS_NAME}\n"),
+            None => format!("{hex}\n"),
+        };
+        let _ = fs::write(&sha_file, lock_body);
     }
     let mut proof = serde_json::json!({
         "status": status,
@@ -457,6 +678,10 @@ pub(crate) fn run_dispute_gate(root: &Path, repro: &str) -> GateEventResult {
     };
 
     let (mut tamper_failures, _to_run, _prior_hashes) = check_prior_invariants(root, &inv_dir);
+
+    if let Err(err) = check_helpers_integrity(&inv_dir, &sha_file, Some("before dispute")) {
+        tamper_failures.push(err);
+    }
 
     if let Err(err) =
         check_current_invariant_lock(&sha_file, &inv_dir, &inv_script, Some("before dispute"))

@@ -583,13 +583,18 @@ pub(crate) fn load_config_with_overrides(
     };
 
     let user_layer = config_resolution::load_optional_user_config_value()?;
-    let mut merged_value = config_resolution::default_core_value()?;
+    let mut explicit_value = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
     if let Some((user_value, _)) = &user_layer {
-        merged_value = config_resolution::merge_yaml_values(merged_value, user_value.clone())?;
+        explicit_value = config_resolution::merge_yaml_values(explicit_value, user_value.clone())?;
     }
     if let Some(primary_value) = primary_value {
-        merged_value = config_resolution::merge_yaml_values(merged_value, primary_value)?;
+        explicit_value = config_resolution::merge_yaml_values(explicit_value, primary_value)?;
     }
+    ralph_core::expand_factory_yaml_value(&mut explicit_value)?;
+    let merged_value = config_resolution::merge_yaml_values(
+        config_resolution::default_core_value()?,
+        explicit_value,
+    )?;
 
     let merged_label = config_resolution::compose_core_label(
         user_layer.as_ref().map(|(_, label)| label.as_str()),

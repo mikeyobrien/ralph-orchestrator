@@ -1,4 +1,4 @@
-//! Scaffolding for `ralph factory init [--with-invariants] [--force]`.
+//! Scaffolding for `ralph factory init [--with-invariants] [--parallel-verify] [--force]`.
 
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -34,12 +34,14 @@ const COMPASS_TEMPLATE: &str = "\
 pub(crate) struct ScaffoldOutcome {
     pub(crate) preset_name: &'static str,
     pub(crate) compass_lines: usize,
+    pub(crate) config_lines: usize,
 }
 
-/// Scaffolds `COMPASS.md` (<=30 lines) and `ralph.yml`, refusing to clobber unless `force`.
+/// Scaffolds `COMPASS.md` (<=30 lines) and a concise ~16-line `factory:` `ralph.yml`.
 pub(crate) fn scaffold_factory(
     root: &Path,
     with_invariants: bool,
+    parallel_verify: bool,
     force: bool,
 ) -> Result<ScaffoldOutcome> {
     let compass_path = root.join("COMPASS.md");
@@ -61,67 +63,40 @@ pub(crate) fn scaffold_factory(
         }
     }
 
-    let (preset_name, max_iterations, max_script_runs, max_runtime_seconds, gate_command) =
-        if with_invariants {
-            (
-                "software-factory-invariants",
-                24,
-                36,
-                3600,
-                r#"["ralph", "factory", "gate", "--invariants"]"#,
-            )
-        } else {
-            (
-                "software-factory",
-                16,
-                30,
-                1800,
-                r#"["ralph", "factory", "gate"]"#,
-            )
-        };
+    let preset_name = match (with_invariants, parallel_verify) {
+        (false, false) => "software-factory",
+        (true, false) => "software-factory-invariants",
+        (false, true) => "software-factory-swarm",
+        (true, true) => "software-factory-invariants-swarm",
+    };
 
     let config_content = format!(
-        "# Software Factory v2.5 configuration\n\
-         # Run: ralph run -c ralph.yml -H builtin:{preset_name}\n\
+        "# Software Factory v3.0 configuration\n\
+         # Inspect: ralph hats list -c ralph.yml && ralph hats validate -i -c ralph.yml\n\
+         \n\
+         factory:\n\
+         \x20\x20invariants: {with_invariants}\n\
+         \x20\x20parallel_verify: {parallel_verify}\n\
+         \x20\x20planning: inline\n\
+         \x20\x20max_workers: 2\n\
          \n\
          cli:\n\
          \x20\x20backend: \"claude\"\n\
          \x20\x20prompt_mode: \"arg\"\n\
          \n\
-         event_loop:\n\
-         \x20\x20prompt_file: \"PROMPT.md\"\n\
-         \x20\x20starting_event: \"factory.start\"\n\
-         \x20\x20completion_promise: \"LOOP_COMPLETE\"\n\
-         \x20\x20cancellation_promise: \"loop.cancel\"\n\
-         \x20\x20required_events: [\"review.passed\"]\n\
-         \x20\x20enforce_hat_scope: true\n\
-         \x20\x20max_iterations: {max_iterations}\n\
-         \x20\x20max_script_runs: {max_script_runs}\n\
-         \x20\x20max_runtime_seconds: {max_runtime_seconds}\n\
-         \x20\x20max_consecutive_failures: 4\n\
-         \n\
          core:\n\
-         \x20\x20specs_dir: \".ralph/specs/\"\n\
-         \x20\x20scratchpad:\n\
-         \x20\x20\x20\x20enabled: false\n\
          \x20\x20guardrails:\n\
-         \x20\x20\x20\x20- \"Fix root causes; never weaken tests, add skips/suppressions, hardcode secrets, or leave stray files.\"\n\
-         \n\
-         gates:\n\
-         \x20\x20- event: \"LOOP_COMPLETE\"\n\
-         \x20\x20\x20\x20blocked: \"verify.blocked\"\n\
-         \x20\x20\x20\x20requires:\n\
-         \x20\x20\x20\x20\x20\x20- command: {gate_command}\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20timeout: 180\n"
+         \x20\x20\x20\x20- \"Fix root causes; never weaken tests, add skips/suppressions, hardcode secrets, or leave stray files.\"\n"
     );
 
     fs::write(&compass_path, COMPASS_TEMPLATE)
         .with_context(|| format!("Failed to write {}", compass_path.display()))?;
-    fs::write(&config_path, config_content)
+    fs::write(&config_path, &config_content)
         .with_context(|| format!("Failed to write {}", config_path.display()))?;
 
     Ok(ScaffoldOutcome {
         preset_name,
         compass_lines: COMPASS_TEMPLATE.lines().count(),
+        config_lines: config_content.lines().count(),
     })
 }

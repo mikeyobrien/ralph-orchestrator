@@ -85,13 +85,13 @@ const PRESETS: &[EmbeddedPreset] = &[
     },
     EmbeddedPreset {
         name: "software-factory",
-        description: "Two-phase empirical factory v2.5 (native Rust `ralph factory` gates + optional COMPASS.md): probe, upgrade, plan, build, and verify",
+        description: "Software Factory v3.0 lean closed-loop (H1, no build_planner): probe, upgrade, build, verify_gate, and verifier",
         content: include_str!("../presets/software-factory.yml"),
         public: true,
     },
     EmbeddedPreset {
         name: "software-factory-invariants",
-        description: "Risk-tiered software factory v2.5-invariants (native Rust `ralph factory` gates): adds pre-build black-box invariant verifiers, 1-shot dispute gate, and safe lock promotion",
+        description: "Software Factory v3.0 Invariants (H2 + immutable _helpers.mjs): adds delta-only pre-build black-box invariants, 1-shot dispute gate, and safe lock promotion",
         content: include_str!("../presets/software-factory-invariants.yml"),
         public: true,
     },
@@ -103,7 +103,7 @@ const PRESETS: &[EmbeddedPreset] = &[
     },
     EmbeddedPreset {
         name: "software-factory-invariants-swarm",
-        description: "Opt-in v3.0 bounded swarm software factory with parallel build_planner || invariant_author overlap and veto_on_fail aspect verifier",
+        description: "Opt-in v3.0 high-assurance factory (H3 + immutable _helpers.mjs): 2x parallel read_only aspect verifiers + Live Board + veto_on_fail verdict",
         content: include_str!("../presets/software-factory-invariants-swarm.yml"),
         public: true,
     },
@@ -845,7 +845,7 @@ mod tests {
             Some("factory.start")
         );
         assert_eq!(config.event_loop.completion_promise, "LOOP_COMPLETE");
-        assert_eq!(config.event_loop.max_iterations, 16);
+        assert_eq!(config.event_loop.max_iterations, 14);
         assert_eq!(config.event_loop.max_runtime_seconds, 1800);
         assert!(!config.core.scratchpad.enabled);
 
@@ -864,16 +864,11 @@ mod tests {
         assert_eq!(upgrader.timeout, Some(300));
         assert_eq!(upgrader.max_activations, Some(3));
 
-        let build_planner = config
-            .hats
-            .get("build_planner")
-            .expect("build_planner hat should exist");
-        assert_eq!(build_planner.disallowed_tools, strings(&["Edit", "Write"]));
-        assert_eq!(
-            build_planner.default_publishes.as_deref(),
-            Some("plan.build")
+        assert_eq!(config.hats.len(), 5);
+        assert!(
+            !config.hats.contains_key("build_planner"),
+            "promoted H1 software-factory must omit build_planner"
         );
-        assert!(build_planner.instructions.contains("COMPASS.md"));
         assert!(config.event_loop.stall_detection.enabled);
         assert_eq!(config.event_loop.stall_detection.max_identical_reads, 2);
         assert_eq!(
@@ -936,10 +931,12 @@ mod tests {
             verify_gate.max_activations.unwrap() > builder.max_activations.unwrap(),
             "verify_gate.max_activations must exceed builder.max_activations to prevent catch-all fallback"
         );
+        assert!(builder.triggers.contains(&"upgrade.passed".to_string()));
         assert!(builder.triggers.contains(&"slice.passed".to_string()));
         assert!(builder.triggers.contains(&"builder.timeout".to_string()));
         assert!(builder.triggers.contains(&"upgrader.timeout".to_string()));
         assert!(builder.triggers.contains(&"verifier.timeout".to_string()));
+        assert!(builder.instructions.contains("3-bullet plan"));
 
         let verifier = config
             .hats
@@ -1040,8 +1037,8 @@ mod tests {
         let preset = get_preset("software-factory").expect("software-factory should exist");
         let lines = preset.content.lines().count();
         assert!(
-            lines <= 130,
-            "software-factory.yml must be <= 130 lines, got {lines}"
+            lines <= 105,
+            "software-factory.yml must be <= 105 lines, got {lines}"
         );
         assert!(
             !preset.content.contains("<<"),
@@ -1084,7 +1081,7 @@ mod tests {
     fn test_software_factory_swarm_presets_topology_sync_and_line_caps() {
         for (name, max_lines) in [
             ("software-factory-swarm", 155usize),
-            ("software-factory-invariants-swarm", 175usize),
+            ("software-factory-invariants-swarm", 160usize),
         ] {
             let preset = get_preset(name).unwrap_or_else(|| panic!("{name} should exist"));
             let lines = preset.content.lines().count();
@@ -1181,15 +1178,25 @@ mod tests {
                 .all(|g| !g.contains("Progress-Token Stall Detector")),
             "mechanical stall detection belongs in the engine, not core.guardrails prose"
         );
-        assert_eq!(config.hats.len(), 9);
-        assert!(config.hats.contains_key("build_planner"));
+        assert_eq!(config.hats.len(), 8);
+        assert!(!config.hats.contains_key("build_planner"));
         assert!(config.hats.contains_key("invariant_author"));
         assert!(config.hats.contains_key("invariant_red_gate"));
         assert!(config.hats.contains_key("invariant_dispute_gate"));
         assert!(
             config.hats["invariant_author"]
                 .instructions
-                .contains("<=240")
+                .contains("<=180")
+        );
+        assert!(
+            config.hats["invariant_author"]
+                .instructions
+                .contains("50-90 LOC")
+        );
+        assert!(
+            config.hats["invariant_author"]
+                .instructions
+                .contains("./_helpers.mjs")
         );
         assert!(
             config.hats["invariant_author"]
@@ -1210,7 +1217,7 @@ mod tests {
                 .run
                 .as_ref()
                 .map(ralph_core::HatRun::argv),
-            Some(strings(&["ralph", "factory", "probe"]))
+            Some(strings(&["ralph", "factory", "probe", "--invariants"]))
         );
         assert_eq!(
             config.hats["invariant_red_gate"]

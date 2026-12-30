@@ -1,8 +1,5 @@
-# Software Factory v2.5-invariants: Fences + Compass + Pre-Build Black-Box Invariants
-# Deterministic probe/verify/gate/invariant logic lives in `ralph factory` (zero inline heredocs).
-# Promotion contract: external runners promote waveN.mjs ONLY when `.ralph/invariant-promotion.json`
-# has status="PROMOTABLE", promotable=true, checks_green=true, loop_complete=true, matching sha256.
-# Usage: ralph run -c ralph.yml -H builtin:software-factory-invariants
+# Software Factory v3.0 Invariants (H2 + immutable _helpers.mjs): no build_planner, delta-only W2+ verifiers.
+# Usage: ralph run -c ralph.yml -H builtin:software-factory-invariants (or `ralph factory init --with-invariants`).
 
 event_loop:
   prompt_file: PROMPT.md
@@ -11,10 +8,11 @@ event_loop:
   cancellation_promise: loop.cancel
   required_events: [review.passed]
   enforce_hat_scope: true
-  max_iterations: 24
+  max_iterations: 22
   max_script_runs: 36
   max_runtime_seconds: 3600
   max_consecutive_failures: 4
+  stall_detection: { enabled: true, max_identical_reads: 2, max_no_progress_tool_calls: 8, no_progress_timeout_secs: 120, max_stalls: 2 }
 cli:
   backend: claude
   prompt_mode: arg
@@ -37,12 +35,12 @@ gates:
 hats:
   probe:
     name: Empirical Probe
-    description: Polyglot readiness, hygiene, security, and optional COMPASS.md probe.
+    description: Polyglot readiness, hygiene, security, optional COMPASS.md probe, and Node _helpers.mjs setup.
     triggers: [factory.start, upgrade.ready]
     publishes: [upgrade.passed, upgrade.needed]
     max_activations: 5
     timeout: 120
-    run: ["ralph", "factory", "probe"]
+    run: ["ralph", "factory", "probe", "--invariants"]
   upgrader:
     name: Factory Upgrader
     description: Repairs baseline hygiene, security, and testability before building features.
@@ -59,42 +57,28 @@ hats:
       In container mode: keep `/app` clean, write executable `/tmp/factory-verify.sh` (>=2 executable lines, non-empty output, exit 0), then emit `upgrade.ready`.
       In codebase mode: fix failing tests at root cause, remove hardcoded secrets/SQLi/unescaped HTML and stray artifacts, ensure `.gitignore` and `<=40`-line `AGENTS.md` (preserve mature tracked `AGENTS.md` >50 lines warned by probe), ensure a real passing test suite (minimal scaffold if greenfield), then emit `ralph emit "upgrade.ready" "<summary>"`.
       If externally blocked, emit `ralph emit "loop.cancel" "<blocker>"`.
-  build_planner:
-    name: Build Planner
-    description: Read-only architecture, optional COMPASS.md alignment, and milestone slicing.
-    triggers: [upgrade.passed, build_planner.timeout, build_planner.scope_violation]
-    publishes: [plan.build, loop.cancel]
-    default_publishes: plan.build
-    max_activations: 2
-    timeout: 240
-    scratchpad: { enabled: false }
-    disallowed_tools: [Edit, Write]
-    instructions: |
-      Read-only planning — do NOT edit files. Read `PROMPT.md`, `AGENTS.md` (if present), and `COMPASS.md` only if present.
-      In container mode or on recovery (`build_planner.timeout` / `build_planner.scope_violation`), emit a brief 3-6 bullet plan immediately.
-      Otherwise write a terse <=25-bullet Phase 2 plan: files/contracts, milestone slice order, edge/security/persistence checks, and focused tests.
-      When `COMPASS.md` exists: align trade-offs with `## 1-Year North Star` / `## 1-Year Picture` and `## Architectural Principles`, preserve `## Protected Seams`, and carry forward every concrete numeric/LOC cap, forbidden flag/subsystem/export, and modularity constraint from `## Anti-YAGNI Boundary` / `## Non-Goals Today` into the plan.
-      Emit `ralph emit "plan.build" "<plan>"` (or `ralph emit "loop.cancel" "<blocker>"`).
   invariant_author:
-    name: Invariant Author
-    description: Authors a concise (<=240 LOC) pre-build black-box Node verifier outside src/.
-    triggers: [plan.build, upgrade.skip, build_planner.exhausted, upgrader.timeout, upgrader.exhausted, probe.timeout, probe.exhausted, invariants.invalid, invariants.dispute.accepted, invariant_author.timeout, invariant_author.scope_violation, invariant_red_gate.timeout, invariant_red_gate.failed, invariant_red_gate.exhausted, invariant_red_gate.scope_violation, invariant_dispute_gate.timeout, invariant_dispute_gate.failed, invariant_dispute_gate.exhausted, invariant_dispute_gate.scope_violation]
+    name: Delta Invariant Author
+    description: Authors <=180 LOC W1 contracts and 50-90 LOC delta-only W2+ verifiers using immutable _helpers.mjs.
+    triggers: [upgrade.passed, upgrade.skip, upgrader.timeout, upgrader.exhausted, probe.timeout, probe.exhausted, invariants.invalid, invariants.dispute.accepted, invariant_author.timeout, invariant_author.scope_violation, invariant_red_gate.timeout, invariant_red_gate.failed, invariant_red_gate.exhausted, invariant_red_gate.scope_violation, invariant_dispute_gate.timeout, invariant_dispute_gate.failed, invariant_dispute_gate.exhausted, invariant_dispute_gate.scope_violation]
     publishes: [invariants.written, loop.cancel]
     default_publishes: invariants.written
     max_activations: 3
     timeout: 300
     scratchpad: { enabled: false }
     instructions: |
-      Do NOT edit app code (`src/`, `bin/`, `test/`, `package.json`, `AGENTS.md`, `COMPASS.md`, `PROMPT.md`) or prior `.ralph-invariants/wave*.mjs`.
-      Write ONE Node ES module at `.ralph-invariants/verify_invariants.mjs` (target `<=240` LOC, hard ceiling `250`).
-      Zero mocks/stubs/fakes (`sinon`, `nock`, `msw`, `jest`, `vitest`, `node:test` `mock`, `globalThis.fetch` monkey-patches). Drive the real server/CLI/DB/module with Node built-ins and clean up in `finally` (<30s).
+      Do NOT edit app code (`src/`, `bin/`, `test/`, `package.json`, `AGENTS.md`, `COMPASS.md`, `PROMPT.md`), prior `.ralph-invariants/wave*.mjs`, or immutable `.ralph-invariants/_helpers.mjs`.
+      Write ONE Node ES module at `.ralph-invariants/verify_invariants.mjs` (hard ceiling `250` LOC).
+      When `.ralph-invariants/_helpers.mjs` exists, import its helpers instead of rewriting boilerplate: `import { withTempDir, runCli, withHttpServer, withSqliteDb, countNonTestLoc } from './_helpers.mjs';`.
+      On Wave 1 (no prior `.ralph-invariants/wave*.mjs`), author a concise `<=180` LOC behavioral contract. On Wave 2+ (prior locked `wave*.mjs` run automatically), author a **delta-only** verifier targeting **50-90 LOC** covering ONLY new requirements, changed contracts, and cross-wave interactions — do NOT duplicate checks already covered by prior waves!
+      Zero mocks/stubs/fakes (`sinon`, `nock`, `msw`, `jest`, `vitest`, `node:test` `mock`, `globalThis.fetch` monkey-patches). Drive the real server/CLI/DB/module and clean up in `finally` (<30s).
       Superset/capability export checks ONLY (e.g. `assert.equal(typeof mod.fn, "function")`); never assert closed exact-export equality (`Object.keys(mod).sort()`, `Reflect.ownKeys(mod)`, `Object.getOwnPropertyNames(mod)`, exact export length).
       Must exit non-zero on the pre-build tree (proving RED-before-GREEN) and exit 0 once `PROMPT.md` is built.
       On `invariants.dispute.accepted`: read `.ralph/invariant-dispute.json`; fix only genuinely self-contradictory assertions while keeping valid invariants intact. On `invariants.invalid` / `invariant_red_gate.*`, fix the exact defect in `.ralph/invariant-red-proof.json`. On `invariant_dispute_gate.*`, fail closed and emit `loop.cancel`.
       Emit `ralph emit "invariants.written" "<concise invariant list>"` (or `loop.cancel`).
   invariant_red_gate:
     name: Invariant Red Gate
-    description: Validates red-before-green, <=250 LOC, zero mocks, superset exports, then SHA-256 locks.
+    description: Validates red-before-green, <=250 LOC, zero mocks, superset exports, _helpers.mjs integrity, then SHA-256 locks.
     triggers: [invariants.written, invariant_author.exhausted]
     publishes: [invariants.locked, invariants.invalid, loop.cancel]
     max_activations: 5
@@ -110,7 +94,7 @@ hats:
     run: ["ralph", "factory", "invariants", "dispute-gate"]
   builder:
     name: Builder
-    description: Implements PROMPT.md requirements without touching locked invariants.
+    description: Implements PROMPT.md directly with inline 3-bullet plan without touching locked invariants.
     triggers: [invariants.locked, slice.passed, verify.blocked, verify.rejected, builder.timeout, builder.scope_violation, verify_gate.timeout, verify_gate.failed, verify_gate.exhausted, verify_gate.scope_violation, verifier.timeout, verifier.exhausted, verifier.scope_violation]
     publishes: [verify.ready, invariants.dispute, loop.cancel]
     default_publishes: verify.ready
@@ -118,9 +102,10 @@ hats:
     timeout: 720
     scratchpad: { enabled: false }
     instructions: |
-      Phase 2 — implement `PROMPT.md` cleanly (one milestone slice at a time if multi-milestone). Read `COMPASS.md` only if present.
+      Before editing, list a brief 3-bullet plan in your head/response covering files, seams, and COMPASS limits.
+      Phase 2 — implement `PROMPT.md` cleanly (one complete milestone slice at a time if multi-milestone). Read `COMPASS.md` only if present.
       When `COMPASS.md` exists: honor `## Architectural Principles`, preserve `## Protected Seams`, and obey `## Anti-YAGNI Boundary` / `## Non-Goals Today`; empirically check every explicit `COMPASS.md` limit (e.g. `wc -l` for LOC caps, exports/flags check) and trim bloat before emitting `verify.ready`.
-      IMMUTABILITY FENCE: NEVER modify `.ralph-invariants/`, `.ralph/invariants.sha256`, `.ralph/prior-invariants.sha256`, `.ralph/invariant-dispute-count`, or `.ralph/invariant-promotion.json`.
+      IMMUTABILITY FENCE: NEVER modify `.ralph-invariants/` (including `_helpers.mjs`), `.ralph/invariants.sha256`, `.ralph/prior-invariants.sha256`, `.ralph/invariant-dispute-count`, or `.ralph/invariant-promotion.json`.
       1-shot dispute: ONLY if a current-wave assertion is mathematically self-contradictory against `PROMPT.md` (never for ordinary failures or prior `wave*.mjs`), emit `ralph emit "invariants.dispute" "<file:line + repro>"` once (2nd dispute cancels).
       Recovery: on `builder.timeout`, inspect disk/git and finish gaps without restarting; on `verify_gate`/`verifier` recovery, keep checks fast (<60s); on `*.scope_violation`, clean stray edits and re-emit `verify.ready`.
       Codebase mode: add focused tests (happy path, validation, security/auth, persistence), no skips/suppressions, no secrets, no dynamic SQL interpolation (static `?` params; constant `SELECT ${UPPER_CONST}` only), no unescaped HTML. Container mode: keep `/app` clean and maintain `/tmp/factory-verify.sh`.

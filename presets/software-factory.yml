@@ -1,7 +1,5 @@
-# Software Factory v2.5: Fences + Optional Compass (Native Rust Gates)
-# Deterministic probe/verify/gate logic lives in `ralph factory` (zero inline heredocs).
-# Paired high-assurance tier: `presets/software-factory-invariants.yml` (`v2.5-invariants`).
-# Usage: ralph run -c ralph.yml -H builtin:software-factory
+# Software Factory v3.0 (H1 lean closed-loop): probe -> [upgrader] -> builder -> verify_gate -> verifier.
+# Usage: ralph run -c ralph.yml -H builtin:software-factory (or use 16-line `factory:` sugar via `ralph factory init`).
 
 event_loop:
   prompt_file: PROMPT.md
@@ -10,10 +8,11 @@ event_loop:
   cancellation_promise: loop.cancel
   required_events: [review.passed]
   enforce_hat_scope: true
-  max_iterations: 16
+  max_iterations: 14
   max_script_runs: 30
   max_runtime_seconds: 1800
   max_consecutive_failures: 4
+  stall_detection: { enabled: true, max_identical_reads: 2, max_no_progress_tool_calls: 8, no_progress_timeout_secs: 120, max_stalls: 2 }
 cli:
   backend: claude
   prompt_mode: arg
@@ -58,35 +57,20 @@ hats:
       In container mode: keep `/app` clean, write executable `/tmp/factory-verify.sh` (>=2 executable lines, non-empty output, exit 0), then emit `upgrade.ready`.
       In codebase mode: fix failing tests at root cause, remove hardcoded secrets/SQLi/unescaped HTML and stray artifacts, ensure `.gitignore` and `<=40`-line `AGENTS.md` (preserve mature tracked `AGENTS.md` >50 lines warned by probe), ensure a real passing test suite (minimal scaffold if greenfield), then emit `ralph emit "upgrade.ready" "<summary>"`.
       If externally blocked, emit `ralph emit "loop.cancel" "<blocker>"`.
-  build_planner:
-    name: Build Planner
-    description: Read-only architecture, optional COMPASS.md alignment, and milestone slicing.
-    triggers: [upgrade.passed, build_planner.timeout, build_planner.scope_violation]
-    publishes: [plan.build, loop.cancel]
-    default_publishes: plan.build
-    max_activations: 2
-    timeout: 240
-    scratchpad: { enabled: false }
-    disallowed_tools: [Edit, Write]
-    instructions: |
-      Read-only planning — do NOT edit files. Read `PROMPT.md`, `AGENTS.md` (if present), and `COMPASS.md` only if present.
-      In container mode or on recovery (`build_planner.timeout` / `build_planner.scope_violation`), emit a brief 3-6 bullet plan immediately.
-      Otherwise write a terse <=25-bullet Phase 2 plan: files/contracts, milestone slice order, edge/security/persistence checks, and focused tests.
-      When `COMPASS.md` exists: align trade-offs with `## 1-Year North Star` / `## 1-Year Picture` and `## Architectural Principles`, preserve `## Protected Seams`, and carry forward every concrete numeric/LOC cap, forbidden flag/subsystem/export, and modularity constraint from `## Anti-YAGNI Boundary` / `## Non-Goals Today` into the plan.
-      Emit `ralph emit "plan.build" "<plan>"` (or `ralph emit "loop.cancel" "<blocker>"`).
   builder:
     name: Builder
-    description: Implements PROMPT.md requirements with tests using the verified factory.
-    triggers: [plan.build, upgrade.skip, slice.passed, verify.blocked, verify.rejected, builder.timeout, builder.scope_violation, build_planner.exhausted, upgrader.timeout, upgrader.exhausted, probe.timeout, probe.exhausted, verify_gate.timeout, verify_gate.failed, verify_gate.exhausted, verify_gate.scope_violation, verifier.timeout, verifier.exhausted, verifier.scope_violation]
+    description: Implements PROMPT.md directly with inline 3-bullet plan and tests.
+    triggers: [upgrade.passed, upgrade.skip, slice.passed, verify.blocked, verify.rejected, builder.timeout, builder.scope_violation, upgrader.timeout, upgrader.exhausted, probe.timeout, probe.exhausted, verify_gate.timeout, verify_gate.failed, verify_gate.exhausted, verify_gate.scope_violation, verifier.timeout, verifier.exhausted, verifier.scope_violation]
     publishes: [verify.ready, loop.cancel]
     default_publishes: verify.ready
     max_activations: 8
     timeout: 720
     scratchpad: { enabled: false }
     instructions: |
+      Before editing, list a brief 3-bullet plan in your head/response covering files, seams, and COMPASS limits.
       Phase 2 — implement `PROMPT.md` cleanly (one complete milestone slice at a time if multi-milestone). Read `COMPASS.md` only if present.
       When `COMPASS.md` exists: honor `## Architectural Principles`, preserve `## Protected Seams` (no monolithic shortcuts), and obey `## Anti-YAGNI Boundary` / `## Non-Goals Today` (no speculative routes/flags/tables/dead exports); empirically check every explicit `COMPASS.md` limit (e.g. `wc -l` for LOC caps, exports/flags check) and trim bloat before emitting `verify.ready`.
-      Recovery: on `builder.timeout`, inspect disk/git and finish remaining gaps without restarting; on `probe`/`upgrader`/`build_planner` recovery, inspect workspace directly and build `PROMPT.md`; on `verify_gate`/`verifier` recovery, keep checks fast (<60s); on `*.scope_violation`, clean stray edits and re-emit `verify.ready`.
+      Recovery: on `builder.timeout`, inspect disk/git and finish remaining gaps without restarting; on `probe`/`upgrader` recovery, inspect workspace directly and build `PROMPT.md`; on `verify_gate`/`verifier` recovery, keep checks fast (<60s); on `*.scope_violation`, clean stray edits and re-emit `verify.ready`.
       Container mode: keep `/app` spotless and maintain executable `/tmp/factory-verify.sh` covering all requirements.
       Codebase mode: add focused tests (happy path, validation, security/auth, persistence), no skips/suppressions, no secrets, no dynamic SQL interpolation (static `?` params; constant `SELECT ${UPPER_CONST}` only), no unescaped HTML.
       Fix every listed defect on `verify.blocked`/`verify.rejected`, verify exit 0, then emit `ralph emit "verify.ready" "<summary + test result>"` (or `loop.cancel`).

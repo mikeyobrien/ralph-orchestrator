@@ -163,6 +163,20 @@ pub struct RalphConfig {
     /// If a hat uses custom events, define them here for proper behavior injection.
     pub events: HashMap<String, EventMetadata>,
 
+    /// High-level `factory:` sugar expanded deterministically into `event_loop`,
+    /// `core`, `hooks`, `gates`, and `hats`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory: Option<crate::factory_sugar::FactorySugarConfig>,
+
+    /// Set once `factory:` sugar has been expanded so re-loading a serialized
+    /// config does not reapply defaults or duplicate guardrails.
+    #[serde(
+        default,
+        rename = "_factory_applied",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub factory_applied: bool,
+
     /// Event gates: evidence an event must carry before it is routed.
     pub gates: Vec<GateConfig>,
 
@@ -271,6 +285,8 @@ impl Default for RalphConfig {
             core: CoreConfig::default(),
             hats: HashMap::new(),
             events: HashMap::new(),
+            factory: None,
+            factory_applied: false,
             gates: Vec::new(),
             fragments: Vec::new(),
             fragments_applied: false,
@@ -366,7 +382,7 @@ impl RalphConfig {
     /// Parses configuration from a YAML string.
     pub fn parse_yaml(content: &str) -> Result<Self, ConfigError> {
         // Pre-flight check for deprecated/invalid keys to improve UX.
-        let value: serde_yaml::Value = serde_yaml::from_str(content)?;
+        let mut value: serde_yaml::Value = serde_yaml::from_str(content)?;
         if let Some(map) = value.as_mapping()
             && map.contains_key(serde_yaml::Value::String("project".to_string()))
         {
@@ -374,6 +390,7 @@ impl RalphConfig {
         }
 
         validate_hooks_phase_event_keys(&value)?;
+        crate::factory_sugar::expand_factory_yaml_value(&mut value)?;
 
         let config: Self = serde_yaml::from_value(value)?;
         debug!(
@@ -390,6 +407,10 @@ impl RalphConfig {
     /// V1 flat fields take precedence over v2 nested fields when both are present.
     /// This allows users to use either format or mix them.
     pub fn normalize(&mut self) {
+        if self.factory.is_some() && !self.factory_applied {
+            crate::factory_sugar::apply_factory_sugar_to_config(self);
+        }
+
         let mut normalized_count = 0;
 
         // Map v1 `agent` to v2 `cli.backend`
@@ -657,6 +678,10 @@ impl RalphConfig {
         // `custom` selector requires a command; named backends honor an override.
         if self.cli.backend == "custom" && self.cli.command.as_ref().is_none_or(String::is_empty) {
             return Err(ConfigError::CustomBackendRequiresCommand);
+        }
+
+        if let Some(factory_cfg) = &self.factory {
+            crate::factory_sugar::validate_factory_sugar(factory_cfg)?;
         }
 
         // `agent_priority` entries must be catalogued (detectable) backends.

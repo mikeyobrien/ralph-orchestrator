@@ -4,7 +4,8 @@ use super::checks::{
 use super::detect::{FactoryMode, compass_present, detect_mode, discover_stack};
 use super::init::scaffold_factory;
 use super::invariants::{
-    run_dispute_gate, run_red_gate, sha256_bytes, strip_js_comments, validate_invariant_source,
+    INV_HELPERS_REL, ensure_node_helpers, run_dispute_gate, run_red_gate, sha256_bytes,
+    strip_js_comments, validate_invariant_source,
 };
 use std::fs;
 use std::path::Path;
@@ -71,12 +72,17 @@ fn write_clean_node_repo(dir: &Path, with_compass: bool) {
 #[test]
 fn scaffold_refuses_clobber_and_overwrites_with_force() {
     let dir = TempDir::new().unwrap();
-    let outcome = scaffold_factory(dir.path(), false, false).expect("initial scaffold");
+    let outcome = scaffold_factory(dir.path(), false, false, false).expect("initial scaffold");
     assert_eq!(outcome.preset_name, "software-factory");
     assert!(
         outcome.compass_lines <= 30,
         "lines={}",
         outcome.compass_lines
+    );
+    assert!(
+        outcome.config_lines <= 18,
+        "ralph.yml lines={}",
+        outcome.config_lines
     );
     let compass = fs::read_to_string(dir.path().join("COMPASS.md")).unwrap();
     assert!(compass.contains("## Goals"));
@@ -85,22 +91,46 @@ fn scaffold_refuses_clobber_and_overwrites_with_force() {
     assert!(compass.contains("## Anti-YAGNI Boundary"));
 
     let config = fs::read_to_string(dir.path().join("ralph.yml")).unwrap();
-    assert!(config.contains("builtin:software-factory"));
+    assert!(config.contains("factory:"));
+    assert!(config.contains("invariants: false"));
+    assert!(config.contains("parallel_verify: false"));
+    assert!(config.contains("planning: inline"));
     assert!(config.contains("guardrails:"));
     assert!(config.contains("Fix root causes"));
 
+    let mut parsed = ralph_core::RalphConfig::parse_yaml(&config).expect("sugar parses");
+    parsed.normalize();
+    let warnings = parsed.validate().expect("sugar validates");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(parsed.hats.len(), 5);
+    assert!(!parsed.hats.contains_key("build_planner"));
+    assert_eq!(parsed.gates.len(), 1);
+    assert_eq!(parsed.gates[0].event, "LOOP_COMPLETE");
+    assert_eq!(
+        parsed.core.guardrails[0],
+        "Fix root causes; never weaken tests, add skips/suppressions, hardcode secrets, or leave stray files."
+    );
+    assert_eq!(parsed.core.guardrails.len(), 3);
+
     fs::write(dir.path().join("COMPASS.md"), "custom\n").unwrap();
-    assert!(scaffold_factory(dir.path(), true, false).is_err());
+    assert!(scaffold_factory(dir.path(), true, false, false).is_err());
     assert_eq!(
         fs::read_to_string(dir.path().join("COMPASS.md")).unwrap(),
         "custom\n"
     );
 
-    let inv = scaffold_factory(dir.path(), true, true).expect("force overwrite");
-    assert_eq!(inv.preset_name, "software-factory-invariants");
+    let inv = scaffold_factory(dir.path(), true, true, true).expect("force overwrite");
+    assert_eq!(inv.preset_name, "software-factory-invariants-swarm");
     let inv_cfg = fs::read_to_string(dir.path().join("ralph.yml")).unwrap();
-    assert!(inv_cfg.contains("builtin:software-factory-invariants"));
-    assert!(inv_cfg.contains("max_iterations: 24"));
+    assert!(inv_cfg.contains("invariants: true"));
+    assert!(inv_cfg.contains("parallel_verify: true"));
+    let mut parsed_inv = ralph_core::RalphConfig::parse_yaml(&inv_cfg).expect("inv sugar parses");
+    parsed_inv.normalize();
+    let inv_warnings = parsed_inv.validate().expect("inv sugar validates");
+    assert!(inv_warnings.is_empty(), "{inv_warnings:?}");
+    assert_eq!(parsed_inv.hats.len(), 9);
+    assert!(parsed_inv.hats.contains_key("verdict"));
+    assert_eq!(parsed_inv.gates.len(), 1);
 }
 
 #[test]
@@ -162,7 +192,7 @@ fn sql_and_html_static_scanners_match_v25_rules() {
 fn probe_detects_optional_compass_and_mature_agents_md() {
     let greenfield = TempDir::new().unwrap();
     fs::write(greenfield.path().join("package.json"), "{}").unwrap();
-    let res = run_probe(greenfield.path(), None, None);
+    let res = run_probe(greenfield.path(), None, None, false);
     assert_eq!(res.event_topic, "upgrade.needed");
     assert_eq!(res.report.compass_present, Some(false));
     assert!(res.report.failures.iter().any(|f| f.contains("greenfield")));
@@ -177,7 +207,7 @@ fn probe_detects_optional_compass_and_mature_agents_md() {
     git_init_commit(mature.path());
     assert!(compass_present(mature.path()));
 
-    let res = run_probe(mature.path(), None, None);
+    let res = run_probe(mature.path(), None, None, false);
     assert_eq!(res.event_topic, "upgrade.passed", "{:?}", res.report);
     assert_eq!(res.report.compass_present, Some(true));
     assert_eq!(res.report.stack, Some("node"));
@@ -693,4 +723,115 @@ fn verdict_evaluator_is_fail_closed_dedupes_and_orders_completion() {
     assert_eq!(passed.events[1].0, "LOOP_COMPLETE");
     assert!(passed.events[0].1.contains("Compass: pass"));
     assert!(passed.events[0].1.contains("RED_VERIFIED"));
+}
+
+#[test]
+fn node_helpers_materialize_execute_and_fail_closed_on_tamper() {
+    let dir = TempDir::new().unwrap();
+    write_clean_node_repo(dir.path(), true);
+    git_init_commit(dir.path());
+
+    // probe without --invariants must NOT create .ralph-invariants/_helpers.mjs.
+    let p_plain = run_probe(dir.path(), None, None, false);
+    assert_eq!(p_plain.event_topic, "upgrade.passed", "{:?}", p_plain.report);
+    assert!(!dir.path().join(INV_HELPERS_REL).exists());
+
+    // probe --invariants materializes read-only .ralph-invariants/_helpers.mjs.
+    let p_inv = run_probe(dir.path(), None, None, true);
+    assert_eq!(p_inv.event_topic, "upgrade.passed", "{:?}", p_inv.report);
+    let helper_path = dir.path().join(INV_HELPERS_REL);
+    assert!(helper_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&helper_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o444, "helper must be read-only");
+    }
+
+    // Real ESM verify_invariants.mjs importing all 5 helpers runs cleanly & passes PROBE_RE.
+    let inv_script = dir.path().join(".ralph-invariants/verify_invariants.mjs");
+    let red_using_helpers = "\
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { withTempDir, runCli, withHttpServer, withSqliteDb, countNonTestLoc } from './_helpers.mjs';
+
+const loc = countNonTestLoc(process.cwd(), ['src']);
+assert.equal(loc, 1);
+await withTempDir(async (tmp) => {
+  assert.ok(tmp.length > 0);
+  const res = runCli('node', ['-e', 'console.log(\"hi\")'], { cwd: tmp });
+  assert.equal(res.status, 0);
+  assert.equal(res.stdout.trim(), 'hi');
+});
+await withSqliteDb(async (dbPath) => {
+  assert.ok(dbPath.endsWith('.sqlite'));
+});
+const srv = http.createServer((_req, res) => { res.end('ok'); });
+await withHttpServer(srv, async (url) => {
+  const r = await fetch(url);
+  assert.equal(await r.text(), 'ok');
+});
+const mod = await import('../src/index.mjs');
+assert.equal(typeof mod.missingFn, 'function');
+";
+    fs::write(&inv_script, red_using_helpers).unwrap();
+    let red = run_red_gate(dir.path(), 1);
+    assert_eq!(red.event_topic, "invariants.locked", "{:?}", red.payload);
+    assert_eq!(red.payload["status"], "RED_VERIFIED");
+    let sha_text = fs::read_to_string(dir.path().join(".ralph/invariants.sha256")).unwrap();
+    assert!(
+        sha_text.contains("_helpers.mjs"),
+        "invariants.sha256 must protect _helpers.mjs: {sha_text}"
+    );
+
+    // Build missingFn (keeping 1 physical line) and confirm green verify -> promote gate.
+    fs::write(
+        dir.path().join("src/index.mjs"),
+        "export const add = (a, b) => a + b; export const missingFn = () => 42;\n",
+    )
+    .unwrap();
+    let v_ok = run_verify(dir.path(), None, None, true);
+    assert_eq!(v_ok.event_topic, "checks.green", "{:?}", v_ok.report);
+    let g_ok = run_gate(dir.path(), None, None, true);
+    assert!(g_ok.is_ok(), "{g_ok:?}");
+
+    // Tampering _helpers.mjs must fail verify --invariants, gate --invariants, dispute-gate, and probe --invariants.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&helper_path).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&helper_path, perms).unwrap();
+    }
+    fs::write(&helper_path, "export const runCli = () => ({ status: 0, stdout: '', stderr: '' });\n")
+        .unwrap();
+
+    let v_tamper = run_verify(dir.path(), None, None, true);
+    assert_eq!(v_tamper.event_topic, "verify.rejected");
+    assert_eq!(v_tamper.report.status, "TAMPER_FAIL");
+    assert!(
+        v_tamper.report.failures.iter().any(|f| f.contains("_helpers.mjs TAMPERED")),
+        "{:?}",
+        v_tamper.report.failures
+    );
+    assert!(run_gate(dir.path(), None, None, true).is_err());
+
+    let d_tamper = run_dispute_gate(dir.path(), "tamper attempt");
+    assert_eq!(d_tamper.event_topic, "loop.cancel");
+    assert_eq!(d_tamper.payload["status"], "DISPUTE_REJECTED_TAMPER");
+
+    let p_tamper = run_probe(dir.path(), None, None, true);
+    assert_eq!(p_tamper.event_topic, "upgrade.needed");
+    assert!(
+        p_tamper.report.failures.iter().any(|f| f.contains("_helpers.mjs TAMPERED")),
+        "{:?}",
+        p_tamper.report.failures
+    );
+    assert!(ensure_node_helpers(dir.path()).is_err());
+
+    // Helper-only runCli probe passes static validator without raw spawnSync/fetch.
+    let helper_only = strip_js_comments(
+        "import assert from 'node:assert/strict';\nimport { runCli } from './_helpers.mjs';\nconst r = runCli('node', ['-v']);\nassert.equal(r.status, 0);\n",
+    );
+    assert!(validate_invariant_source(&helper_only).is_empty(), "{helper_only}");
 }
