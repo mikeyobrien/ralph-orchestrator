@@ -423,6 +423,136 @@ core:
     }
 }
 
+#[tokio::test]
+async fn builtin_software_factory_preserves_top_level_gates_without_clobbering_user_gates() {
+    let dir = TempDir::new().unwrap();
+    let config_path = dir.path().join("ralph.yml");
+    fs::write(
+        &config_path,
+        r#"
+cli:
+  backend: "claude"
+  prompt_mode: "arg"
+event_loop:
+  prompt_file: "PROMPT.md"
+  max_iterations: 16
+"#,
+    )
+    .unwrap();
+
+    for (preset, expected_args) in [
+        ("software-factory", vec!["ralph", "factory", "gate"]),
+        (
+            "software-factory-invariants",
+            vec!["ralph", "factory", "gate", "--invariants"],
+        ),
+    ] {
+        let loaded = crate::preflight::load_config_for_preflight(
+            &[crate::ConfigSource::File(config_path.clone())],
+            Some(&crate::HatsSource::Builtin(preset.to_string())),
+        )
+        .await
+        .expect("composed config should load");
+        let gate = loaded
+            .gates
+            .iter()
+            .find(|g| g.event == "LOOP_COMPLETE")
+            .expect("LOOP_COMPLETE gate must be retained from builtin preset");
+        assert_eq!(gate.blocked.as_deref(), Some("verify.blocked"));
+        assert_eq!(gate.requires.len(), 1);
+        match &gate.requires[0] {
+            ralph_core::GateRequirement::Command(cmd) => {
+                assert_eq!(
+                    cmd.command,
+                    expected_args
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                );
+            }
+            other => panic!("expected command gate requirement, got {other:?}"),
+        }
+    }
+
+    // Explicit user gate on LOOP_COMPLETE must NOT be clobbered by builtin preset.
+    let custom_path = dir.path().join("ralph-custom.yml");
+    fs::write(
+        &custom_path,
+        r#"
+cli:
+  backend: "claude"
+event_loop:
+  prompt_file: "PROMPT.md"
+gates:
+  - event: LOOP_COMPLETE
+    blocked: custom.blocked
+    requires:
+      - command: ["true"]
+        timeout: 10
+"#,
+    )
+    .unwrap();
+    let loaded_custom = crate::preflight::load_config_for_preflight(
+        &[crate::ConfigSource::File(custom_path)],
+        Some(&crate::HatsSource::Builtin("software-factory".to_string())),
+    )
+    .await
+    .expect("custom gate config should load");
+    let matching: Vec<_> = loaded_custom
+        .gates
+        .iter()
+        .filter(|g| g.event == "LOOP_COMPLETE")
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].blocked.as_deref(), Some("custom.blocked"));
+    match &matching[0].requires[0] {
+        ralph_core::GateRequirement::Command(cmd) => {
+            assert_eq!(cmd.command, vec!["true".to_string()]);
+        }
+        other => panic!("expected command gate requirement, got {other:?}"),
+    }
+}
+
+#[test]
+fn verify_exit_code_fails_without_emitting_events_when_blocked() {
+    let dir = TempDir::new().unwrap();
+    write_clean_node_repo(dir.path(), false);
+    git_init_commit(dir.path());
+
+    // Add untracked skip test so `verify` reports `verify.blocked`.
+    fs::write(
+        dir.path().join("test/blocked.test.mjs"),
+        "import test from 'node:test';\ntest('s', (t) => { t.skip('blocked'); });\n",
+    )
+    .unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    // Run `ralph factory verify --exit-code` via the built binary when available;
+    // otherwise verify the library semantics directly.
+    let bin = exe
+        .parent()
+        .and_then(Path::parent)
+        .map(|p| p.join("ralph"))
+        .filter(|p| p.is_file());
+    if let Some(ralph_bin) = bin {
+        let events_file = dir.path().join(".ralph/events.jsonl");
+        let out = Command::new(ralph_bin)
+            .args(["factory", "verify", "--exit-code"])
+            .env("RALPH_EVENTS_FILE", &events_file)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "verify --exit-code must exit non-zero on verify.blocked");
+        assert!(
+            !events_file.exists(),
+            "verify --exit-code must be side-effect-free (no event emitted)"
+        );
+    } else {
+        let res = run_verify(dir.path(), None, None, false);
+        assert_eq!(res.event_topic, "verify.blocked");
+    }
+}
+
 #[test]
 fn fanout_aspects_builds_two_specialized_wave_payloads() {
     let report = super::checks::FactoryReport {
@@ -463,6 +593,14 @@ fn fanout_aspects_builds_two_specialized_wave_payloads() {
 fn verdict_evaluator_is_fail_closed_dedupes_and_orders_completion() {
     use super::verdict::{TriggerEvent, evaluate_verdict};
 
+    let ev = |topic: &str, payload: &str, wid: &str, idx: u32, total: u32| TriggerEvent {
+        topic: topic.into(),
+        payload: payload.into(),
+        wave_id: Some(wid.into()),
+        wave_index: Some(idx),
+        wave_total: Some(total),
+    };
+
     // Empty triggers fail closed.
     let empty = evaluate_verdict(&[]);
     assert_eq!(empty.status, "REJECTED");
@@ -470,18 +608,9 @@ fn verdict_evaluator_is_fail_closed_dedupes_and_orders_completion() {
 
     // Any aspect.rejected beats aspect.passed and deduplicates duplicate findings.
     let rejected = evaluate_verdict(&[
-        TriggerEvent {
-            topic: "aspect.passed".into(),
-            payload: "Compass: pass".into(),
-        },
-        TriggerEvent {
-            topic: "aspect.rejected".into(),
-            payload: "src/a.js:12  missing check".into(),
-        },
-        TriggerEvent {
-            topic: "aspect.rejected".into(),
-            payload: "src/a.js:12 missing check".into(),
-        },
+        ev("aspect.passed", "Compass: pass", "w-1", 0, 2),
+        ev("aspect.rejected", "src/a.js:12  missing check", "w-1", 1, 2),
+        ev("aspect.rejected", "src/a.js:12 missing check", "w-1", 1, 2),
     ]);
     assert_eq!(rejected.status, "REJECTED");
     assert_eq!(rejected.events.len(), 1);
@@ -489,39 +618,74 @@ fn verdict_evaluator_is_fail_closed_dedupes_and_orders_completion() {
     assert_eq!(rejected.events[0].1, "src/a.js:12  missing check");
 
     // Synthetic wave worker failure embedded in aspect.passed fails closed.
-    let synth_fail = evaluate_verdict(&[TriggerEvent {
-        topic: "aspect.passed".into(),
-        payload: "## Worker 1 (FAILED)\n\nError: read_only wave worker 1 mutated files: src/x.js"
-            .into(),
-    }]);
+    let synth_fail = evaluate_verdict(&[ev(
+        "aspect.passed",
+        "## Worker 1 (FAILED)\n\nError: read_only wave worker 1 mutated files: src/x.js",
+        "w-1",
+        1,
+        2,
+    )]);
     assert_eq!(synth_fail.status, "REJECTED");
     assert_eq!(synth_fail.events[0].0, "verify.rejected");
 
-    // aspect.slice_passed advances to next slice when no rejections arrived.
+    // Missing worker result (only 0 of 0..2) fails closed.
+    let missing = evaluate_verdict(&[ev("aspect.passed", "Compass: pass", "w-1", 0, 2)]);
+    assert_eq!(missing.status, "REJECTED");
+    assert_eq!(missing.events[0].0, "verify.rejected");
+    assert!(missing.events[0].1.contains("missing worker result"), "{}", missing.events[0].1);
+
+    // Duplicate worker index (two index 0s, missing index 1) fails closed.
+    let duplicate = evaluate_verdict(&[
+        ev("aspect.passed", "ok 0a", "w-1", 0, 2),
+        ev("aspect.passed", "ok 0b", "w-1", 0, 2),
+    ]);
+    assert_eq!(duplicate.status, "REJECTED");
+    assert_eq!(duplicate.events[0].0, "verify.rejected");
+    assert!(duplicate.events[0].1.contains("duplicate worker result"), "{}", duplicate.events[0].1);
+
+    // Stale / mixed wave_id fails closed.
+    let stale = evaluate_verdict(&[
+        ev("aspect.passed", "ok 0", "w-old", 0, 2),
+        ev("aspect.passed", "ok 1", "w-new", 1, 2),
+    ]);
+    assert_eq!(stale.status, "REJECTED");
+    assert_eq!(stale.events[0].0, "verify.rejected");
+    assert!(stale.events[0].1.contains("stale/mixed wave_id"), "{}", stale.events[0].1);
+
+    // Interrupted worker (wave.worker.failed alongside valid sibling) fails closed.
+    let interrupted = evaluate_verdict(&[
+        ev("aspect.passed", "ok 0", "w-1", 0, 2),
+        ev("wave.worker.failed", "Worker 1 failed: Cancelled by aggregate timeout", "w-1", 1, 2),
+    ]);
+    assert_eq!(interrupted.status, "REJECTED");
+    assert_eq!(interrupted.events[0].0, "verify.rejected");
+    assert!(interrupted.events[0].1.contains("aggregate timeout"), "{}", interrupted.events[0].1);
+
+    // aspect.slice_passed advances to next slice when all expected wave members pass.
     let slice = evaluate_verdict(&[
-        TriggerEvent {
-            topic: "aspect.passed".into(),
-            payload: "Compass: pass".into(),
-        },
-        TriggerEvent {
-            topic: "aspect.slice_passed".into(),
-            payload: "slice 1 green; slice 2 pending".into(),
-        },
+        ev("aspect.passed", "Compass: pass", "w-2", 0, 2),
+        ev("aspect.slice_passed", "slice 1 green; slice 2 pending", "w-2", 1, 2),
     ]);
     assert_eq!(slice.status, "SLICE_PASSED");
     assert_eq!(slice.events.len(), 1);
     assert_eq!(slice.events[0].0, "slice.passed");
 
-    // All aspects passed emits review.passed THEN LOOP_COMPLETE in exact order.
+    // All aspects passed for same wave_id and exact indices 0..2 emits review.passed THEN LOOP_COMPLETE.
     let passed = evaluate_verdict(&[
-        TriggerEvent {
-            topic: "aspect.passed".into(),
-            payload: "contract-edge ok; Invariants: deferred-to-security-compass".into(),
-        },
-        TriggerEvent {
-            topic: "aspect.passed".into(),
-            payload: "Compass: pass (LOC 190/250); Invariants: sha256 match RED_VERIFIED".into(),
-        },
+        ev(
+            "aspect.passed",
+            "contract-edge ok; Invariants: deferred-to-security-compass",
+            "w-3",
+            0,
+            2,
+        ),
+        ev(
+            "aspect.passed",
+            "Compass: pass (LOC 190/250); Invariants: sha256 match RED_VERIFIED",
+            "w-3",
+            1,
+            2,
+        ),
     ]);
     assert_eq!(passed.status, "PASSED");
     assert_eq!(passed.events.len(), 2);

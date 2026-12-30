@@ -181,6 +181,15 @@ fn write_triggers_file(triggers: &[Event]) -> std::io::Result<tempfile::NamedTem
         if let Some(source) = &event.source {
             line["source"] = serde_json::Value::String(source.as_str().to_string());
         }
+        if let Some(wave_id) = &event.wave_id {
+            line["wave_id"] = serde_json::Value::String(wave_id.clone());
+        }
+        if let Some(wave_index) = event.wave_index {
+            line["wave_index"] = serde_json::Value::Number(wave_index.into());
+        }
+        if let Some(wave_total) = event.wave_total {
+            line["wave_total"] = serde_json::Value::Number(wave_total.into());
+        }
         writeln!(file, "{line}")?;
     }
     file.flush()?;

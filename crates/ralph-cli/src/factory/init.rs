@@ -61,11 +61,24 @@ pub(crate) fn scaffold_factory(
         }
     }
 
-    let (preset_name, max_iterations, max_script_runs, max_runtime_seconds) = if with_invariants {
-        ("software-factory-invariants", 24, 36, 3600)
-    } else {
-        ("software-factory", 16, 30, 1800)
-    };
+    let (preset_name, max_iterations, max_script_runs, max_runtime_seconds, gate_command) =
+        if with_invariants {
+            (
+                "software-factory-invariants",
+                24,
+                36,
+                3600,
+                r#"["ralph", "factory", "gate", "--invariants"]"#,
+            )
+        } else {
+            (
+                "software-factory",
+                16,
+                30,
+                1800,
+                r#"["ralph", "factory", "gate"]"#,
+            )
+        };
 
     let config_content = format!(
         "# Software Factory v2.5 configuration\n\
@@ -92,7 +105,14 @@ pub(crate) fn scaffold_factory(
          \x20\x20scratchpad:\n\
          \x20\x20\x20\x20enabled: false\n\
          \x20\x20guardrails:\n\
-         \x20\x20\x20\x20- \"Fix root causes; never weaken tests, add skips/suppressions, hardcode secrets, or leave stray files.\"\n"
+         \x20\x20\x20\x20- \"Fix root causes; never weaken tests, add skips/suppressions, hardcode secrets, or leave stray files.\"\n\
+         \n\
+         gates:\n\
+         \x20\x20- event: \"LOOP_COMPLETE\"\n\
+         \x20\x20\x20\x20blocked: \"verify.blocked\"\n\
+         \x20\x20\x20\x20requires:\n\
+         \x20\x20\x20\x20\x20\x20- command: {gate_command}\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20timeout: 180\n"
     );
 
     fs::write(&compass_path, COMPASS_TEMPLATE)

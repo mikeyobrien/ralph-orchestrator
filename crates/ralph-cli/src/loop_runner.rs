@@ -4328,7 +4328,34 @@ async fn handle_parallel_hat_batch(
         .iter()
         .any(|d| d.hat_config.effective_isolation() != IsolationMode::ReadOnly);
     let pre_status = if has_read_only {
-        crate::swarm_runner::snapshot_git_status_excluding_ralph(&workspace_root)
+        match crate::swarm_runner::snapshot_read_only_state(&workspace_root) {
+            Ok(snapshot) => Some(snapshot),
+            Err(err) => {
+                let violations: Vec<ralph_core::Event> = batch
+                    .iter()
+                    .filter(|d| d.hat_config.effective_isolation() == IsolationMode::ReadOnly)
+                    .map(|d| ralph_core::Event {
+                        topic: format!("{}.scope_violation", d.hat_id.as_str()),
+                        payload: Some(format!(
+                            "read_only guard snapshot failed before parallel batch (fail-closed): {err}"
+                        )),
+                        ts: chrono::Utc::now().to_rfc3339(),
+                        wave_id: None,
+                        wave_index: None,
+                        wave_total: None,
+                    })
+                    .collect();
+                if let Err(e) = append_events_atomically(&violations, &main_events_file) {
+                    warn!(error = %e, "Failed to emit read_only snapshot failure events");
+                }
+                if let Ok(reread) = event_loop.process_events_from_jsonl_with_waves()
+                    && reread.processed.had_events
+                {
+                    event_loop.reset_stale_topic_counter();
+                }
+                return false;
+            }
+        }
     } else {
         None
     };
@@ -4731,7 +4758,8 @@ async fn handle_parallel_hat_batch(
         if let Err(e) = append_events_atomically(&completed_events, &main_events_file) {
             warn!(error = %e, "Failed to merge parallel hat events to events file");
         }
-        if let Ok(reread) = event_loop.process_events_from_jsonl_with_waves()
+        let batch_hat_ids: Vec<HatId> = hat_by_index.iter().map(|(id, _)| id.clone()).collect();
+        if let Ok(reread) = event_loop.process_parallel_hat_results_from_jsonl(&batch_hat_ids)
             && reread.processed.had_events
         {
             event_loop.reset_stale_topic_counter();
@@ -4969,10 +4997,11 @@ async fn handle_wave_events(
                 "Wave completed"
             );
 
-            if let Err(e) = merge_wave_results_to_events_file(
+            if let Err(e) = merge_wave_results_to_events_file_with_total(
                 &completed,
                 &main_events_file,
                 &detected.hat_config.publishes,
+                Some(detected.total),
             ) {
                 warn!(error = %e, "Failed to merge wave results to events file");
             }
@@ -4994,7 +5023,7 @@ async fn handle_wave_events(
                 let _ = append_events_atomically(&[summary_ev], &main_events_file);
             }
 
-            if let Ok(reread) = event_loop.process_events_from_jsonl_with_waves()
+            if let Ok(reread) = event_loop.process_wave_results_from_jsonl(&detected.target_hat)
                 && reread.processed.had_events
             {
                 info!("Published wave result events to bus for aggregator");
@@ -5155,7 +5184,31 @@ async fn execute_wave_with_options(
 
     let effective_isolation = wave.hat_config.effective_isolation();
     let pre_wave_status = if effective_isolation == IsolationMode::ReadOnly {
-        crate::swarm_runner::snapshot_git_status_excluding_ralph(&opts.workspace_root)
+        match crate::swarm_runner::snapshot_read_only_state(&opts.workspace_root) {
+            Ok(snapshot) => Some(snapshot),
+            Err(err) => {
+                let msg = format!(
+                    "read_only guard snapshot failed before wave '{}' (fail-closed): {err}",
+                    wave.wave_id
+                );
+                let mut tracker = WaveTracker::new();
+                tracker.register_wave(wave.wave_id.clone(), wave.total);
+                for idx in 0..wave.total {
+                    tracker.record_failure(&wave.wave_id, idx, msg.clone(), Duration::ZERO);
+                }
+                let mut completed = tracker
+                    .take_wave_results(&wave.wave_id)
+                    .ok_or_else(|| anyhow::anyhow!("Wave {} not found in tracker", wave.wave_id))?;
+                completed.results.push(ralph_core::WaveResult {
+                    index: wave.total,
+                    events: vec![ralph_proto::Event::new(
+                        format!("{}.scope_violation", wave.target_hat.as_str()),
+                        msg,
+                    )],
+                });
+                return Ok(completed);
+            }
+        }
     } else {
         None
     };
@@ -6706,10 +6759,20 @@ fn read_worker_events(path: &Path) -> Vec<ralph_core::Event> {
 ///
 /// Appends all result events to the main JSONL file so the aggregator hat
 /// picks them up on the next iteration.
+#[cfg(test)]
 fn merge_wave_results_to_events_file(
     completed: &ralph_core::CompletedWave,
     events_file: &Path,
     publish_topics: &[String],
+) -> Result<()> {
+    merge_wave_results_to_events_file_with_total(completed, events_file, publish_topics, None)
+}
+
+fn merge_wave_results_to_events_file_with_total(
+    completed: &ralph_core::CompletedWave,
+    events_file: &Path,
+    publish_topics: &[String],
+    wave_total: Option<u32>,
 ) -> Result<()> {
     use std::io::Write;
 
@@ -6727,13 +6790,16 @@ fn merge_wave_results_to_events_file(
 
     for result in &completed.results {
         for event in &result.events {
-            let record = serde_json::json!({
+            let mut record = serde_json::json!({
                 "topic": event.topic.as_str(),
                 "payload": event.payload,
                 "ts": ts,
                 "wave_id": completed.wave_id,
                 "wave_index": result.index,
             });
+            if let Some(total) = wave_total {
+                record["wave_total"] = serde_json::Value::Number(total.into());
+            }
             buf.push_str(&serde_json::to_string(&record)?);
             buf.push('\n');
         }
@@ -6741,20 +6807,23 @@ fn merge_wave_results_to_events_file(
 
     // Also write failure events so the aggregator knows about partial results
     for failure in &completed.failures {
-        let record = serde_json::json!({
+        let mut record = serde_json::json!({
             "topic": "wave.worker.failed",
             "payload": format!("Worker {} failed: {}", failure.index, failure.error),
             "ts": ts,
             "wave_id": completed.wave_id,
             "wave_index": failure.index,
         });
+        if let Some(total) = wave_total {
+            record["wave_total"] = serde_json::Value::Number(total.into());
+        }
         buf.push_str(&serde_json::to_string(&record)?);
         buf.push('\n');
 
         // Emit synthetic events on the hat's publish topics so downstream
         // aggregators can still trigger even when workers fail/timeout
         for topic in publish_topics {
-            let record = serde_json::json!({
+            let mut record = serde_json::json!({
                 "topic": topic,
                 "payload": format!(
                     "## Worker {} (FAILED)\n\nError: {}",
@@ -6764,6 +6833,9 @@ fn merge_wave_results_to_events_file(
                 "wave_id": completed.wave_id,
                 "wave_index": failure.index,
             });
+            if let Some(total) = wave_total {
+                record["wave_total"] = serde_json::Value::Number(total.into());
+            }
             buf.push_str(&serde_json::to_string(&record)?);
             buf.push('\n');
         }
@@ -14263,9 +14335,10 @@ exit 0"#,
     #[tokio::test]
     async fn test_chaos_veto_on_fail_cancels_sibling() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let pid_file = tmp.path().join("sibling.pid");
+        let meta_tmp = tempfile::TempDir::new().unwrap();
+        let pid_file = meta_tmp.path().join("sibling.pid");
         let script = write_exec_script(
-            tmp.path(),
+            meta_tmp.path(),
             "veto.sh",
             &format!(
                 r#"if [ "$RALPH_WAVE_INDEX" = "0" ]; then
@@ -14278,6 +14351,7 @@ sleep 60"#,
                 pid_file.display()
             ),
         );
+        init_git_repo(tmp.path());
         let wave = make_wave(
             "veto1",
             &["probe-a", "probe-b"],
@@ -14448,6 +14522,188 @@ exit 0"#,
                 .iter()
                 .flat_map(|r| &r.events)
                 .any(|e| e.topic.as_str() == "worker.scope_violation")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chaos_read_only_catches_already_dirty_tracked_file_and_fails_closed_without_git() {
+        // 1. Mutating an already-dirty tracked file (same git status ` M base.txt`) MUST trigger scope_violation.
+        let tmp = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp.path());
+        std::fs::write(tmp.path().join("base.txt"), "pre-existing dirty edit\n").unwrap();
+        let script = write_exec_script(
+            tmp.path(),
+            "mutate_dirty.sh",
+            r#"echo "mutated again during read_only wave" > base.txt
+printf '{"topic":"work.done","payload":"ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+exit 0"#,
+        );
+        let wave = make_wave(
+            "ro-dirty",
+            &["check"],
+            2,
+            IsolationMode::ReadOnly,
+            vec!["Edit", "Write"],
+        );
+        let opts = crate::swarm_runner::WaveExecutionOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let completed = execute_wave_with_options(
+            &wave,
+            &custom_text_backend(&script),
+            &ralph_core::CliConfig::default(),
+            10,
+            Some(Duration::from_secs(10)),
+            &tmp.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(completed.failures.len(), 1);
+        assert!(
+            completed
+                .results
+                .iter()
+                .flat_map(|r| &r.events)
+                .any(|e| e.topic.as_str() == "worker.scope_violation"
+                    && e.payload.contains("base.txt")),
+            "mutating already-dirty tracked file must trigger worker.scope_violation: {completed:?}"
+        );
+
+        // 2. Non-git workspace MUST fail closed before launching workers.
+        let non_git = tempfile::TempDir::new().unwrap();
+        let marker = non_git.path().join("ran.txt");
+        let guard_script = write_exec_script(
+            non_git.path(),
+            "should_not_run.sh",
+            &format!("touch '{}'\nexit 0", marker.display()),
+        );
+        let completed_nogit = execute_wave_with_options(
+            &make_wave(
+                "ro-nogit",
+                &["check"],
+                2,
+                IsolationMode::ReadOnly,
+                vec!["Edit", "Write"],
+            ),
+            &custom_text_backend(&guard_script),
+            &ralph_core::CliConfig::default(),
+            10,
+            Some(Duration::from_secs(10)),
+            &non_git.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            crate::swarm_runner::WaveExecutionOptions {
+                workspace_root: non_git.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!marker.exists(), "worker must not run when snapshot fails");
+        assert_eq!(completed_nogit.failures.len(), 1);
+        assert!(
+            completed_nogit
+                .results
+                .iter()
+                .flat_map(|r| &r.events)
+                .any(|e| e.topic.as_str() == "worker.scope_violation")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chaos_first_verified_rejects_blocked_candidate_via_exit_code_gate() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp.path());
+        std::fs::write(
+            tmp.path().join(".gitignore"),
+            "node_modules/\n.ralph/\n.worktrees/\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("AGENTS.md"),
+            "# AGENTS\n- Stack: Node\n- Test: npm test\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"name":"fv-demo","type":"module","scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("test")).unwrap();
+        std::fs::write(tmp.path().join("src/index.mjs"), "export const ok = true;\n").unwrap();
+        std::fs::write(
+            tmp.path().join("test/index.test.mjs"),
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.equal(1, 1));\n",
+        )
+        .unwrap();
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "fixture"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap();
+
+        let script = write_exec_script(
+            tmp.path(),
+            "fv_blocked.sh",
+            r#"echo "blocked-$RALPH_WAVE_INDEX" > cand.txt
+printf 'import test from "node:test"; test("s", (t) => t.skip("blocked"));\n' > test/skip.test.mjs
+printf '{"topic":"work.done","payload":"blocked-%s","ts":"2026-01-01T00:00:00Z"}\n' "$RALPH_WAVE_INDEX" >> "$RALPH_EVENTS_FILE"
+exit 0"#,
+        );
+        // Gate script mimics `ralph factory verify --exit-code` exiting non-zero on verify.blocked.
+        let gate_script = write_exec_script(
+            tmp.path(),
+            "gate_exit.sh",
+            r#"grep -q "t.skip" test/skip.test.mjs && exit 1 || exit 0"#,
+        );
+        let completed = execute_wave_with_options(
+            &make_wave("fv-block", &["cand-0", "cand-1"], 2, IsolationMode::Worktree, vec![]),
+            &custom_text_backend(&script),
+            &ralph_core::CliConfig::default(),
+            15,
+            Some(Duration::from_secs(15)),
+            &tmp.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            crate::swarm_runner::WaveExecutionOptions {
+                workspace_root: tmp.path().to_path_buf(),
+                aggregate_config: Some(AggregateConfig {
+                    mode: AggregateMode::FirstVerified {
+                        gate: vec![gate_script.display().to_string()],
+                        cancel_remaining: true,
+                    },
+                    timeout: 15,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            completed.failures.len(),
+            2,
+            "blocked candidates must never win FirstVerified: {completed:?}"
+        );
+        assert!(
+            !tmp.path().join("cand.txt").exists(),
+            "blocked candidate worktree must never be merged"
         );
     }
 
@@ -14649,8 +14905,10 @@ exit 0"#,
     #[tokio::test]
     async fn test_chaos_parallel_hat_batch_runs_concurrently_and_merges_events() {
         let tmp = tempfile::TempDir::new().unwrap();
+        let script_tmp = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp.path());
         let script = write_exec_script(
-            tmp.path(),
+            script_tmp.path(),
             "hat.sh",
             r#"sleep 1
 if [ "$RALPH_PARALLEL_HAT" = "planner" ]; then

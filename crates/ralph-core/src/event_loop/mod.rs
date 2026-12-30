@@ -1356,6 +1356,7 @@ impl EventLoop {
                 malformed: replay_malformed,
             },
             Vec::new(),
+            None,
         )?;
 
         if let Ok(metadata) = std::fs::metadata(&path) {
@@ -3024,7 +3025,7 @@ impl EventLoop {
     /// handle.
     pub fn process_events_from_jsonl(&mut self) -> std::io::Result<ProcessedEvents> {
         let result = self.event_reader.read_new_events()?;
-        self.process_parse_result(result, Vec::new())
+        self.process_parse_result(result, Vec::new(), None)
             .map(|(processed, _)| processed)
     }
 
@@ -3032,16 +3033,22 @@ impl EventLoop {
     ///
     /// This is the single source of truth for event validation, backpressure,
     /// scope enforcement, gates, and bus publishing. Both
-    /// `process_events_from_jsonl` and `process_events_from_jsonl_with_waves`
-    /// delegate to this method.
+    /// `process_events_from_jsonl`, `process_events_from_jsonl_with_waves`, and
+    /// `process_wave_results_from_jsonl` delegate to this method.
     ///
     /// `wave_events` are wave dispatch events, already partitioned out. They
     /// are only gated here: the ones that pass are returned for dispatch, and
     /// the ones that fail are replaced by blocked events routed like the rest.
+    ///
+    /// When `active_hat_override` is `Some`, scope enforcement checks merged
+    /// wave/parallel-hat result events against those worker hats (not the
+    /// previously active dispatcher hat, such as a script hat that emitted the
+    /// wave) and lets orchestrator-synthesized diagnostic events pass through.
     fn process_parse_result(
         &mut self,
         result: crate::event_reader::ParseResult,
         wave_events: Vec<crate::event_reader::Event>,
+        active_hat_override: Option<&[HatId]>,
     ) -> std::io::Result<(ProcessedEvents, Vec<crate::event_reader::Event>)> {
         let mut passing_wave_events = Vec::with_capacity(wave_events.len());
         let mut blocked_wave_events = Vec::new();
@@ -3100,10 +3107,35 @@ impl EventLoop {
         // --- Scope enforcement: filter events against active hat's publishes ---
         // Opt-in through enforce_hat_scope, except for script iterations: a
         // script has no prose to fall back on, so a wrong topic is a bug.
-        let events = if self.config.event_loop.enforce_hat_scope || self.state.script_iteration {
-            let active_hats = self.state.last_active_hat_ids.clone();
+        // Merged wave results are attributed to the wave worker hat (never the
+        // launching script/dispatcher hat), while orchestrator-synthesized wave
+        // events pass through directly so `wave.worker.failed` / `scope_violation`
+        // / `merge.conflict` / `swarm.trail.summary` are never swallowed.
+        let enforce_scope = if active_hat_override.is_some() {
+            self.config.event_loop.enforce_hat_scope
+        } else {
+            self.config.event_loop.enforce_hat_scope || self.state.script_iteration
+        };
+        let events = if enforce_scope {
+            let active_hats = match active_hat_override {
+                Some(worker_hats) => worker_hats.to_vec(),
+                None => self.state.last_active_hat_ids.clone(),
+            };
+            let is_merged_batch = active_hat_override.is_some();
             let (in_scope, out_of_scope): (Vec<_>, Vec<_>) =
                 events.into_iter().partition(|event| {
+                    if is_merged_batch
+                        && (matches!(
+                            event.topic.as_str(),
+                            "wave.worker.failed" | "merge.conflict" | "swarm.trail.summary"
+                        ) || active_hats.iter().any(|hat_id| {
+                            event.topic == format!("{}.scope_violation", hat_id.as_str())
+                                || event.topic == format!("{}.timeout", hat_id.as_str())
+                                || event.topic == format!("{}.failed", hat_id.as_str())
+                        }))
+                    {
+                        return true;
+                    }
                     if active_hats.is_empty() {
                         return true; // Ralph coordinating — no scope restriction
                     }
@@ -3209,8 +3241,15 @@ impl EventLoop {
                 continue;
             }
 
-            let event = Event::new(event.topic, payload);
-            validated_events.push(self.validate_evidence(event, is_wave_event));
+            let mut proto_event = Event::new(event.topic, payload);
+            if let Some(wave_id) = event.wave_id {
+                proto_event = proto_event.with_wave(
+                    wave_id,
+                    event.wave_index.unwrap_or(0),
+                    event.wave_total.unwrap_or(1),
+                );
+            }
+            validated_events.push(self.validate_evidence(proto_event, is_wave_event));
         }
         validated_events.extend(blocked_wave_events);
 
@@ -3712,6 +3751,35 @@ impl EventLoop {
     pub fn process_events_from_jsonl_with_waves(
         &mut self,
     ) -> std::io::Result<ProcessedEventsWithWaves> {
+        self.process_events_from_jsonl_with_waves_and_scope(None)
+    }
+
+    /// Process merged wave result events from JSONL, attributing scope
+    /// enforcement to `worker_hat_id` instead of the previously active hat
+    /// (for example, a script dispatcher hat that emitted the wave).
+    pub fn process_wave_results_from_jsonl(
+        &mut self,
+        worker_hat_id: &HatId,
+    ) -> std::io::Result<ProcessedEventsWithWaves> {
+        self.process_events_from_jsonl_with_waves_and_scope(Some(std::slice::from_ref(
+            worker_hat_id,
+        )))
+    }
+
+    /// Process merged events from a heterogeneous parallel hat batch,
+    /// attributing scope enforcement to `batch_hat_ids` instead of the
+    /// previously active hat.
+    pub fn process_parallel_hat_results_from_jsonl(
+        &mut self,
+        batch_hat_ids: &[HatId],
+    ) -> std::io::Result<ProcessedEventsWithWaves> {
+        self.process_events_from_jsonl_with_waves_and_scope(Some(batch_hat_ids))
+    }
+
+    fn process_events_from_jsonl_with_waves_and_scope(
+        &mut self,
+        active_hat_override: Option<&[HatId]>,
+    ) -> std::io::Result<ProcessedEventsWithWaves> {
         let result = self.event_reader.read_new_events()?;
 
         // Partition: wave dispatch events vs regular events.
@@ -3745,7 +3813,8 @@ impl EventLoop {
             events: regular_events,
             malformed: result.malformed,
         };
-        let (processed, wave_events) = self.process_parse_result(regular_result, wave_events)?;
+        let (processed, wave_events) =
+            self.process_parse_result(regular_result, wave_events, active_hat_override)?;
 
         Ok(ProcessedEventsWithWaves {
             processed,

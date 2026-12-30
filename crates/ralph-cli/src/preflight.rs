@@ -719,6 +719,7 @@ const ALLOWED_HATS_TOP_LEVEL: &[&str] = &[
     "events",
     "event_loop",
     "fragments",
+    "gates",
     "name",
     "description",
 ];
@@ -772,6 +773,7 @@ fn extract_hat_overlay_from_preset(preset_value: Value) -> Result<Value> {
         "events",
         "hats",
         "fragments",
+        "gates",
     ] {
         if let Some(value) = mapping_get(mapping, key) {
             mapping_insert(&mut overlay, key, value.clone());
@@ -810,6 +812,41 @@ fn merge_hats_overlay(mut core: Value, hats: Value) -> Result<Value> {
         };
         merged.extend(hats_list.iter().cloned());
         mapping_insert(core_mapping, "fragments", Value::Sequence(merged));
+    }
+
+    // Merge top-level gates without clobbering explicit user gates for the same event.
+    if let Some(hats_gates) = mapping_get(hats_mapping, "gates") {
+        let hats_list = hats_gates
+            .as_sequence()
+            .ok_or_else(|| anyhow::anyhow!("hats 'gates' must be a list when provided"))?;
+        let mut merged = match mapping_get(core_mapping, "gates") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Sequence(core_list)) => core_list.clone(),
+            Some(_) => anyhow::bail!("core 'gates' must be a list when provided"),
+        };
+        let existing_events: std::collections::HashSet<String> = merged
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .as_mapping()
+                    .and_then(|m| mapping_get(m, "event"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        for gate in hats_list {
+            let gate_event = gate
+                .as_mapping()
+                .and_then(|m| mapping_get(m, "event"))
+                .and_then(Value::as_str);
+            if let Some(ev) = gate_event
+                && existing_events.contains(ev)
+            {
+                continue;
+            }
+            merged.push(gate.clone());
+        }
+        mapping_insert(core_mapping, "gates", Value::Sequence(merged));
     }
 
     if let Some(event_loop_overlay) = mapping_get(hats_mapping, "event_loop") {

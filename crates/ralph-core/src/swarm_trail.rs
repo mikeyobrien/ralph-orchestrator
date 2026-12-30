@@ -25,6 +25,10 @@ pub enum TrailKind {
     Release,
     /// Non-blocking observation or finding emitted by a worker.
     Finding,
+    /// Explicitly ruled-out approach or dead end so peers skip duplicating it.
+    DeadEnd,
+    /// Advisory scope claim posted by a parallel worker to coordinate effort.
+    Claim,
     /// Cross-inhibition veto/rejection emitted by a verifier worker.
     Veto,
     /// Deterministic gate verification pass emitted by a worker.
@@ -37,9 +41,18 @@ impl TrailKind {
             Self::Lease => "lease",
             Self::Release => "release",
             Self::Finding => "finding",
+            Self::DeadEnd => "dead_end",
+            Self::Claim => "claim",
             Self::Veto => "veto",
             Self::Verified => "verified",
         }
+    }
+}
+
+impl TrailKind {
+    /// Human-readable kind string used on the live message board.
+    pub fn label(self) -> &'static str {
+        self.as_str()
     }
 }
 
@@ -324,7 +337,11 @@ fn compute_active_leases(records: &[TrailRecord]) -> Vec<TrailRecord> {
             TrailKind::Release => {
                 latest.remove(&key);
             }
-            TrailKind::Finding | TrailKind::Veto | TrailKind::Verified => {}
+            TrailKind::Finding
+            | TrailKind::DeadEnd
+            | TrailKind::Claim
+            | TrailKind::Veto
+            | TrailKind::Verified => {}
         }
     }
     let mut leases: Vec<(usize, TrailRecord)> = latest.into_values().collect();
@@ -332,8 +349,9 @@ fn compute_active_leases(records: &[TrailRecord]) -> Vec<TrailRecord> {
     leases.into_iter().map(|(_, r)| r).collect()
 }
 
-/// Collapse duplicate `Finding`/`Veto`/`Verified` entries sharing the same
-/// 8-byte fingerprint into one entry carrying sorted `seen_by` worker IDs.
+/// Collapse duplicate `Finding`/`DeadEnd`/`Claim`/`Veto`/`Verified` entries
+/// sharing the same 8-byte fingerprint into one entry carrying sorted `seen_by`
+/// worker IDs.
 pub fn deduplicate_findings(
     records: &[TrailRecord],
     wave: Option<&str>,
@@ -344,7 +362,11 @@ pub fn deduplicate_findings(
     for record in records {
         if !matches!(
             record.kind,
-            TrailKind::Finding | TrailKind::Veto | TrailKind::Verified
+            TrailKind::Finding
+                | TrailKind::DeadEnd
+                | TrailKind::Claim
+                | TrailKind::Veto
+                | TrailKind::Verified
         ) {
             continue;
         }
@@ -522,5 +544,57 @@ mod tests {
             .unwrap();
         assert!(ctx.contains("(seen_by: [0, 2])"));
         assert!(ctx.contains("(seen_by: [1])"));
+    }
+
+    #[test]
+    fn test_dead_end_and_claim_kinds_dedup_and_concurrent_flock_safety() {
+        let tmp = TempDir::new().unwrap();
+        let store = SwarmTrailStore::new(tmp.path());
+
+        let handles: Vec<_> = (0..8u32)
+            .map(|worker| {
+                let s = store.clone();
+                std::thread::spawn(move || {
+                    for i in 0..10u32 {
+                        s.record(
+                            "w-conc",
+                            worker,
+                            TrailKind::DeadEnd,
+                            "src/db.mjs",
+                            600,
+                            Some("WAL pragma after busy_timeout does not fix lock"),
+                        )
+                        .unwrap();
+                        s.record(
+                            "w-conc",
+                            worker,
+                            TrailKind::Claim,
+                            &format!("aspect-{i}"),
+                            600,
+                            Some("checking"),
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let active = store.active_records(Utc::now()).unwrap();
+        assert_eq!(active.len(), 160);
+        let dedup = store
+            .deduplicated_findings(Some("w-conc"), Utc::now())
+            .unwrap();
+        let dead_end = dedup
+            .iter()
+            .find(|f| f.kind == TrailKind::DeadEnd)
+            .expect("dead_end entry present");
+        assert_eq!(dead_end.seen_by, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            dedup.iter().filter(|f| f.kind == TrailKind::Claim).count(),
+            10
+        );
     }
 }

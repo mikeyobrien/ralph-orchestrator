@@ -38,6 +38,7 @@ mod rpc_stdin;
 mod script_hat;
 mod skill_cli;
 mod sop_runner;
+mod swarm_cli;
 mod swarm_runner;
 mod task_cli;
 #[cfg(test)]
@@ -679,6 +680,9 @@ enum Commands {
     /// Run Software Factory v2.5 probes, verification gates, invariant gates, and scaffolding
     Factory(factory::FactoryArgs),
 
+    /// Post or read the live TTL-expiring swarm message board (`.ralph/swarm-trails.jsonl`)
+    Swarm(swarm_cli::SwarmArgs),
+
     /// Start a Prompt-Driven Development planning session
     Plan(PlanArgs),
 
@@ -1209,6 +1213,7 @@ async fn main() -> Result<()> {
         Some(Commands::Clean(args)) => clean_command(&config_sources, cli.color, args),
         Some(Commands::Emit(args)) => emit_command(cli.color, args),
         Some(Commands::Factory(args)) => factory::execute(args, cli.color),
+        Some(Commands::Swarm(args)) => swarm_cli::execute(args),
         Some(Commands::Plan(args)) => {
             sop_command(
                 &config_sources,

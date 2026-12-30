@@ -15,6 +15,12 @@ pub(crate) struct TriggerEvent {
     pub(crate) topic: String,
     #[serde(default)]
     pub(crate) payload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wave_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wave_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wave_total: Option<u32>,
 }
 
 /// Deterministic events emitted by `ralph factory verdict` in exact order.
@@ -88,9 +94,21 @@ pub(crate) fn load_triggers_from_env() -> Vec<TriggerEvent> {
         return Vec::new();
     }
     let payload = std::env::var("RALPH_TRIGGER_PAYLOAD").unwrap_or_default();
+    let wave_id = std::env::var("RALPH_TRIGGER_WAVE_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let wave_index = std::env::var("RALPH_TRIGGER_WAVE_INDEX")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let wave_total = std::env::var("RALPH_TRIGGER_WAVE_TOTAL")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
     vec![TriggerEvent {
         topic: topic.trim().to_string(),
         payload,
+        wave_id,
+        wave_index,
+        wave_total,
     }]
 }
 
@@ -113,9 +131,25 @@ fn read_triggers_jsonl(path: &Path) -> std::io::Result<Vec<TriggerEvent>> {
             Some(serde_json::Value::Null) | None => String::new(),
             Some(other) => other.to_string(),
         };
+        let wave_id = value
+            .get("wave_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let wave_index = value
+            .get("wave_index")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok());
+        let wave_total = value
+            .get("wave_total")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok());
         events.push(TriggerEvent {
             topic: topic.to_string(),
             payload,
+            wave_id,
+            wave_index,
+            wave_total,
         });
     }
     Ok(events)
@@ -164,11 +198,16 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 
 /// Evaluates aggregated verifier trigger events into deterministic output event(s).
 ///
-/// Order of precedence (fail-closed):
+/// Order of precedence (strict fail-closed wave-member join):
 /// 1. No trigger events -> `verify.rejected`
 /// 2. Any rejection / worker failure / scope violation -> `verify.rejected`
-/// 3. Any `aspect.slice_passed` -> `slice.passed`
-/// 4. Otherwise -> `review.passed`, then `LOOP_COMPLETE` in exact order.
+/// 3. Strict wave-member join: every trigger must carry `(wave_id, wave_index, wave_total)`,
+///    share the exact same `wave_id` and `wave_total > 0`, contain only valid
+///    `aspect.passed` / `aspect.slice_passed` topics, and provide **exactly 1**
+///    result per expected `wave_index` in `0..wave_total` (failing closed on
+///    missing, duplicate, stale/mixed, out-of-range, or interrupted results).
+/// 4. Any `aspect.slice_passed` -> `slice.passed`
+/// 5. Otherwise -> `review.passed`, then `LOOP_COMPLETE` in exact order.
 pub(crate) fn evaluate_verdict(triggers: &[TriggerEvent]) -> VerdictDecision {
     if triggers.is_empty() {
         return VerdictDecision {
@@ -201,6 +240,139 @@ pub(crate) fn evaluate_verdict(triggers: &[TriggerEvent]) -> VerdictDecision {
         };
     }
 
+    let mut expected_wave_id: Option<&str> = None;
+    let mut expected_wave_total: Option<u32> = None;
+    let mut seen_indices: HashSet<u32> = HashSet::new();
+    let mut unexpected_topics: Vec<&str> = Vec::new();
+    let mut duplicate_indices: Vec<u32> = Vec::new();
+
+    for ev in triggers {
+        if !matches!(ev.topic.as_str(), "aspect.passed" | "aspect.slice_passed") {
+            unexpected_topics.push(ev.topic.as_str());
+            continue;
+        }
+        let (Some(wid), Some(idx), Some(total)) =
+            (ev.wave_id.as_deref(), ev.wave_index, ev.wave_total)
+        else {
+            return VerdictDecision {
+                status: "REJECTED",
+                events: vec![(
+                    "verify.rejected",
+                    format!(
+                        "verdict received '{}' without complete wave metadata (wave_id/wave_index/wave_total required; fail-closed)",
+                        ev.topic
+                    ),
+                )],
+            };
+        };
+        if total == 0 {
+            return VerdictDecision {
+                status: "REJECTED",
+                events: vec![(
+                    "verify.rejected",
+                    format!("verdict received invalid wave_total=0 for wave '{wid}' (fail-closed)"),
+                )],
+            };
+        }
+        match expected_wave_id {
+            None => expected_wave_id = Some(wid),
+            Some(prev) if prev != wid => {
+                return VerdictDecision {
+                    status: "REJECTED",
+                    events: vec![(
+                        "verify.rejected",
+                        format!(
+                            "verdict detected stale/mixed wave_id ('{prev}' vs '{wid}'; fail-closed)"
+                        ),
+                    )],
+                };
+            }
+            Some(_) => {}
+        }
+        match expected_wave_total {
+            None => expected_wave_total = Some(total),
+            Some(prev) if prev != total => {
+                return VerdictDecision {
+                    status: "REJECTED",
+                    events: vec![(
+                        "verify.rejected",
+                        format!(
+                            "verdict detected inconsistent wave_total ({prev} vs {total}) for wave '{wid}' (fail-closed)"
+                        ),
+                    )],
+                };
+            }
+            Some(_) => {}
+        }
+        if idx >= total {
+            return VerdictDecision {
+                status: "REJECTED",
+                events: vec![(
+                    "verify.rejected",
+                    format!(
+                        "verdict received out-of-range wave_index={idx} for wave '{wid}' (wave_total={total}; fail-closed)"
+                    ),
+                )],
+            };
+        }
+        if !seen_indices.insert(idx) {
+            duplicate_indices.push(idx);
+        }
+    }
+
+    if !unexpected_topics.is_empty() {
+        return VerdictDecision {
+            status: "REJECTED",
+            events: vec![(
+                "verify.rejected",
+                format!(
+                    "verdict received unexpected trigger topics without aspect.passed: {}",
+                    unexpected_topics.join(", ")
+                ),
+            )],
+        };
+    }
+
+    if !duplicate_indices.is_empty() {
+        duplicate_indices.sort_unstable();
+        let wid = expected_wave_id.unwrap_or("unknown");
+        return VerdictDecision {
+            status: "REJECTED",
+            events: vec![(
+                "verify.rejected",
+                format!(
+                    "verdict detected duplicate worker result(s) for wave '{wid}': indices {duplicate_indices:?} (fail-closed)"
+                ),
+            )],
+        };
+    }
+
+    let Some(wave_total) = expected_wave_total else {
+        return VerdictDecision {
+            status: "REJECTED",
+            events: vec![(
+                "verify.rejected",
+                "verdict could not determine expected wave_total (fail-closed)".to_string(),
+            )],
+        };
+    };
+
+    let missing_indices: Vec<u32> = (0..wave_total)
+        .filter(|idx| !seen_indices.contains(idx))
+        .collect();
+    if !missing_indices.is_empty() {
+        let wid = expected_wave_id.unwrap_or("unknown");
+        return VerdictDecision {
+            status: "REJECTED",
+            events: vec![(
+                "verify.rejected",
+                format!(
+                    "verdict missing worker result(s) for wave '{wid}': indices {missing_indices:?} of 0..{wave_total} (fail-closed)"
+                ),
+            )],
+        };
+    }
+
     let slices = dedupe_payloads(
         triggers
             .iter()
@@ -221,23 +393,8 @@ pub(crate) fn evaluate_verdict(triggers: &[TriggerEvent]) -> VerdictDecision {
             .filter(|ev| ev.topic == "aspect.passed")
             .map(|ev| ev.payload.clone()),
     );
-    if passed.is_empty() {
-        // Unknown non-rejected topics should fail closed rather than silently passing.
-        let topics: Vec<&str> = triggers.iter().map(|ev| ev.topic.as_str()).collect();
-        return VerdictDecision {
-            status: "REJECTED",
-            events: vec![(
-                "verify.rejected",
-                format!(
-                    "verdict received unexpected trigger topics without aspect.passed: {}",
-                    topics.join(", ")
-                ),
-            )],
-        };
-    }
-
     let summary = truncate_utf8(
-        &format!("Verified ({} aspect(s)): {}", passed.len(), passed.join(" | ")),
+        &format!("Verified ({wave_total} aspect(s)): {}", passed.join(" | ")),
         MAX_VERDICT_PAYLOAD_BYTES,
     );
     VerdictDecision {

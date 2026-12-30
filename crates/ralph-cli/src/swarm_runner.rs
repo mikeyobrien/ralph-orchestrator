@@ -14,7 +14,9 @@ use ralph_adapters::{
 };
 use ralph_core::worktree::{Worktree, WorktreeConfig, create_worktree, remove_worktree};
 use ralph_core::{AggregateConfig, StallDetectionConfig, SwarmTrailStore};
-use std::collections::BTreeSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -300,8 +302,35 @@ fn is_ralph_runtime_path(path: &str) -> bool {
 }
 
 fn porcelain_entry_path(entry: &str) -> &str {
-    let raw = entry.get(3..).unwrap_or(entry).trim();
+    // Handles both `XY path` porcelain lines and plain relative paths returned
+    // by `detect_read_only_mutations`.
+    let raw = if entry.len() >= 4
+        && entry.as_bytes()[2] == b' '
+        && matches!(
+            entry.as_bytes()[0],
+            b' ' | b'M' | b'T' | b'A' | b'D' | b'R' | b'C' | b'U' | b'?' | b'!'
+        ) {
+        entry.get(3..).unwrap_or(entry).trim()
+    } else {
+        entry.trim()
+    };
     raw.split(" -> ").last().unwrap_or(raw).trim_matches('"')
+}
+
+/// Content-hashed state of one dirty or untracked file observed by the
+/// `read_only` isolation guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadOnlyFileState {
+    pub status: String,
+    pub size: Option<u64>,
+    pub sha256: Option<[u8; 32]>,
+}
+
+/// Snapshot of git porcelain status plus content hashes (SHA-256 + byte size)
+/// for every modified, staged, or untracked path outside `.ralph/` and `.worktrees/`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ReadOnlySnapshot {
+    entries: BTreeMap<String, ReadOnlyFileState>,
 }
 
 /// Returns true when a git-status relative path lies inside `.ralph-invariants/`.
@@ -325,52 +354,138 @@ pub(crate) fn filter_sibling_invariant_mutations(
         .collect()
 }
 
-/// Capture `git status --porcelain -uall` entries excluding Ralph's runtime
-/// directories (`.ralph/` and `.worktrees/`). Returns `None` if not a git repo
-/// or if git fails.
-pub(crate) fn snapshot_git_status_excluding_ralph(repo_root: &Path) -> Option<BTreeSet<String>> {
+fn hash_path_state(repo_root: &Path, rel_path: &str) -> Result<(Option<u64>, Option<[u8; 32]>), String> {
+    let full = repo_root.join(rel_path);
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
+        Err(e) => {
+            return Err(format!(
+                "failed to stat '{rel_path}' for read_only snapshot: {e}"
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(&full)
+            .map_err(|e| format!("failed to read symlink '{rel_path}': {e}"))?;
+        let target_bytes = target.to_string_lossy();
+        let mut hasher = Sha256::new();
+        hasher.update(b"symlink\0");
+        hasher.update(target_bytes.as_bytes());
+        let digest: [u8; 32] = hasher.finalize().into();
+        return Ok((Some(target_bytes.len() as u64), Some(digest)));
+    }
+    if meta.is_dir() {
+        // Git reports untracked nested git repos/submodules as directories.
+        let mut hasher = Sha256::new();
+        hasher.update(b"dir\0");
+        hasher.update(rel_path.as_bytes());
+        let digest: [u8; 32] = hasher.finalize().into();
+        return Ok((Some(0), Some(digest)));
+    }
+    let mut file = std::fs::File::open(&full)
+        .map_err(|e| format!("failed to open '{rel_path}' for read_only snapshot: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read '{rel_path}' for read_only snapshot: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok((Some(meta.len()), Some(digest)))
+}
+
+/// Capture `git status --porcelain -uall -z` plus `(size, sha256)` for every
+/// tracked modified and untracked file (excluding `.ralph/` and `.worktrees/`).
+/// Fails closed with `Err(...)` if not a git repo, if git fails, or if any
+/// dirty/untracked file cannot be inspected/hashed.
+pub(crate) fn snapshot_read_only_state(repo_root: &Path) -> Result<ReadOnlySnapshot, String> {
     if !is_git_repo(repo_root) {
-        return None;
+        return Err("read_only guard requires a git repository to snapshot".to_string());
     }
     let output = Command::new("git")
-        .args(["status", "--porcelain", "-uall"])
+        .args(["status", "--porcelain", "-uall", "-z"])
         .current_dir(repo_root)
         .output()
-        .ok()?;
+        .map_err(|e| format!("failed to run git status for read_only snapshot: {e}"))?;
     if !output.status.success() {
-        return None;
+        return Err(format!(
+            "git status failed for read_only snapshot: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let entries = text
-        .lines()
-        .filter(|line| line.len() >= 4)
-        .filter(|line| !is_ralph_runtime_path(porcelain_entry_path(line)))
-        .map(str::to_string)
-        .collect();
-    Some(entries)
+
+    let mut entries = BTreeMap::new();
+    let mut parts = output.stdout.split(|b| *b == 0);
+    while let Some(raw_entry) = parts.next() {
+        if raw_entry.is_empty() {
+            continue;
+        }
+        let entry = String::from_utf8_lossy(raw_entry);
+        if entry.len() < 4 {
+            continue;
+        }
+        let status = entry[..2].to_string();
+        let path = entry[3..].to_string();
+        // With `-z`, rename/copy records carry an extra NUL-terminated orig path.
+        if status.starts_with('R') || status.starts_with('C') {
+            let _orig = parts.next();
+        }
+        if is_ralph_runtime_path(&path) {
+            continue;
+        }
+        let (size, sha256) = hash_path_state(repo_root, &path)?;
+        entries.insert(path, ReadOnlyFileState { status, size, sha256 });
+    }
+    Ok(ReadOnlySnapshot { entries })
 }
 
 /// Capture untracked relative file paths (excluding `.ralph/` and `.worktrees/`).
 pub(crate) fn snapshot_untracked_files(repo_root: &Path) -> BTreeSet<String> {
-    let Some(entries) = snapshot_git_status_excluding_ralph(repo_root) else {
+    let Ok(snapshot) = snapshot_read_only_state(repo_root) else {
         return BTreeSet::new();
     };
-    entries
+    snapshot
+        .entries
         .into_iter()
-        .filter_map(|line| line.strip_prefix("?? ").map(|p| p.trim().to_string()))
+        .filter_map(|(path, state)| (state.status == "??").then_some(path))
         .collect()
 }
 
-/// Compare post-worker git status against pre-worker snapshot and return newly
-/// mutated/created entries (empty when clean).
+/// Compare post-worker content-hashed state against pre-worker snapshot and
+/// return all added, removed, status-changed, or content-mutated entries.
+/// Fails closed (returns a synthetic error entry) if the post-run snapshot
+/// cannot be taken.
 pub(crate) fn detect_read_only_mutations(
-    before: &BTreeSet<String>,
+    before: &ReadOnlySnapshot,
     repo_root: &Path,
 ) -> Vec<String> {
-    let Some(after) = snapshot_git_status_excluding_ralph(repo_root) else {
-        return Vec::new();
+    let after = match snapshot_read_only_state(repo_root) {
+        Ok(snapshot) => snapshot,
+        Err(err) => return vec![format!("<read_only snapshot failed: {err}>")],
     };
-    after.difference(before).cloned().collect()
+
+    let mut mutations = Vec::new();
+    for (path, after_state) in &after.entries {
+        match before.entries.get(path) {
+            None => mutations.push(format!("{} {}", after_state.status, path)),
+            Some(before_state) if before_state != after_state => {
+                mutations.push(format!("{} {} (content changed)", after_state.status, path));
+            }
+            Some(_) => {}
+        }
+    }
+    for (path, before_state) in &before.entries {
+        if !after.entries.contains_key(path) {
+            mutations.push(format!("{} {} (removed/reverted)", before_state.status, path));
+        }
+    }
+    mutations
 }
 
 /// Create an ephemeral git worktree for one parallel worker at
@@ -563,17 +678,34 @@ pub(crate) fn cleanup_wave_worktree(repo_root: &Path, info: &WaveWorktreeInfo) {
 
 /// Run a `first_verified` deterministic gate argv directly (zero shell
 /// interpolation) inside `cwd` with process-group timeout enforcement.
+///
+/// Automatically appends `--exit-code` to `ralph factory verify` invocations
+/// that omit it so event-emitting `verify.blocked` (exit 0) can never be
+/// mistaken for verification success.
 pub(crate) async fn run_first_verified_gate(
     gate_argv: &[String],
     cwd: &Path,
     timeout: Duration,
 ) -> std::result::Result<bool, String> {
-    let Some((exe, args)) = gate_argv.split_first() else {
+    let Some((exe, rest)) = gate_argv.split_first() else {
         return Err("first_verified gate argv is empty".to_string());
     };
+    let mut args: Vec<String> = rest.to_vec();
+    let exe_name = Path::new(exe)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(exe.as_str());
+    if exe_name == "ralph"
+        && args.len() >= 2
+        && args[0] == "factory"
+        && args[1] == "verify"
+        && !args.iter().any(|a| a == "--exit-code")
+    {
+        args.push("--exit-code".to_string());
+    }
 
     let mut cmd = tokio::process::Command::new(exe);
-    cmd.args(args)
+    cmd.args(&args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

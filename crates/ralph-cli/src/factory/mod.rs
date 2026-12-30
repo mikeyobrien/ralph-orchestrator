@@ -60,6 +60,10 @@ pub(crate) struct VerifyArgs {
     /// On green checks, emit 2 parallel aspect wave events (`contract-edge` and `security-compass`).
     #[arg(long)]
     pub(crate) fanout_aspects: bool,
+
+    /// Side-effect-free check mode: skip event emission and exit non-zero unless checks are green.
+    #[arg(long)]
+    pub(crate) exit_code: bool,
 }
 
 /// Shared `--invariants` flag for `verify` and `gate`.
@@ -131,6 +135,16 @@ pub(crate) fn execute(args: FactoryArgs, color_mode: ColorMode) -> Result<()> {
             );
             let json = serde_json::to_string(&result.report)?;
             println!("{json}");
+            if flags.exit_code {
+                if result.event_topic != "checks.green" {
+                    anyhow::bail!(
+                        "verify failed ({}: {})",
+                        result.event_topic,
+                        result.report.status
+                    );
+                }
+                return Ok(());
+            }
             if flags.fanout_aspects && result.event_topic == "checks.green" {
                 let payloads =
                     verdict::build_aspect_wave_payloads(&result.report, flags.invariants);
