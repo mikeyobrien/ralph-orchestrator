@@ -422,3 +422,111 @@ core:
         assert!(loaded.event_loop.stall_detection.enabled);
     }
 }
+
+#[test]
+fn fanout_aspects_builds_two_specialized_wave_payloads() {
+    let report = super::checks::FactoryReport {
+        mode: "codebase",
+        status: "PASS",
+        compass_present: None,
+        stack: Some("node"),
+        commands: None,
+        passed_tests: Some(12),
+        invariants_passed: Some(1),
+        tools: None,
+        workspace: None,
+        note: None,
+        failures: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    let with_inv = super::verdict::build_aspect_wave_payloads(&report, true);
+    assert_eq!(with_inv.len(), 2);
+    let p0: serde_json::Value = serde_json::from_str(&with_inv[0].1).unwrap();
+    let p1: serde_json::Value = serde_json::from_str(&with_inv[1].1).unwrap();
+    assert_eq!(p0["aspect"], "contract-edge");
+    assert_eq!(p1["aspect"], "security-compass");
+    assert!(p1["focus"].as_str().unwrap().contains("invariants.sha256"));
+    assert_eq!(p0["verify_report"]["passed_tests"], 12);
+
+    let without_inv = super::verdict::build_aspect_wave_payloads(&report, false);
+    let p1_plain: serde_json::Value = serde_json::from_str(&without_inv[1].1).unwrap();
+    assert!(
+        !p1_plain["focus"]
+            .as_str()
+            .unwrap()
+            .contains("invariants.sha256")
+    );
+}
+
+#[test]
+fn verdict_evaluator_is_fail_closed_dedupes_and_orders_completion() {
+    use super::verdict::{TriggerEvent, evaluate_verdict};
+
+    // Empty triggers fail closed.
+    let empty = evaluate_verdict(&[]);
+    assert_eq!(empty.status, "REJECTED");
+    assert_eq!(empty.events[0].0, "verify.rejected");
+
+    // Any aspect.rejected beats aspect.passed and deduplicates duplicate findings.
+    let rejected = evaluate_verdict(&[
+        TriggerEvent {
+            topic: "aspect.passed".into(),
+            payload: "Compass: pass".into(),
+        },
+        TriggerEvent {
+            topic: "aspect.rejected".into(),
+            payload: "src/a.js:12  missing check".into(),
+        },
+        TriggerEvent {
+            topic: "aspect.rejected".into(),
+            payload: "src/a.js:12 missing check".into(),
+        },
+    ]);
+    assert_eq!(rejected.status, "REJECTED");
+    assert_eq!(rejected.events.len(), 1);
+    assert_eq!(rejected.events[0].0, "verify.rejected");
+    assert_eq!(rejected.events[0].1, "src/a.js:12  missing check");
+
+    // Synthetic wave worker failure embedded in aspect.passed fails closed.
+    let synth_fail = evaluate_verdict(&[TriggerEvent {
+        topic: "aspect.passed".into(),
+        payload: "## Worker 1 (FAILED)\n\nError: read_only wave worker 1 mutated files: src/x.js"
+            .into(),
+    }]);
+    assert_eq!(synth_fail.status, "REJECTED");
+    assert_eq!(synth_fail.events[0].0, "verify.rejected");
+
+    // aspect.slice_passed advances to next slice when no rejections arrived.
+    let slice = evaluate_verdict(&[
+        TriggerEvent {
+            topic: "aspect.passed".into(),
+            payload: "Compass: pass".into(),
+        },
+        TriggerEvent {
+            topic: "aspect.slice_passed".into(),
+            payload: "slice 1 green; slice 2 pending".into(),
+        },
+    ]);
+    assert_eq!(slice.status, "SLICE_PASSED");
+    assert_eq!(slice.events.len(), 1);
+    assert_eq!(slice.events[0].0, "slice.passed");
+
+    // All aspects passed emits review.passed THEN LOOP_COMPLETE in exact order.
+    let passed = evaluate_verdict(&[
+        TriggerEvent {
+            topic: "aspect.passed".into(),
+            payload: "contract-edge ok; Invariants: deferred-to-security-compass".into(),
+        },
+        TriggerEvent {
+            topic: "aspect.passed".into(),
+            payload: "Compass: pass (LOC 190/250); Invariants: sha256 match RED_VERIFIED".into(),
+        },
+    ]);
+    assert_eq!(passed.status, "PASSED");
+    assert_eq!(passed.events.len(), 2);
+    assert_eq!(passed.events[0].0, "review.passed");
+    assert_eq!(passed.events[1].0, "LOOP_COMPLETE");
+    assert!(passed.events[0].1.contains("Compass: pass"));
+    assert!(passed.events[0].1.contains("RED_VERIFIED"));
+}

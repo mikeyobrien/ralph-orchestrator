@@ -10,10 +10,13 @@ mod init;
 mod invariants;
 #[cfg(test)]
 mod tests;
+mod verdict;
 
 use crate::ColorMode;
 use crate::EmitArgs;
+use crate::WaveEventMeta;
 use crate::emit_command_with_root;
+use crate::emit_event_with_wave;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::{Path, PathBuf};
@@ -32,16 +35,31 @@ pub(crate) enum FactoryCommand {
     Probe,
 
     /// Run deterministic pre-review verification (tests, hygiene, security, optional invariants).
-    Verify(InvariantsFlagArgs),
+    Verify(VerifyArgs),
 
     /// Run final LOOP_COMPLETE gate (shares verification core with `verify`; promotes invariant lock).
     Gate(InvariantsFlagArgs),
+
+    /// Deterministic zero-token aggregator for parallel aspect verifier results.
+    Verdict,
 
     /// Manage pre-build black-box invariant verifier gates.
     Invariants(InvariantsArgs),
 
     /// Scaffold a concise COMPASS.md (<=30 lines) and clean ralph.yml.
     Init(FactoryInitArgs),
+}
+
+/// Flags for `ralph factory verify`.
+#[derive(Args, Debug, Default)]
+pub(crate) struct VerifyArgs {
+    /// Enforce SHA-256-locked `.ralph-invariants/*.mjs` integrity, execution, and promotion state.
+    #[arg(long)]
+    pub(crate) invariants: bool,
+
+    /// On green checks, emit 2 parallel aspect wave events (`contract-edge` and `security-compass`).
+    #[arg(long)]
+    pub(crate) fanout_aspects: bool,
 }
 
 /// Shared `--invariants` flag for `verify` and `gate`.
@@ -113,7 +131,40 @@ pub(crate) fn execute(args: FactoryArgs, color_mode: ColorMode) -> Result<()> {
             );
             let json = serde_json::to_string(&result.report)?;
             println!("{json}");
-            emit_event(color_mode, &cwd, result.event_topic, &json)?;
+            if flags.fanout_aspects && result.event_topic == "checks.green" {
+                let payloads =
+                    verdict::build_aspect_wave_payloads(&result.report, flags.invariants);
+                let wave_total = payloads.len() as u32;
+                let wave_id = format!(
+                    "w-verify-{}-{}",
+                    chrono::Utc::now().timestamp_millis(),
+                    std::process::id()
+                );
+                for (idx, (_aspect, payload)) in payloads.into_iter().enumerate() {
+                    let meta = WaveEventMeta {
+                        wave_id: wave_id.clone(),
+                        wave_index: idx as u32,
+                        wave_total,
+                    };
+                    emit_wave_event(color_mode, &cwd, result.event_topic, &payload, &meta)?;
+                }
+            } else {
+                emit_event(color_mode, &cwd, result.event_topic, &json)?;
+            }
+            Ok(())
+        }
+        FactoryCommand::Verdict => {
+            let triggers = verdict::load_triggers_from_env();
+            let decision = verdict::evaluate_verdict(&triggers);
+            let summary = serde_json::json!({
+                "status": decision.status,
+                "triggers": triggers.len(),
+                "emitted": decision.events.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            });
+            println!("{summary}");
+            for (topic, payload) in decision.events {
+                emit_event(color_mode, &cwd, topic, &payload)?;
+            }
             Ok(())
         }
         FactoryCommand::Gate(flags) => {
@@ -190,4 +241,32 @@ fn emit_event(color_mode: ColorMode, root: &Path, topic: &str, payload: &str) ->
         file: PathBuf::from(".ralph/events.jsonl"),
     };
     emit_command_with_root(color_mode, args, Some(&root_buf), events_override)
+}
+
+fn emit_wave_event(
+    color_mode: ColorMode,
+    root: &Path,
+    topic: &str,
+    payload: &str,
+    wave_meta: &WaveEventMeta,
+) -> Result<()> {
+    let events_override = std::env::var("RALPH_EVENTS_FILE")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let root_buf = root.to_path_buf();
+    let args = EmitArgs {
+        topic: topic.to_string(),
+        payload: payload.to_string(),
+        json: false,
+        ts: None,
+        file: PathBuf::from(".ralph/events.jsonl"),
+    };
+    emit_event_with_wave(
+        color_mode,
+        args,
+        Some(&root_buf),
+        events_override,
+        Some(wave_meta),
+    )
 }

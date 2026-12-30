@@ -4321,10 +4321,13 @@ async fn handle_parallel_hat_batch(
     let _ = fs::create_dir_all(&wave_dir);
     let batch_id = format!("ph-{iteration}");
     let workspace_root = config.core.workspace_root.clone();
-    let all_read_only = batch
+    let has_read_only = batch
         .iter()
-        .all(|d| d.hat_config.effective_isolation() == IsolationMode::ReadOnly);
-    let pre_status = if all_read_only {
+        .any(|d| d.hat_config.effective_isolation() == IsolationMode::ReadOnly);
+    let has_sibling_writer = batch
+        .iter()
+        .any(|d| d.hat_config.effective_isolation() != IsolationMode::ReadOnly);
+    let pre_status = if has_read_only {
         crate::swarm_runner::snapshot_git_status_excluding_ralph(&workspace_root)
     } else {
         None
@@ -4640,6 +4643,54 @@ async fn handle_parallel_hat_batch(
         }
     }
 
+    // Check `read_only` mutation invariants BEFORE merging any sibling `worktree`
+    // branches into `workspace_root`. When a `read_only` hat runs concurrently
+    // with a sibling writer (e.g. `build_planner || invariant_author`), ignore
+    // `.ralph-invariants/` mutations authored by that sibling writer while still
+    // catching any writes outside `.ralph-invariants/` (e.g. `src/foo.js`).
+    if let Some(before) = pre_status {
+        let raw_mutations =
+            crate::swarm_runner::detect_read_only_mutations(&before, &workspace_root);
+        let mutations = crate::swarm_runner::filter_sibling_invariant_mutations(
+            raw_mutations,
+            has_sibling_writer,
+        );
+        if !mutations.is_empty() {
+            if !has_sibling_writer {
+                completed_events.retain(|ev| !ev.topic.ends_with(".passed"));
+            } else {
+                let ro_passed_topics: std::collections::HashSet<String> = hat_by_index
+                    .iter()
+                    .filter(|(_, cfg)| cfg.effective_isolation() == IsolationMode::ReadOnly)
+                    .flat_map(|(id, cfg)| {
+                        std::iter::once(format!("{}.passed", id.as_str())).chain(
+                            cfg.publishes
+                                .iter()
+                                .filter(|t| t.ends_with(".passed"))
+                                .cloned(),
+                        )
+                    })
+                    .collect();
+                completed_events.retain(|ev| !ro_passed_topics.contains(&ev.topic));
+            }
+            for (hat_id, hat_cfg) in &hat_by_index {
+                if hat_cfg.effective_isolation() == IsolationMode::ReadOnly {
+                    completed_events.push(ralph_core::Event {
+                        topic: format!("{}.scope_violation", hat_id.as_str()),
+                        payload: Some(format!(
+                            "read_only parallel batch mutated files: {}",
+                            mutations.join(", ")
+                        )),
+                        ts: chrono::Utc::now().to_rfc3339(),
+                        wave_id: None,
+                        wave_index: None,
+                        wave_total: None,
+                    });
+                }
+            }
+        }
+    }
+
     winning_worktrees.sort_by_key(|(idx, _, _)| *idx);
     for (index, hat_id, wt) in winning_worktrees {
         match crate::swarm_runner::commit_and_merge_wave_worktree(
@@ -4673,26 +4724,6 @@ async fn handle_parallel_hat_batch(
     if let Ok(mut wts) = created_worktrees.lock() {
         for (_, info) in wts.drain() {
             crate::swarm_runner::cleanup_wave_worktree(&workspace_root, &info);
-        }
-    }
-
-    if let Some(before) = pre_status {
-        let mutations = crate::swarm_runner::detect_read_only_mutations(&before, &workspace_root);
-        if !mutations.is_empty() {
-            completed_events.retain(|ev| !ev.topic.ends_with(".passed"));
-            for (hat_id, _) in &hat_by_index {
-                completed_events.push(ralph_core::Event {
-                    topic: format!("{}.scope_violation", hat_id.as_str()),
-                    payload: Some(format!(
-                        "read_only parallel batch mutated files: {}",
-                        mutations.join(", ")
-                    )),
-                    ts: chrono::Utc::now().to_rfc3339(),
-                    wave_id: None,
-                    wave_index: None,
-                    wave_total: None,
-                });
-            }
         }
     }
 
@@ -14695,6 +14726,214 @@ hats:
         assert!(
             merged.contains("invariants.written") && merged.contains("inv-ok"),
             "{merged}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chaos_parallel_read_only_ignores_sibling_invariants_but_catches_src_write() {
+        let yaml_mixed = r#"
+event_loop:
+  starting_event: upgrade.passed
+  swarm:
+    max_parallel_workers: 2
+    allow_parallel_hats: true
+hats:
+  build_planner:
+    name: Build Planner
+    description: Read-only planner
+    triggers: ["upgrade.passed"]
+    publishes: ["plan.build"]
+    isolation: read_only
+    disallowed_tools: [Edit, Write]
+    instructions: "Plan."
+  invariant_author:
+    name: Invariant Author
+    description: Sole writer of .ralph-invariants/
+    triggers: ["upgrade.passed"]
+    publishes: ["invariants.written"]
+    instructions: "Author."
+"#;
+
+        // Case A: sibling invariant_author writes .ralph-invariants/verify_invariants.mjs
+        // while read_only build_planner finishes -> 0 false scope_violation.
+        let tmp_a = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp_a.path());
+        let script_a = write_exec_script(
+            tmp_a.path(),
+            "mixed_ok.sh",
+            r#"if [ "$RALPH_PARALLEL_HAT" = "invariant_author" ]; then
+  mkdir -p .ralph-invariants
+  printf 'export const ok = true;\n' > .ralph-invariants/verify_invariants.mjs
+  printf '{"topic":"invariants.written","payload":"inv-ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+else
+  sleep 0.2
+  printf '{"topic":"plan.build","payload":"plan-ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+fi
+exit 0"#,
+        );
+        let mut config_a = RalphConfig::parse_yaml(yaml_mixed).unwrap();
+        config_a.core.workspace_root = tmp_a.path().to_path_buf();
+        config_a.validate().unwrap();
+        let ctx_a = LoopContext::primary(tmp_a.path().to_path_buf());
+        std::fs::create_dir_all(tmp_a.path().join(".ralph")).unwrap();
+        let mut loop_a = ralph_core::EventLoop::with_context(config_a.clone(), ctx_a.clone());
+        loop_a.initialize("prompt");
+        let batch_a = loop_a.take_parallel_hat_batch().unwrap();
+        let (_tx_a, interrupt_a) = tokio::sync::watch::channel(false);
+        let sem_a = Arc::new(tokio::sync::Semaphore::new(2));
+        let interrupted_a = handle_parallel_hat_batch(
+            batch_a,
+            1,
+            &mut loop_a,
+            &custom_text_backend(&script_a),
+            &config_a,
+            &ctx_a,
+            &sem_a,
+            &interrupt_a,
+            false,
+            false,
+            None,
+            None,
+        )
+        .await;
+        assert!(!interrupted_a);
+        let merged_a = std::fs::read_to_string(resolve_current_events_path(&ctx_a)).unwrap();
+        assert!(
+            !merged_a.contains("scope_violation"),
+            "sibling .ralph-invariants/ write must NOT trigger false scope_violation: {merged_a}"
+        );
+        assert!(merged_a.contains("plan.build") && merged_a.contains("invariants.written"));
+
+        // Case B: sibling writes .ralph-invariants/ AND read_only hat writes src/foo.js
+        // -> build_planner.scope_violation MUST fire citing src/foo.js only.
+        let tmp_b = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp_b.path());
+        let script_b = write_exec_script(
+            tmp_b.path(),
+            "mixed_bad.sh",
+            r#"if [ "$RALPH_PARALLEL_HAT" = "invariant_author" ]; then
+  mkdir -p .ralph-invariants
+  printf 'export const ok = true;\n' > .ralph-invariants/verify_invariants.mjs
+  printf '{"topic":"invariants.written","payload":"inv-ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+else
+  mkdir -p src
+  printf 'export const bad = 1;\n' > src/foo.js
+  printf '{"topic":"plan.build","payload":"plan-bad","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+fi
+exit 0"#,
+        );
+        let mut config_b = RalphConfig::parse_yaml(yaml_mixed).unwrap();
+        config_b.core.workspace_root = tmp_b.path().to_path_buf();
+        config_b.validate().unwrap();
+        let ctx_b = LoopContext::primary(tmp_b.path().to_path_buf());
+        std::fs::create_dir_all(tmp_b.path().join(".ralph")).unwrap();
+        let mut loop_b = ralph_core::EventLoop::with_context(config_b.clone(), ctx_b.clone());
+        loop_b.initialize("prompt");
+        let batch_b = loop_b.take_parallel_hat_batch().unwrap();
+        let (_tx_b, interrupt_b) = tokio::sync::watch::channel(false);
+        let sem_b = Arc::new(tokio::sync::Semaphore::new(2));
+        let interrupted_b = handle_parallel_hat_batch(
+            batch_b,
+            1,
+            &mut loop_b,
+            &custom_text_backend(&script_b),
+            &config_b,
+            &ctx_b,
+            &sem_b,
+            &interrupt_b,
+            false,
+            false,
+            None,
+            None,
+        )
+        .await;
+        assert!(!interrupted_b);
+        let merged_b = std::fs::read_to_string(resolve_current_events_path(&ctx_b)).unwrap();
+        assert!(
+            merged_b.contains("build_planner.scope_violation"),
+            "src/foo.js write must trigger build_planner.scope_violation: {merged_b}"
+        );
+        assert!(
+            merged_b.contains("src/foo.js"),
+            "violation must cite src/foo.js: {merged_b}"
+        );
+        assert!(
+            !merged_b.contains("verify_invariants.mjs"),
+            "sibling .ralph-invariants/ file must not be blamed on build_planner: {merged_b}"
+        );
+        assert!(
+            !merged_b.contains("invariant_author.scope_violation"),
+            "sibling writer must not receive read_only scope_violation: {merged_b}"
+        );
+
+        // Case C: pure read_only batch mutating .ralph-invariants/ MUST still fire scope_violation.
+        let yaml_pure_ro = r#"
+event_loop:
+  starting_event: upgrade.passed
+  swarm:
+    max_parallel_workers: 2
+    allow_parallel_hats: true
+hats:
+  ro_a:
+    name: RO A
+    description: Read-only A
+    triggers: ["upgrade.passed"]
+    publishes: ["a.passed"]
+    isolation: read_only
+    disallowed_tools: [Edit, Write]
+    instructions: "Read."
+  ro_b:
+    name: RO B
+    description: Read-only B
+    triggers: ["upgrade.passed"]
+    publishes: ["b.passed"]
+    isolation: read_only
+    disallowed_tools: [Edit, Write]
+    instructions: "Read."
+"#;
+        let tmp_c = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp_c.path());
+        let script_c = write_exec_script(
+            tmp_c.path(),
+            "pure_ro_bad.sh",
+            r#"if [ "$RALPH_PARALLEL_HAT" = "ro_a" ]; then
+  mkdir -p .ralph-invariants
+  printf '// tamper\n' > .ralph-invariants/verify_invariants.mjs
+  printf '{"topic":"a.passed","payload":"ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+else
+  printf '{"topic":"b.passed","payload":"ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+fi
+exit 0"#,
+        );
+        let mut config_c = RalphConfig::parse_yaml(yaml_pure_ro).unwrap();
+        config_c.core.workspace_root = tmp_c.path().to_path_buf();
+        config_c.validate().unwrap();
+        let ctx_c = LoopContext::primary(tmp_c.path().to_path_buf());
+        std::fs::create_dir_all(tmp_c.path().join(".ralph")).unwrap();
+        let mut loop_c = ralph_core::EventLoop::with_context(config_c.clone(), ctx_c.clone());
+        loop_c.initialize("prompt");
+        let batch_c = loop_c.take_parallel_hat_batch().unwrap();
+        let (_tx_c, interrupt_c) = tokio::sync::watch::channel(false);
+        let sem_c = Arc::new(tokio::sync::Semaphore::new(2));
+        handle_parallel_hat_batch(
+            batch_c,
+            1,
+            &mut loop_c,
+            &custom_text_backend(&script_c),
+            &config_c,
+            &ctx_c,
+            &sem_c,
+            &interrupt_c,
+            false,
+            false,
+            None,
+            None,
+        )
+        .await;
+        let merged_c = std::fs::read_to_string(resolve_current_events_path(&ctx_c)).unwrap();
+        assert!(
+            merged_c.contains("ro_a.scope_violation") && merged_c.contains("verify_invariants.mjs"),
+            "pure read_only batch mutating .ralph-invariants/ must still fire scope_violation: {merged_c}"
         );
     }
 }

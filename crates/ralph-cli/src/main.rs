@@ -2389,17 +2389,34 @@ fn emit_command(color_mode: ColorMode, args: EmitArgs) -> Result<()> {
     emit_command_with_root(color_mode, args, None, events_override)
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct WaveEventMeta {
+    pub(crate) wave_id: String,
+    pub(crate) wave_index: u32,
+    pub(crate) wave_total: u32,
+}
+
 pub(crate) fn emit_command_with_root(
     color_mode: ColorMode,
     args: EmitArgs,
     root: Option<&PathBuf>,
     events_override: Option<PathBuf>,
 ) -> Result<()> {
+    emit_event_with_wave(color_mode, args, root, events_override, None)
+}
+
+pub(crate) fn emit_event_with_wave(
+    color_mode: ColorMode,
+    args: EmitArgs,
+    root: Option<&PathBuf>,
+    events_override: Option<PathBuf>,
+    wave_meta: Option<&WaveEventMeta>,
+) -> Result<()> {
     let use_colors = color_mode.should_use_colors();
     let workspace_root = resolve_workspace_root(root);
     let current_events_marker = workspace_root.join(".ralph/current-events");
 
-    if std::env::var("RALPH_WAVE_ID").is_err() {
+    if wave_meta.is_none() && std::env::var("RALPH_WAVE_ID").is_err() {
         let urgent_steer_store = UrgentSteerStore::new(urgent_steer_path_from_workspace(root));
         if let Some(record) = urgent_steer_store
             .take()
@@ -2439,8 +2456,13 @@ pub(crate) fn emit_command_with_root(
         "ts": ts
     });
 
-    // Auto-tag with wave metadata from env vars (set by loop runner on wave workers)
-    if let (Ok(wave_id), Ok(wave_index_str)) = (
+    // Explicit wave metadata (e.g. `ralph factory verify --fanout-aspects`) takes
+    // precedence; otherwise auto-tag from loop-runner worker env vars.
+    if let Some(meta) = wave_meta {
+        record["wave_id"] = serde_json::Value::String(meta.wave_id.clone());
+        record["wave_index"] = serde_json::Value::Number(meta.wave_index.into());
+        record["wave_total"] = serde_json::Value::Number(meta.wave_total.into());
+    } else if let (Ok(wave_id), Ok(wave_index_str)) = (
         std::env::var("RALPH_WAVE_ID"),
         std::env::var("RALPH_WAVE_INDEX"),
     ) && let Ok(wave_index) = wave_index_str.parse::<u32>()

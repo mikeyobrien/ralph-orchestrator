@@ -110,7 +110,7 @@ hats:
   builder:
     name: Builder
     description: Implements PROMPT.md after invariants lock without touching locked invariants.
-    triggers: [plan.build, invariants.locked, slice.passed, verify.blocked, verify.rejected, builder.timeout, builder.scope_violation, verify_gate.timeout, verify_gate.failed, verify_gate.exhausted, verify_gate.scope_violation, verifier.timeout, verifier.exhausted, verifier.scope_violation, verdict.timeout, verdict.exhausted, verdict.scope_violation]
+    triggers: [plan.build, invariants.locked, slice.passed, verify.blocked, verify.rejected, builder.timeout, builder.scope_violation, verify_gate.timeout, verify_gate.failed, verify_gate.exhausted, verify_gate.scope_violation, verifier.timeout, verifier.exhausted, verifier.scope_violation, verdict.timeout, verdict.failed, verdict.exhausted, verdict.scope_violation]
     requires_seen: [invariants.locked]
     publishes: [verify.ready, invariants.dispute, loop.cancel]
     default_publishes: verify.ready
@@ -131,7 +131,7 @@ hats:
     publishes: [checks.green, verify.blocked, verify.rejected]
     max_activations: 14
     timeout: 180
-    run: ["ralph", "factory", "verify", "--invariants"]
+    run: ["ralph", "factory", "verify", "--invariants", "--fanout-aspects"]
   verifier:
     name: Parallel Aspect Verifier
     description: Fresh-context read-only aspect verifier running targeted probes under veto_on_fail.
@@ -148,27 +148,19 @@ hats:
     scratchpad: { enabled: false }
     instructions: |
       Read-only — do NOT edit files or re-run full suites already passed by `verify_gate`.
-      Inspect `git diff` + untracked files against `PROMPT.md`; run 1-2 fast (<30s) live edge/security/persistence probes.
-      Audit `COMPASS.md` (if present) numeric/LOC caps (`wc -l`) and forbidden flags/exports/subsystems, plus `.ralph/invariant-red-proof.json`, SHA-256 lock, and `.ralph/invariant-promotion.json`.
-      Include `Compass: <pass|reject summary>` (else `Compass: n/a`) and `Invariants: <sha256/probe summary>` in your emit payload.
-      Emit `aspect.rejected`, `aspect.slice_passed`, or `aspect.passed`.
+      Follow the `"aspect"` and `"focus"` assigned in your wave task payload (`contract-edge` or `security-compass`).
+      Audit only your assigned scope, run 1-2 fast (<30s) read-only probes if in scope, and clean up temp files/processes.
+      Emit `aspect.rejected` (`<command, file:line, repro>`), `aspect.slice_passed`, or `aspect.passed` (preserving `Compass:` / `Invariants:` summaries).
   verdict:
     name: Verifier Aggregator
-    description: Cross-inhibition aggregator cancelling sibling verifiers on the first reproducible defect.
+    description: Zero-token deterministic veto_on_fail aggregator for parallel verifier aspects.
     triggers: [aspect.passed, aspect.slice_passed, aspect.rejected]
     publishes: [review.passed, slice.passed, verify.rejected, LOOP_COMPLETE]
     default_publishes: verify.rejected
-    max_activations: 4
-    timeout: 120
-    isolation: read_only
-    disallowed_tools: [Edit, Write]
+    max_activations: 6
+    timeout: 30
     aggregate:
       mode: veto_on_fail
       cancel_remaining: true
       timeout: 300
-    scratchpad: { enabled: false }
-    instructions: |
-      Read-only verdict synthesizer — do NOT edit files or re-run tests.
-      If ANY `aspect.rejected` or worker failure/scope_violation arrived, emit `ralph emit "verify.rejected" "<deduped command, file:line, repro>"`.
-      Else if `aspect.slice_passed` arrived, emit `ralph emit "slice.passed" "<verified slice + remaining>"`.
-      Else emit in exact order: `ralph emit "review.passed" "<summary>"` then `ralph emit "LOOP_COMPLETE" "<summary>"`.
+    run: ["ralph", "factory", "verdict"]

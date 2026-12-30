@@ -292,6 +292,39 @@ pub(crate) fn is_git_repo(repo_root: &Path) -> bool {
     repo_root.join(".git").exists()
 }
 
+fn is_ralph_runtime_path(path: &str) -> bool {
+    path.starts_with(".ralph/")
+        || path == ".ralph"
+        || path.starts_with(".worktrees/")
+        || path == ".worktrees"
+}
+
+fn porcelain_entry_path(entry: &str) -> &str {
+    let raw = entry.get(3..).unwrap_or(entry).trim();
+    raw.split(" -> ").last().unwrap_or(raw).trim_matches('"')
+}
+
+/// Returns true when a git-status relative path lies inside `.ralph-invariants/`.
+pub(crate) fn is_invariant_dir_path(path: &str) -> bool {
+    path.starts_with(".ralph-invariants/") || path == ".ralph-invariants"
+}
+
+/// Exclude `.ralph-invariants/` mutations when a `read_only` hat runs
+/// concurrently alongside a sibling writer hat (e.g. `build_planner ||
+/// invariant_author`). Pure `read_only` batches/waves keep strict enforcement.
+pub(crate) fn filter_sibling_invariant_mutations(
+    mutations: Vec<String>,
+    allow_sibling_invariants: bool,
+) -> Vec<String> {
+    if !allow_sibling_invariants {
+        return mutations;
+    }
+    mutations
+        .into_iter()
+        .filter(|entry| !is_invariant_dir_path(porcelain_entry_path(entry)))
+        .collect()
+}
+
 /// Capture `git status --porcelain -uall` entries excluding Ralph's runtime
 /// directories (`.ralph/` and `.worktrees/`). Returns `None` if not a git repo
 /// or if git fails.
@@ -311,14 +344,7 @@ pub(crate) fn snapshot_git_status_excluding_ralph(repo_root: &Path) -> Option<BT
     let entries = text
         .lines()
         .filter(|line| line.len() >= 4)
-        .filter(|line| {
-            let path = line[3..].trim();
-            let path = path.split(" -> ").last().unwrap_or(path);
-            !path.starts_with(".ralph/")
-                && path != ".ralph"
-                && !path.starts_with(".worktrees/")
-                && path != ".worktrees"
-        })
+        .filter(|line| !is_ralph_runtime_path(porcelain_entry_path(line)))
         .map(str::to_string)
         .collect();
     Some(entries)
