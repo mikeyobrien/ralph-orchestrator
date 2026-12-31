@@ -172,16 +172,13 @@ pub(crate) async fn run_loop_impl(
     // Per spec: Claude backend requires PTY mode to avoid hangs
     // TUI mode is observation-only - uses streaming mode, not interactive
     let interactive_requested = config.cli.default_mode == "interactive" && !enable_tui;
-    let user_interactive = if interactive_requested {
-        if stdout().is_terminal() {
+    let user_interactive = interactive_requested
+        && if stdout().is_terminal() {
             true
         } else {
             warn!("Interactive mode requested but stdout is not a TTY, falling back to autonomous");
             false
-        }
-    } else {
-        false
-    };
+        };
     // PTY is required for TUI/RPC observation and true interactive sessions.
     // Headless `ralph run --no-tui` should use CliExecutor so backends get their
     // non-interactive prompt forms (for example `claude -p` or `codex exec`).
