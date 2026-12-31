@@ -60,6 +60,20 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  # Verify the workspace compiles on macOS (catches Unix API cfg drift like waitid)
+  check-macos:
+    name: Check macOS
+    runs-on: macos-15
+    needs: check-embedded-files
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Check workspace compiles on macOS
+        run: cargo check --workspace --all-targets
+
   # Clippy and Format checks also run in lint.yml on fork PRs
   # (pull_request_target, no secrets needed for fmt-only)
 

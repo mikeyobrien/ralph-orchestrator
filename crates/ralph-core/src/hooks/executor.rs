@@ -494,24 +494,20 @@ fn terminate_for_timeout(
     // group signal fails.
     #[cfg(unix)]
     if own_process_group && let Ok(pid_raw) = i32::try_from(child.id()) {
+        use crate::unix_process::{ChildWaitState, poll_child_exited_nowait};
         use nix::sys::signal::{Signal, kill};
-        use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
         use nix::unistd::Pid;
 
-        let pid = Pid::from_raw(pid_raw);
         let pgid = Pid::from_raw(-pid_raw);
         let _ = kill(pgid, Signal::SIGTERM);
 
         let grace_started = Instant::now();
         let mut leader_gone = false;
         while grace_started.elapsed() < TERMINATION_GRACE_TIMEOUT {
-            match waitid(
-                Id::Pid(pid),
-                WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
-            ) {
-                Ok(WaitStatus::StillAlive) => thread::sleep(WAIT_POLL_INTERVAL),
-                Ok(_) => break,
-                Err(_) => {
+            match poll_child_exited_nowait(pid_raw) {
+                ChildWaitState::StillAlive => thread::sleep(WAIT_POLL_INTERVAL),
+                ChildWaitState::Exited => break,
+                ChildWaitState::Gone => {
                     leader_gone = true;
                     break;
                 }

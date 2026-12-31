@@ -453,7 +453,7 @@ fn render_factory_defaults_yaml(cfg: &FactorySugarConfig) -> String {
     instructions: |
       Read-only — do NOT edit files or re-run full suites already passed by `verify_gate`.
       Start by running `ralph swarm read` to inspect sibling notes without duplicating probes.
-      Follow your assigned `\"aspect\"` and `\"focus\"` (`contract-edge` or `security-compass`). Post discoveries, dead ends, or vetoes with `ralph swarm post --kind <finding|dead_end|veto> --scope <path> --summary \"<concise note>\"`.
+      Follow your assigned `\"aspect\"` and `\"focus\"` (`contract-edge` or `security-compass`). Post discoveries, dead ends, or vetoes with `ralph swarm post --kind <finding|dead-end|veto> --scope <path> --summary \"<concise note>\"`.
       Run 1-2 fast (<30s) read-only probes in scope and clean up temp files/processes.
       Emit `aspect.rejected` (`<command, file:line, repro>`), `aspect.slice_passed`, or `aspect.passed`{inv_note}.
   verdict:

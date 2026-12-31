@@ -1,6 +1,6 @@
 {
   "name": "ralph-orchestrator",
-  "version": "2.14.0",
+  "version": "2.14.1",
   "private": true,
   "description": "AI agent orchestrator with web dashboard",
   "workspaces": [

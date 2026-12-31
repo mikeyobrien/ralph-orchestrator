@@ -1105,7 +1105,7 @@ impl PtyExecutor {
         let pgid = Pid::from_raw(-pid.as_raw());
 
         if graceful {
-            use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+            use ralph_core::{ChildWaitState, poll_child_exited_nowait};
 
             debug!(pid = %pid, "Sending SIGTERM to process group");
             let _ = kill(pgid, Signal::SIGTERM);
@@ -1119,18 +1119,15 @@ impl PtyExecutor {
             let mut leader_exited = false;
 
             while start.elapsed() < grace_period {
-                match waitid(
-                    Id::Pid(pid),
-                    WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
-                ) {
-                    Ok(WaitStatus::StillAlive) => {
+                match poll_child_exited_nowait(pid.as_raw()) {
+                    ChildWaitState::StillAlive => {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
-                    Ok(_) => {
+                    ChildWaitState::Exited => {
                         leader_exited = true;
                         break;
                     }
-                    Err(_) => {
+                    ChildWaitState::Gone => {
                         leader_gone = true;
                         break;
                     }

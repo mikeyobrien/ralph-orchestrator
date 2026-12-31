@@ -555,7 +555,7 @@ impl CliExecutor {
 
         #[cfg(unix)]
         if let Some(pid_u32) = child.id() {
-            use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+            use ralph_core::{ChildWaitState, poll_child_exited_nowait};
 
             #[allow(clippy::cast_possible_wrap)]
             let pid = Pid::from_raw(pid_u32 as i32);
@@ -567,18 +567,15 @@ impl CliExecutor {
             let mut leader_gone = false;
             let mut leader_exited = false;
             while start.elapsed() < TERMINATION_GRACE_TIMEOUT {
-                match waitid(
-                    Id::Pid(pid),
-                    WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
-                ) {
-                    Ok(WaitStatus::StillAlive) => {
+                match poll_child_exited_nowait(pid.as_raw()) {
+                    ChildWaitState::StillAlive => {
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
-                    Ok(_) => {
+                    ChildWaitState::Exited => {
                         leader_exited = true;
                         break;
                     }
-                    Err(_) => {
+                    ChildWaitState::Gone => {
                         leader_gone = true;
                         break;
                     }

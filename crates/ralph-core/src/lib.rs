@@ -57,6 +57,8 @@ pub mod task_definition;
 pub mod task_store;
 pub mod testing;
 mod text;
+#[cfg(unix)]
+pub mod unix_process;
 mod urgent_steer;
 pub mod utils;
 pub mod wave_detection;
@@ -153,6 +155,8 @@ pub use task_definition::{
 };
 pub use task_store::TaskStore;
 pub use text::{floor_char_boundary, sanitize_for_process, truncate_with_ellipsis};
+#[cfg(unix)]
+pub use unix_process::{ChildWaitState, poll_child_exited_nowait};
 pub use urgent_steer::{UrgentSteerRecord, UrgentSteerStore};
 pub use wave_detection::{
     DetectedWave, detect_wave_events, effective_worker_limit, resolve_aggregate_config,
