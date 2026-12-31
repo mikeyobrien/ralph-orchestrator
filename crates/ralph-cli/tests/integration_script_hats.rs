@@ -634,3 +634,49 @@ hats:
     assert!(!ws.exists("leaked.txt"));
     assert!(ws.read("violation.txt").contains("other.topic"));
 }
+
+#[test]
+fn script_hat_output_above_8kib_is_not_truncated_with_default_config() {
+    let ws = Workspace::new(
+        r#"event_loop:
+  starting_event: "work.start"
+  completion_promise: "LOOP_COMPLETE"
+hats:
+  noisy:
+    name: "Noisy"
+    description: "Emits 20 KiB on stdout and stderr with default config (hooks.enabled: false)"
+    triggers: ["work.start"]
+    publishes: ["LOOP_COMPLETE"]
+    run: ["./noisy.sh"]
+"#,
+    );
+    ws.script(
+        "noisy.sh",
+        r#"echo "STDOUT_START"
+head -c 20480 /dev/zero | tr '\0' 'a' | fold -w 64
+echo "STDOUT_END"
+echo "STDERR_START" >&2
+head -c 20480 /dev/zero | tr '\0' 'b' | fold -w 64 >&2
+echo "STDERR_END" >&2
+"$RALPH_BIN" emit LOOP_COMPLETE done"#,
+    );
+
+    let output = ws.run();
+
+    assert!(output.status.success(), "{}", describe(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("STDOUT_START"), "missing STDOUT_START");
+    assert!(
+        stdout.contains("STDOUT_END"),
+        "stdout was truncated before 20 KiB completed"
+    );
+    assert!(stdout.contains("STDERR_START"), "missing STDERR_START");
+    assert!(
+        stdout.contains("STDERR_END"),
+        "stderr was truncated before 20 KiB completed"
+    );
+    assert!(
+        !stdout.contains("[stderr truncated at max_output_bytes]"),
+        "stderr should not be truncated at hooks.defaults.max_output_bytes (8192)"
+    );
+}

@@ -83,7 +83,10 @@ impl Hat {
     }
 
     /// Creates the default hat for single-hat mode.
-    #[deprecated(note = "Use default_planner() and default_builder() instead")]
+    #[deprecated(
+        since = "2.0.0",
+        note = "Use default_planner() and default_builder() instead"
+    )]
     pub fn default_single() -> Self {
         Self {
             id: HatId::new("default"),

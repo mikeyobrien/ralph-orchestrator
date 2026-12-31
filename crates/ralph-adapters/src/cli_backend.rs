@@ -26,6 +26,8 @@ pub enum OutputFormat {
     OmpStreamJson,
     /// Newline-delimited JSON stream (Antigravity agy with --output-format stream-json)
     AgyStreamJson,
+    /// Newline-delimited JSON stream (OpenCode with --format json)
+    OpenCodeStreamJson,
     /// Agent Client Protocol over stdio (Kiro v2)
     Acp,
 }
@@ -569,15 +571,16 @@ impl CliBackend {
 
     /// Creates the OpenCode backend for autonomous mode.
     ///
-    /// Uses OpenCode CLI with `run` subcommand. The prompt is passed as a
-    /// positional argument after the subcommand:
+    /// Uses OpenCode CLI with `run --format json` so token usage, cache tokens,
+    /// turn counts, and cost are emitted as NDJSON `step_finish` events:
     /// ```bash
-    /// opencode run "prompt text here"
+    /// opencode run --format json "prompt text here"
     /// ```
-    ///
-    /// Output is plain text (no JSON streaming available).
     pub fn opencode() -> Self {
-        Self::named("opencode", &["run"], None)
+        Self {
+            output_format: OutputFormat::OpenCodeStreamJson,
+            ..Self::named("opencode", &["run", "--format", "json"], None)
+        }
     }
 
     /// Creates the OpenCode TUI backend for interactive mode.
@@ -849,7 +852,27 @@ impl CliBackend {
                 .into_iter()
                 .filter(|a| a != "--print" && a != "--ephemeral")
                 .collect(),
-            _ => args, // gemini, opencode unchanged
+            "opencode" => {
+                let mut filtered = Vec::with_capacity(args.len());
+                let mut iter = args.into_iter();
+                while let Some(arg) = iter.next() {
+                    if arg == "--format" {
+                        if let Some(next) = iter.next() {
+                            if next == "json" {
+                                continue;
+                            }
+                            filtered.push(arg);
+                            filtered.push(next);
+                        } else {
+                            filtered.push(arg);
+                        }
+                    } else {
+                        filtered.push(arg);
+                    }
+                }
+                filtered
+            }
+            _ => args, // gemini unchanged
         }
     }
 
@@ -1842,10 +1865,10 @@ mod tests {
         let (cmd, args, stdin, _temp) = backend.build_command("test prompt", false);
 
         assert_eq!(cmd, "opencode");
-        // Uses `run` subcommand with positional prompt arg
-        assert_eq!(args, vec!["run", "test prompt"]);
+        // Uses `run --format json` with positional prompt arg for usage telemetry
+        assert_eq!(args, vec!["run", "--format", "json", "test prompt"]);
         assert!(stdin.is_none());
-        assert_eq!(backend.output_format, OutputFormat::Text);
+        assert_eq!(backend.output_format, OutputFormat::OpenCodeStreamJson);
         assert_eq!(backend.prompt_flag, None);
     }
 
@@ -1855,25 +1878,22 @@ mod tests {
         let (cmd, args, stdin, _temp) = backend.build_command("test prompt", false);
 
         assert_eq!(cmd, "opencode");
-        // Uses `run` subcommand with positional prompt arg
-        assert_eq!(args, vec!["run", "test prompt"]);
+        assert_eq!(args, vec!["run", "--format", "json", "test prompt"]);
         assert!(stdin.is_none());
-        assert_eq!(backend.output_format, OutputFormat::Text);
+        assert_eq!(backend.output_format, OutputFormat::OpenCodeStreamJson);
         assert_eq!(backend.prompt_flag, None);
     }
 
     #[test]
-    fn test_opencode_interactive_mode_unchanged() {
-        // OpenCode has no flags to filter in interactive mode
+    fn test_opencode_interactive_mode_filters_format_json() {
         let backend = CliBackend::opencode();
         let (cmd, args_auto, stdin_auto, _) = backend.build_command("test prompt", false);
         let (_, args_interactive, stdin_interactive, _) =
             backend.build_command("test prompt", true);
 
         assert_eq!(cmd, "opencode");
-        // Should be identical in both modes
-        assert_eq!(args_auto, args_interactive);
-        assert_eq!(args_auto, vec!["run", "test prompt"]);
+        assert_eq!(args_auto, vec!["run", "--format", "json", "test prompt"]);
+        assert_eq!(args_interactive, vec!["run", "test prompt"]);
         assert!(stdin_auto.is_none());
         assert!(stdin_interactive.is_none());
     }

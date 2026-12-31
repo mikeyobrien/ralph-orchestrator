@@ -1,0 +1,102 @@
+//! Scaffolding for `ralph factory init [--with-invariants] [--parallel-verify] [--force]`.
+
+use anyhow::{Context, Result, bail};
+use std::fs;
+use std::path::Path;
+
+const COMPASS_TEMPLATE: &str = "\
+# COMPASS.md
+
+## Goals
+- Deliver every requirement in `PROMPT.md` with minimal, idiomatic code.
+- Keep verification fast, deterministic, and green before completion.
+
+## 1-Year North Star
+- Extend this project additively through clean boundaries without rewriting core files.
+
+## Architectural Principles
+1. Prefer small, single-responsibility modules with explicit contracts.
+2. Fail closed on invalid input, missing credentials, and integrity errors.
+3. Verify behavior at the real interface (CLI, HTTP, DB, or public API) with zero mocks.
+
+## Protected Seams
+- Keep domain logic separate from transport/CLI/UI wiring.
+- Keep storage/persistence behind a thin, testable boundary.
+- Preserve existing public contracts across waves; add rather than break.
+
+## Anti-YAGNI Boundary
+- Build only what `PROMPT.md` requests today.
+- Do not add speculative routes, CLI flags, config knobs, tables, or dead exports.
+";
+
+/// Outcome returned after writing `COMPASS.md` and `ralph.yml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScaffoldOutcome {
+    pub(crate) preset_name: &'static str,
+    pub(crate) compass_lines: usize,
+    pub(crate) config_lines: usize,
+}
+
+/// Scaffolds `COMPASS.md` (<=30 lines) and a concise ~16-line `factory:` `ralph.yml`.
+pub(crate) fn scaffold_factory(
+    root: &Path,
+    with_invariants: bool,
+    parallel_verify: bool,
+    force: bool,
+) -> Result<ScaffoldOutcome> {
+    let compass_path = root.join("COMPASS.md");
+    let config_path = root.join("ralph.yml");
+
+    if !force {
+        let mut existing = Vec::new();
+        if compass_path.exists() {
+            existing.push("COMPASS.md");
+        }
+        if config_path.exists() {
+            existing.push("ralph.yml");
+        }
+        if !existing.is_empty() {
+            bail!(
+                "{} already exists. Re-run with --force to overwrite.",
+                existing.join(" and ")
+            );
+        }
+    }
+
+    let preset_name = match (with_invariants, parallel_verify) {
+        (false, false) => "software-factory",
+        (true, false) => "software-factory-invariants",
+        (false, true) => "software-factory-swarm",
+        (true, true) => "software-factory-invariants-swarm",
+    };
+
+    let config_content = format!(
+        "# Software Factory v3.0 configuration\n\
+         # Inspect: ralph hats list -c ralph.yml && ralph hats validate -i -c ralph.yml\n\
+         \n\
+         factory:\n\
+         \x20\x20invariants: {with_invariants}\n\
+         \x20\x20parallel_verify: {parallel_verify}\n\
+         \x20\x20planning: inline\n\
+         \x20\x20max_workers: 2\n\
+         \n\
+         cli:\n\
+         \x20\x20backend: \"claude\"\n\
+         \x20\x20prompt_mode: \"arg\"\n\
+         \n\
+         core:\n\
+         \x20\x20guardrails:\n\
+         \x20\x20\x20\x20- \"Fix root causes; never weaken tests, add skips/suppressions, hardcode secrets, or leave stray files.\"\n"
+    );
+
+    fs::write(&compass_path, COMPASS_TEMPLATE)
+        .with_context(|| format!("Failed to write {}", compass_path.display()))?;
+    fs::write(&config_path, &config_content)
+        .with_context(|| format!("Failed to write {}", config_path.display()))?;
+
+    Ok(ScaffoldOutcome {
+        preset_name,
+        compass_lines: COMPASS_TEMPLATE.lines().count(),
+        config_lines: config_content.lines().count(),
+    })
+}

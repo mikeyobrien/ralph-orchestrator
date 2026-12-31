@@ -6,7 +6,7 @@
   },
   {
     "name": "code-assist",
-    "description": "Default implementation workflow with TDD and adversarial validation",
+    "description": "Lean two-hat implementation workflow with independent read-only review",
     "category": "development"
   },
   {
@@ -33,5 +33,25 @@
     "name": "review",
     "description": "Adversarial code review without making modifications",
     "category": "review"
+  },
+  {
+    "name": "software-factory",
+    "description": "v3.0 lean closed-loop software factory (H1 default): native Rust ralph factory gates, COMPASS.md, ProgressWatchdog, no build_planner — direct probe, upgrade, build, verify_gate, and verifier; also accessible via concise factory: YAML sugar",
+    "category": "development"
+  },
+  {
+    "name": "software-factory-invariants",
+    "description": "v3.0 risk-tiered software factory (H2): adds delta-only pre-build black-box invariant verifiers, immutable SHA-256 .ralph-invariants/_helpers.mjs, 1-shot dispute gate, and safe lock promotion",
+    "category": "development"
+  },
+  {
+    "name": "software-factory-swarm",
+    "description": "v3.0 opt-in bounded swarm software factory: build_planner, adaptive worktree-isolated builder (concurrency 2), 2x parallel read_only aspect verifiers (veto_on_fail), and zero-token ralph factory verdict",
+    "category": "development"
+  },
+  {
+    "name": "software-factory-invariants-swarm",
+    "description": "v3.0 opt-in high-assurance swarm software factory (H3): combines delta black-box invariants and immutable .ralph-invariants/_helpers.mjs with 2x parallel read_only aspect verifiers (veto_on_fail), live ralph swarm post/read message board, and zero-token ralph factory verdict",
+    "category": "development"
   }
 ]

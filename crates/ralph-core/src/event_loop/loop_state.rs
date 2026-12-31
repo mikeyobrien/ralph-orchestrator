@@ -24,6 +24,10 @@ pub struct LoopState {
     pub iteration: u32,
     /// Number of consecutive failures.
     pub consecutive_failures: u32,
+    /// Number of consecutive iterations stopped by the engine stall detector.
+    pub consecutive_stalls: u32,
+    /// Trigger summary for the most recent stall (cleared on non-stalled iteration).
+    pub last_stall_reason: Option<String>,
     /// Cumulative cost in USD (if tracked).
     pub cumulative_cost: f64,
     /// When the loop started.
@@ -80,6 +84,12 @@ pub struct LoopState {
     /// Per-hat session-scoped peak context-token count.
     pub hat_peak_input_tokens: HashMap<HatId, u64>,
 
+    /// Cumulative effective tokens consumed across sequential and parallel workers.
+    pub cumulative_tokens: u64,
+
+    /// Per-hat cumulative effective tokens consumed across sequential and parallel workers.
+    pub hat_tokens: HashMap<HatId, u64>,
+
     /// Human guidance messages that must be acknowledged before completion.
     pub unacknowledged_guidance: Vec<String>,
 
@@ -96,6 +106,8 @@ impl Default for LoopState {
         Self {
             iteration: 0,
             consecutive_failures: 0,
+            consecutive_stalls: 0,
+            last_stall_reason: None,
             cumulative_cost: 0.0,
             started_at: Instant::now(),
             last_hat: None,
@@ -117,6 +129,8 @@ impl Default for LoopState {
             peak_input_tokens: 0,
             last_input_tokens: None,
             hat_peak_input_tokens: HashMap::new(),
+            cumulative_tokens: 0,
+            hat_tokens: HashMap::new(),
             unacknowledged_guidance: Vec::new(),
             script_runs: 0,
             script_iteration: false,
@@ -128,6 +142,21 @@ impl LoopState {
     /// Creates a new loop state.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Adds effective tokens consumed by `hat` to cumulative loop and per-hat counters.
+    pub fn record_tokens(&mut self, hat: &HatId, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        self.cumulative_tokens = self.cumulative_tokens.saturating_add(tokens);
+        let entry = self.hat_tokens.entry(hat.clone()).or_insert(0);
+        *entry = entry.saturating_add(tokens);
+    }
+
+    /// Returns cumulative effective tokens consumed by `hat`.
+    pub fn tokens_for_hat(&self, hat: &HatId) -> u64 {
+        self.hat_tokens.get(hat).copied().unwrap_or(0)
     }
 
     /// Returns the elapsed time since the loop started.

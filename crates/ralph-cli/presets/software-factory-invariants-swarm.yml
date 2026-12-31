@@ -1,0 +1,151 @@
+# Software Factory v3.0 Invariants-Swarm (H3 + immutable _helpers.mjs): opt-in high-assurance mode.
+# Uses 2x parallel read_only aspect verifiers + Live Board (`ralph swarm post/read`) + strict veto_on_fail verdict.
+
+event_loop:
+  prompt_file: PROMPT.md
+  starting_event: factory.start
+  completion_promise: LOOP_COMPLETE
+  cancellation_promise: loop.cancel
+  required_events: [review.passed]
+  enforce_hat_scope: true
+  max_iterations: 24
+  max_script_runs: 36
+  max_runtime_seconds: 3600
+  max_consecutive_failures: 4
+  stall_detection: { enabled: true, max_identical_reads: 2, max_no_progress_tool_calls: 8, no_progress_timeout_secs: 120, max_stalls: 2 }
+  swarm:
+    max_parallel_workers: 2
+    trail_ttl_secs: 600
+cli:
+  backend: claude
+  prompt_mode: arg
+core:
+  specs_dir: .ralph/specs/
+  scratchpad: { enabled: false }
+  guardrails:
+    - Make the workspace verifiable first (baseline checks/security/hygiene, or `/tmp/factory-verify.sh` in container mode).
+    - Fix root causes; never weaken tests, add skips/suppressions, hardcode secrets, or leave stray files.
+    - If an external secret or unavailable service blocks verification, emit `loop.cancel` with the blocker.
+hooks:
+  enabled: false
+  defaults: { max_output_bytes: 65536 }
+gates:
+  - event: LOOP_COMPLETE
+    blocked: verify.blocked
+    requires: [{ command: ["ralph", "factory", "gate", "--invariants"], timeout: 180 }]
+hats:
+  probe:
+    name: Empirical Probe
+    description: Polyglot readiness, hygiene, security, optional COMPASS.md probe, and Node _helpers.mjs setup.
+    triggers: [factory.start, upgrade.ready]
+    publishes: [upgrade.passed, upgrade.needed]
+    max_activations: 5
+    timeout: 120
+    run: ["ralph", "factory", "probe", "--invariants"]
+  upgrader:
+    name: Factory Upgrader
+    description: Repairs baseline hygiene, security, and testability before building features.
+    triggers: [upgrade.needed, upgrade.rejected, probe.failed, probe.scope_violation, upgrader.scope_violation]
+    publishes: [upgrade.ready, upgrade.skip, loop.cancel]
+    default_publishes: upgrade.ready
+    max_activations: 3
+    timeout: 300
+    scratchpad: { enabled: false }
+    instructions: |
+      Phase 1 — fix ONLY the `"failures"` listed in the probe JSON payload; stay shallow.
+      If `COMPASS.md` exists (`"compass_present": true`), read it once and keep it untouched.
+      On `probe.failed` (or unrunnable optional probe tool), emit `ralph emit "upgrade.skip" "<reason>"`.
+      In container mode: keep `/app` clean, write executable `/tmp/factory-verify.sh` (exit 0), emit `upgrade.ready`.
+      In codebase mode: fix failing tests at root cause, remove secrets/SQLi/unescaped HTML/stray files, ensure `.gitignore` and `<=40`-line `AGENTS.md` (preserve tracked `AGENTS.md` >50 lines), ensure passing tests, emit `upgrade.ready`.
+      If externally blocked, emit `ralph emit "loop.cancel" "<blocker>"`.
+  invariant_author:
+    name: Delta Invariant Author
+    description: Authors <=180 LOC W1 contracts and 50-90 LOC delta-only W2+ verifiers using immutable _helpers.mjs.
+    triggers: [upgrade.passed, upgrade.skip, upgrader.timeout, upgrader.exhausted, probe.timeout, probe.exhausted, invariants.invalid, invariants.dispute.accepted, invariant_author.timeout, invariant_author.scope_violation, invariant_red_gate.timeout, invariant_red_gate.failed, invariant_red_gate.exhausted, invariant_red_gate.scope_violation, invariant_dispute_gate.timeout, invariant_dispute_gate.failed, invariant_dispute_gate.exhausted, invariant_dispute_gate.scope_violation]
+    publishes: [invariants.written, loop.cancel]
+    default_publishes: invariants.written
+    max_activations: 3
+    timeout: 300
+    scratchpad: { enabled: false }
+    instructions: |
+      Do NOT edit app code (`src/`, `bin/`, `test/`, `package.json`, `AGENTS.md`, `COMPASS.md`, `PROMPT.md`), prior `.ralph-invariants/wave*.mjs`, or immutable `.ralph-invariants/_helpers.mjs`.
+      Write ONE Node ES module at `.ralph-invariants/verify_invariants.mjs` (hard ceiling `250` LOC).
+      When `.ralph-invariants/_helpers.mjs` exists, import its helpers instead of rewriting boilerplate: `import { withTempDir, runCli, withHttpServer, withSqliteDb, countNonTestLoc } from './_helpers.mjs';`.
+      On Wave 1 (no prior `.ralph-invariants/wave*.mjs`), author a concise `<=180` LOC behavioral contract. On Wave 2+ (prior locked `wave*.mjs` run automatically), author a **delta-only** verifier targeting **50-90 LOC** covering ONLY new requirements, changed contracts, and cross-wave interactions — do NOT duplicate checks already covered by prior waves!
+      Zero mocks/stubs/fakes, real process/DB/module probes (<30s), superset export checks ONLY (`Object.keys(mod).sort()` forbidden). Must exit non-zero pre-build (RED) and 0 post-build.
+      On `invariants.dispute.accepted`, fix only self-contradictory assertions. On `invariants.invalid`/`invariant_red_gate.*`, fix `.ralph/invariant-red-proof.json`. On `invariant_dispute_gate.*`, emit `loop.cancel`.
+      Emit `ralph emit "invariants.written" "<concise invariant list>"` (or `loop.cancel`).
+  invariant_red_gate:
+    name: Invariant Red Gate
+    description: Validates red-before-green, <=250 LOC, zero mocks, superset exports, _helpers.mjs integrity, then SHA-256 locks.
+    triggers: [invariants.written, invariant_author.exhausted]
+    publishes: [invariants.locked, invariants.invalid, loop.cancel]
+    max_activations: 5
+    timeout: 120
+    run: ["ralph", "factory", "invariants", "red-gate"]
+  invariant_dispute_gate:
+    name: Invariant Dispute Gate
+    description: Fail-closed max-1 dispute gate guarding `.ralph/invariant-dispute-count` and SHA-256 locks.
+    triggers: [invariants.dispute]
+    publishes: [invariants.dispute.accepted, loop.cancel]
+    max_activations: 3
+    timeout: 60
+    run: ["ralph", "factory", "invariants", "dispute-gate"]
+  builder:
+    name: Builder
+    description: Implements PROMPT.md directly with inline 3-bullet plan without touching locked invariants.
+    triggers: [invariants.locked, slice.passed, verify.blocked, verify.rejected, builder.timeout, builder.scope_violation, verify_gate.timeout, verify_gate.failed, verify_gate.exhausted, verify_gate.scope_violation, verifier.timeout, verifier.exhausted, verifier.scope_violation, verdict.timeout, verdict.failed, verdict.exhausted, verdict.scope_violation]
+    publishes: [verify.ready, invariants.dispute, loop.cancel]
+    default_publishes: verify.ready
+    max_activations: 10
+    timeout: 720
+    scratchpad: { enabled: false }
+    instructions: |
+      Before editing, list a brief 3-bullet plan in your head/response covering files, seams, and COMPASS limits.
+      Phase 2 — implement `PROMPT.md` cleanly (one milestone slice at a time if multi-milestone). Read `COMPASS.md` only if present.
+      Honor `## Architectural Principles`, preserve `## Protected Seams`, obey `## Anti-YAGNI Boundary` / `## Non-Goals Today`, and check numeric/LOC caps (`wc -l`) before emitting `verify.ready`.
+      IMMUTABILITY FENCE: NEVER modify `.ralph-invariants/` (including `_helpers.mjs`), `.ralph/invariants.sha256`, `.ralph/prior-invariants.sha256`, `.ralph/invariant-dispute-count`, or `.ralph/invariant-promotion.json`.
+      1-shot dispute ONLY for mathematically self-contradictory current-wave assertions: `ralph emit "invariants.dispute" "<file:line + repro>"`.
+      Codebase mode: focused tests, no skips/suppressions, no secrets, no dynamic SQL interpolation, no unescaped HTML. Container mode: keep `/app` clean and maintain `/tmp/factory-verify.sh`.
+      Fix every defect on `verify.blocked`/`verify.rejected`, verify exit 0, emit `ralph emit "verify.ready" "<slice + test result>"` (or `loop.cancel`).
+  verify_gate:
+    name: Verify Gate
+    description: Deterministic readiness, test, hygiene, security, and locked-invariant gate.
+    triggers: [verify.ready]
+    publishes: [checks.green, verify.blocked, verify.rejected]
+    max_activations: 14
+    timeout: 180
+    run: ["ralph", "factory", "verify", "--invariants", "--fanout-aspects"]
+  verifier:
+    name: Parallel Aspect Verifier (Live Board)
+    description: Fresh-context read-only aspect verifier sharing findings via ralph swarm post/read.
+    triggers: [checks.green, builder.exhausted]
+    publishes: [aspect.passed, aspect.slice_passed, aspect.rejected]
+    default_publishes: aspect.rejected
+    max_activations: 4
+    timeout: 240
+    concurrency: 2
+    token_budget: 300000
+    wall_budget_secs: 300
+    isolation: read_only
+    disallowed_tools: [Edit, Write]
+    scratchpad: { enabled: false }
+    instructions: |
+      Read-only — do NOT edit files or re-run full suites already passed by `verify_gate`.
+      Start by running `ralph swarm read` to inspect sibling notes without duplicating probes.
+      Follow your assigned `"aspect"` and `"focus"` (`contract-edge` or `security-compass`). Post discoveries, dead ends, or vetoes with `ralph swarm post --kind <finding|dead_end|veto> --scope <path> --summary "<concise note>"`.
+      Run 1-2 fast (<30s) read-only probes in scope and clean up temp files/processes.
+      Emit `aspect.rejected` (`<command, file:line, repro>`), `aspect.slice_passed`, or `aspect.passed` (preserving `Compass:` / `Invariants:` summaries).
+  verdict:
+    name: Verifier Aggregator
+    description: Zero-token deterministic strict wave-join veto_on_fail aggregator.
+    triggers: [aspect.passed, aspect.slice_passed, aspect.rejected]
+    publishes: [review.passed, slice.passed, verify.rejected, LOOP_COMPLETE]
+    default_publishes: verify.rejected
+    max_activations: 6
+    timeout: 30
+    aggregate:
+      mode: veto_on_fail
+      cancel_remaining: true
+      timeout: 300
+    run: ["ralph", "factory", "verdict"]
