@@ -155,6 +155,7 @@ fn read_triggers_jsonl(path: &Path) -> std::io::Result<Vec<TriggerEvent>> {
     Ok(events)
 }
 
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
 fn is_rejection_trigger(event: &TriggerEvent) -> bool {
     let topic = event.topic.as_str();
     let payload = event.payload.as_str();
@@ -219,18 +220,15 @@ pub(crate) fn evaluate_verdict(triggers: &[TriggerEvent]) -> VerdictDecision {
         };
     }
 
-    let rejections = dedupe_payloads(
-        triggers
-            .iter()
-            .filter(|ev| is_rejection_trigger(ev))
-            .map(|ev| {
-                if ev.payload.trim().is_empty() {
-                    format!("{} (no payload)", ev.topic)
-                } else {
-                    ev.payload.clone()
-                }
-            }),
-    );
+    let rejections = dedupe_payloads(triggers.iter().filter(|ev| is_rejection_trigger(ev)).map(
+        |ev| {
+            if ev.payload.trim().is_empty() {
+                format!("{} (no payload)", ev.topic)
+            } else {
+                ev.payload.clone()
+            }
+        },
+    ));
 
     if !rejections.is_empty() {
         let body = truncate_utf8(&rejections.join(" | "), MAX_VERDICT_PAYLOAD_BYTES);
@@ -399,6 +397,9 @@ pub(crate) fn evaluate_verdict(triggers: &[TriggerEvent]) -> VerdictDecision {
     );
     VerdictDecision {
         status: "PASSED",
-        events: vec![("review.passed", summary.clone()), ("LOOP_COMPLETE", summary)],
+        events: vec![
+            ("review.passed", summary.clone()),
+            ("LOOP_COMPLETE", summary),
+        ],
     }
 }

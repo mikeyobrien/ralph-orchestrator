@@ -2401,9 +2401,9 @@ fn emit_command(color_mode: ColorMode, args: EmitArgs) -> Result<()> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct WaveEventMeta {
-    pub(crate) wave_id: String,
-    pub(crate) wave_index: u32,
-    pub(crate) wave_total: u32,
+    pub(crate) id: String,
+    pub(crate) index: u32,
+    pub(crate) total: u32,
 }
 
 pub(crate) fn emit_command_with_root(
@@ -2469,9 +2469,9 @@ pub(crate) fn emit_event_with_wave(
     // Explicit wave metadata (e.g. `ralph factory verify --fanout-aspects`) takes
     // precedence; otherwise auto-tag from loop-runner worker env vars.
     if let Some(meta) = wave_meta {
-        record["wave_id"] = serde_json::Value::String(meta.wave_id.clone());
-        record["wave_index"] = serde_json::Value::Number(meta.wave_index.into());
-        record["wave_total"] = serde_json::Value::Number(meta.wave_total.into());
+        record["wave_id"] = serde_json::Value::String(meta.id.clone());
+        record["wave_index"] = serde_json::Value::Number(meta.index.into());
+        record["wave_total"] = serde_json::Value::Number(meta.total.into());
     } else if let (Ok(wave_id), Ok(wave_index_str)) = (
         std::env::var("RALPH_WAVE_ID"),
         std::env::var("RALPH_WAVE_INDEX"),

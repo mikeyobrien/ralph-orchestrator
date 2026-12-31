@@ -21,11 +21,7 @@ fn wave_fanout_aspects_under_enforce_hat_scope_completes_with_zero_violations() 
         "# AGENTS\n- Stack: Node\n- Test: npm test\n",
     )
     .unwrap();
-    fs::write(
-        root.join("PROMPT.md"),
-        "Verify add(2, 3) == 5.\n",
-    )
-    .unwrap();
+    fs::write(root.join("PROMPT.md"), "Verify add(2, 3) == 5.\n").unwrap();
     fs::write(
         root.join("package.json"),
         r#"{"name":"scope-demo","type":"module","scripts":{"test":"node --test"}}"#,
@@ -184,7 +180,9 @@ hats:
     );
     let aspect_passed_count = events_text
         .lines()
-        .filter(|l| l.contains("\"topic\":\"aspect.passed\"") || l.contains("\"topic\": \"aspect.passed\""))
+        .filter(|l| {
+            l.contains("\"topic\":\"aspect.passed\"") || l.contains("\"topic\": \"aspect.passed\"")
+        })
         .count();
     assert_eq!(
         aspect_passed_count, 2,

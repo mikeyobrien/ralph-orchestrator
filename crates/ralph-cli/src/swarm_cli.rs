@@ -264,7 +264,10 @@ mod tests {
 
         let board = format_board(&store, Some("w-1"), 20, Utc::now()).unwrap();
         assert!(!board.contains("old.mjs"), "expired entry must evaporate");
-        assert!(!board.contains("other.mjs"), "wave filter must exclude w-other");
+        assert!(
+            !board.contains("other.mjs"),
+            "wave filter must exclude w-other"
+        );
         assert!(board.contains("[dead_end] src/store.mjs:40"));
         assert!(board.contains("seen_by=2[0,1]"));
         assert!(board.contains("[veto] COMPASS.md"));
@@ -278,7 +281,10 @@ mod tests {
     fn empty_board_and_validation() {
         let tmp = TempDir::new().unwrap();
         let store = SwarmTrailStore::new(tmp.path());
-        assert_eq!(format_board(&store, None, 10, Utc::now()).unwrap(), "(empty board)\n");
+        assert_eq!(
+            format_board(&store, None, 10, Utc::now()).unwrap(),
+            "(empty board)\n"
+        );
         assert!(post_note(&store, "w-1", 0, TrailKind::Finding, "", "note", 60).is_err());
         assert!(post_note(&store, "w-1", 0, TrailKind::Finding, "a.rs", "", 60).is_err());
         assert!(post_note(&store, "w-1", 0, TrailKind::Finding, "a.rs", "note", 0).is_err());

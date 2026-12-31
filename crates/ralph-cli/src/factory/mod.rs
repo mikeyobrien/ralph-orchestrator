@@ -164,9 +164,9 @@ pub(crate) fn execute(args: FactoryArgs, color_mode: ColorMode) -> Result<()> {
                 );
                 for (idx, (_aspect, payload)) in payloads.into_iter().enumerate() {
                     let meta = WaveEventMeta {
-                        wave_id: wave_id.clone(),
-                        wave_index: idx as u32,
-                        wave_total,
+                        id: wave_id.clone(),
+                        index: idx as u32,
+                        total: wave_total,
                     };
                     emit_wave_event(color_mode, &cwd, result.event_topic, &payload, &meta)?;
                 }
@@ -255,7 +255,9 @@ pub(crate) fn execute(args: FactoryArgs, color_mode: ColorMode) -> Result<()> {
             );
             println!("Next: edit COMPASS.md and PROMPT.md, then run:");
             println!("  ralph run -c ralph.yml");
-            println!("Inspect compiled hats: ralph hats list -c ralph.yml && ralph hats validate -i -c ralph.yml");
+            println!(
+                "Inspect compiled hats: ralph hats list -c ralph.yml && ralph hats validate -i -c ralph.yml"
+            );
             Ok(())
         }
     }

@@ -26,18 +26,29 @@ fn swarm_post_and_read_dedup_wave_filter_and_concurrent_flock_safety() {
     ] {
         let out = Command::new(ralph_bin)
             .args([
-                "swarm", "post",
-                "--kind", "finding",
-                "--scope", scope,
-                "--summary", summary,
-                "--ttl", "600",
-                "--wave", "w-hc",
-                "--worker", worker,
+                "swarm",
+                "post",
+                "--kind",
+                "finding",
+                "--scope",
+                scope,
+                "--summary",
+                summary,
+                "--ttl",
+                "600",
+                "--wave",
+                "w-hc",
+                "--worker",
+                worker,
             ])
             .current_dir(root)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     // Expired entry written directly to .ralph/swarm-trails.jsonl evaporates on read.
@@ -66,7 +77,10 @@ fn swarm_post_and_read_dedup_wave_filter_and_concurrent_flock_safety() {
     let board = String::from_utf8_lossy(&read.stdout);
     assert!(board.contains("[finding] src/store.mjs:42"), "{board}");
     assert!(board.contains("seen_by=2[0,1]"), "{board}");
-    assert!(!board.contains("stale.mjs"), "expired entry must not appear: {board}");
+    assert!(
+        !board.contains("stale.mjs"),
+        "expired entry must not appear: {board}"
+    );
 
     // Concurrent multi-process flock() safety: 8 parallel writers -> 8 valid JSONL lines.
     let handles: Vec<_> = (0..8)
@@ -76,12 +90,18 @@ fn swarm_post_and_read_dedup_wave_filter_and_concurrent_flock_safety() {
             std::thread::spawn(move || {
                 Command::new(bin)
                     .args([
-                        "swarm", "post",
-                        "--kind", "claim",
-                        "--scope", &format!("file-{i}.mjs"),
-                        "--summary", &format!("auditing file {i}"),
-                        "--wave", "w-conc",
-                        "--worker", &i.to_string(),
+                        "swarm",
+                        "post",
+                        "--kind",
+                        "claim",
+                        "--scope",
+                        &format!("file-{i}.mjs"),
+                        "--summary",
+                        &format!("auditing file {i}"),
+                        "--wave",
+                        "w-conc",
+                        "--worker",
+                        &i.to_string(),
                     ])
                     .current_dir(&root_buf)
                     .output()
@@ -91,7 +111,11 @@ fn swarm_post_and_read_dedup_wave_filter_and_concurrent_flock_safety() {
         .collect();
     for h in handles {
         let out = h.join().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     let raw = fs::read_to_string(root.join(".ralph/swarm-trails.jsonl")).unwrap();

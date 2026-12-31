@@ -354,7 +354,10 @@ pub(crate) fn filter_sibling_invariant_mutations(
         .collect()
 }
 
-fn hash_path_state(repo_root: &Path, rel_path: &str) -> Result<(Option<u64>, Option<[u8; 32]>), String> {
+fn hash_path_state(
+    repo_root: &Path,
+    rel_path: &str,
+) -> Result<(Option<u64>, Option<[u8; 32]>), String> {
     let full = repo_root.join(rel_path);
     let meta = match std::fs::symlink_metadata(&full) {
         Ok(m) => m,
@@ -440,7 +443,14 @@ pub(crate) fn snapshot_read_only_state(repo_root: &Path) -> Result<ReadOnlySnaps
             continue;
         }
         let (size, sha256) = hash_path_state(repo_root, &path)?;
-        entries.insert(path, ReadOnlyFileState { status, size, sha256 });
+        entries.insert(
+            path,
+            ReadOnlyFileState {
+                status,
+                size,
+                sha256,
+            },
+        );
     }
     Ok(ReadOnlySnapshot { entries })
 }
@@ -482,7 +492,10 @@ pub(crate) fn detect_read_only_mutations(
     }
     for (path, before_state) in &before.entries {
         if !after.entries.contains_key(path) {
-            mutations.push(format!("{} {} (removed/reverted)", before_state.status, path));
+            mutations.push(format!(
+                "{} {} (removed/reverted)",
+                before_state.status, path
+            ));
         }
     }
     mutations

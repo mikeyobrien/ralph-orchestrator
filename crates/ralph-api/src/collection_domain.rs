@@ -1036,7 +1036,7 @@ mod tests {
         // continuous drain the child wedges on the full buffer and the
         // marker never appears; with it both land promptly.
         let run_result = rx
-            .recv_timeout(std::time::Duration::from_secs(60))
+            .recv_timeout(std::time::Duration::from_mins(1))
             .expect("run must answer instead of deadlocking on a full stderr pipe");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !marker.exists() && std::time::Instant::now() < deadline {

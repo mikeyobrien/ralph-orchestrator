@@ -4390,7 +4390,7 @@ async fn handle_parallel_hat_batch(
     let worktree_git_lock = Arc::new(std::sync::Mutex::new(()));
 
     let mut join_set = tokio::task::JoinSet::new();
-    let mut batch_timeout = Duration::from_secs(60);
+    let mut batch_timeout = Duration::from_mins(1);
     let mut hat_by_index: Vec<(ralph_proto::HatId, ralph_core::HatConfig)> = Vec::new();
     let mut fallback_events: Vec<ralph_core::Event> = Vec::new();
 
@@ -4683,9 +4683,7 @@ async fn handle_parallel_hat_batch(
             has_sibling_writer,
         );
         if !mutations.is_empty() {
-            if !has_sibling_writer {
-                completed_events.retain(|ev| !ev.topic.ends_with(".passed"));
-            } else {
+            if has_sibling_writer {
                 let ro_passed_topics: std::collections::HashSet<String> = hat_by_index
                     .iter()
                     .filter(|(_, cfg)| cfg.effective_isolation() == IsolationMode::ReadOnly)
@@ -4699,6 +4697,8 @@ async fn handle_parallel_hat_batch(
                     })
                     .collect();
                 completed_events.retain(|ev| !ro_passed_topics.contains(&ev.topic));
+            } else {
+                completed_events.retain(|ev| !ev.topic.ends_with(".passed"));
             }
             for (hat_id, hat_cfg) in &hat_by_index {
                 if hat_cfg.effective_isolation() == IsolationMode::ReadOnly {
@@ -14526,7 +14526,8 @@ exit 0"#,
     }
 
     #[tokio::test]
-    async fn test_chaos_read_only_catches_already_dirty_tracked_file_and_fails_closed_without_git() {
+    async fn test_chaos_read_only_catches_already_dirty_tracked_file_and_fails_closed_without_git()
+    {
         // 1. Mutating an already-dirty tracked file (same git status ` M base.txt`) MUST trigger scope_violation.
         let tmp = tempfile::TempDir::new().unwrap();
         init_git_repo(tmp.path());
@@ -14639,7 +14640,11 @@ exit 0"#,
         .unwrap();
         std::fs::create_dir_all(tmp.path().join("src")).unwrap();
         std::fs::create_dir_all(tmp.path().join("test")).unwrap();
-        std::fs::write(tmp.path().join("src/index.mjs"), "export const ok = true;\n").unwrap();
+        std::fs::write(
+            tmp.path().join("src/index.mjs"),
+            "export const ok = true;\n",
+        )
+        .unwrap();
         std::fs::write(
             tmp.path().join("test/index.test.mjs"),
             "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.equal(1, 1));\n",
@@ -14671,7 +14676,13 @@ exit 0"#,
             r#"grep -q "t.skip" test/skip.test.mjs && exit 1 || exit 0"#,
         );
         let completed = execute_wave_with_options(
-            &make_wave("fv-block", &["cand-0", "cand-1"], 2, IsolationMode::Worktree, vec![]),
+            &make_wave(
+                "fv-block",
+                &["cand-0", "cand-1"],
+                2,
+                IsolationMode::Worktree,
+                vec![],
+            ),
             &custom_text_backend(&script),
             &ralph_core::CliConfig::default(),
             15,

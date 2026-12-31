@@ -835,7 +835,7 @@ mod tests {
         assert!(wd.on_tool_call_at("run_command", "1", &cmd, t0).is_none());
 
         // 300s later (> 120s timeout), the command finally completes with new output.
-        let t1 = t0 + Duration::from_secs(300);
+        let t1 = t0 + Duration::from_mins(5);
         assert!(
             wd.on_tool_result_at("1", "test result: ok. 3201 passed", t1)
                 .is_none()
@@ -882,7 +882,7 @@ mod tests {
         let t0 = Instant::now();
         let mut wd = ProgressWatchdog::new_at(enabled_config(), None, t0);
         assert!(
-            wd.on_text_activity_at(t0 + Duration::from_secs(60))
+            wd.on_text_activity_at(t0 + Duration::from_mins(1))
                 .is_none()
         );
         let trigger = wd

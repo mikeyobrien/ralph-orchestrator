@@ -711,7 +711,11 @@ cli:
                 warnings.is_empty(),
                 "expected 0 warnings for ({inv}, {par}, {planning}), got {warnings:?}"
             );
-            assert_eq!(config.hats.len(), expected_hats, "({inv}, {par}, {planning})");
+            assert_eq!(
+                config.hats.len(),
+                expected_hats,
+                "({inv}, {par}, {planning})"
+            );
             assert_eq!(config.gates.len(), 1);
             assert_eq!(config.gates[0].event, "LOOP_COMPLETE");
             assert_eq!(config.cli.backend, "agy");
@@ -721,7 +725,10 @@ cli:
             );
             assert!(!config.core.scratchpad.enabled);
             assert_eq!(config.core.guardrails.len(), FACTORY_GUARDRAILS.len());
-            assert_eq!(config.hats.contains_key("build_planner"), planning == "separate");
+            assert_eq!(
+                config.hats.contains_key("build_planner"),
+                planning == "separate"
+            );
             assert_eq!(config.hats.contains_key("invariant_author"), inv);
             assert_eq!(config.hats.contains_key("verdict"), par);
 

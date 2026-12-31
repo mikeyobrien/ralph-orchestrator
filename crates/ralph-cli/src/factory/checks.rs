@@ -308,7 +308,8 @@ pub(crate) fn run_probe(
     }
 
     let mut eval = evaluate_codebase(root, true, PROBE_TIMEOUTS);
-    if with_invariants && eval.stack == "node"
+    if with_invariants
+        && eval.stack == "node"
         && let Err(err) = invariants::ensure_node_helpers(root)
     {
         eval.failures.push(err);

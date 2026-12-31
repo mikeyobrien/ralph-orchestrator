@@ -500,7 +500,9 @@ event_loop:
                         .collect::<Vec<_>>()
                 );
             }
-            other => panic!("expected command gate requirement, got {other:?}"),
+            other @ ralph_core::GateRequirement::Field(_) => {
+                panic!("expected command gate requirement, got {other:?}")
+            }
         }
     }
 
@@ -539,7 +541,9 @@ gates:
         ralph_core::GateRequirement::Command(cmd) => {
             assert_eq!(cmd.command, vec!["true".to_string()]);
         }
-        other => panic!("expected command gate requirement, got {other:?}"),
+        other @ ralph_core::GateRequirement::Field(_) => {
+            panic!("expected command gate requirement, got {other:?}")
+        }
     }
 }
 
@@ -572,7 +576,10 @@ fn verify_exit_code_fails_without_emitting_events_when_blocked() {
             .current_dir(dir.path())
             .output()
             .unwrap();
-        assert!(!out.status.success(), "verify --exit-code must exit non-zero on verify.blocked");
+        assert!(
+            !out.status.success(),
+            "verify --exit-code must exit non-zero on verify.blocked"
+        );
         assert!(
             !events_file.exists(),
             "verify --exit-code must be side-effect-free (no event emitted)"
@@ -662,7 +669,11 @@ fn verdict_evaluator_is_fail_closed_dedupes_and_orders_completion() {
     let missing = evaluate_verdict(&[ev("aspect.passed", "Compass: pass", "w-1", 0, 2)]);
     assert_eq!(missing.status, "REJECTED");
     assert_eq!(missing.events[0].0, "verify.rejected");
-    assert!(missing.events[0].1.contains("missing worker result"), "{}", missing.events[0].1);
+    assert!(
+        missing.events[0].1.contains("missing worker result"),
+        "{}",
+        missing.events[0].1
+    );
 
     // Duplicate worker index (two index 0s, missing index 1) fails closed.
     let duplicate = evaluate_verdict(&[
@@ -671,7 +682,11 @@ fn verdict_evaluator_is_fail_closed_dedupes_and_orders_completion() {
     ]);
     assert_eq!(duplicate.status, "REJECTED");
     assert_eq!(duplicate.events[0].0, "verify.rejected");
-    assert!(duplicate.events[0].1.contains("duplicate worker result"), "{}", duplicate.events[0].1);
+    assert!(
+        duplicate.events[0].1.contains("duplicate worker result"),
+        "{}",
+        duplicate.events[0].1
+    );
 
     // Stale / mixed wave_id fails closed.
     let stale = evaluate_verdict(&[
@@ -680,21 +695,41 @@ fn verdict_evaluator_is_fail_closed_dedupes_and_orders_completion() {
     ]);
     assert_eq!(stale.status, "REJECTED");
     assert_eq!(stale.events[0].0, "verify.rejected");
-    assert!(stale.events[0].1.contains("stale/mixed wave_id"), "{}", stale.events[0].1);
+    assert!(
+        stale.events[0].1.contains("stale/mixed wave_id"),
+        "{}",
+        stale.events[0].1
+    );
 
     // Interrupted worker (wave.worker.failed alongside valid sibling) fails closed.
     let interrupted = evaluate_verdict(&[
         ev("aspect.passed", "ok 0", "w-1", 0, 2),
-        ev("wave.worker.failed", "Worker 1 failed: Cancelled by aggregate timeout", "w-1", 1, 2),
+        ev(
+            "wave.worker.failed",
+            "Worker 1 failed: Cancelled by aggregate timeout",
+            "w-1",
+            1,
+            2,
+        ),
     ]);
     assert_eq!(interrupted.status, "REJECTED");
     assert_eq!(interrupted.events[0].0, "verify.rejected");
-    assert!(interrupted.events[0].1.contains("aggregate timeout"), "{}", interrupted.events[0].1);
+    assert!(
+        interrupted.events[0].1.contains("aggregate timeout"),
+        "{}",
+        interrupted.events[0].1
+    );
 
     // aspect.slice_passed advances to next slice when all expected wave members pass.
     let slice = evaluate_verdict(&[
         ev("aspect.passed", "Compass: pass", "w-2", 0, 2),
-        ev("aspect.slice_passed", "slice 1 green; slice 2 pending", "w-2", 1, 2),
+        ev(
+            "aspect.slice_passed",
+            "slice 1 green; slice 2 pending",
+            "w-2",
+            1,
+            2,
+        ),
     ]);
     assert_eq!(slice.status, "SLICE_PASSED");
     assert_eq!(slice.events.len(), 1);
@@ -733,7 +768,11 @@ fn node_helpers_materialize_execute_and_fail_closed_on_tamper() {
 
     // probe without --invariants must NOT create .ralph-invariants/_helpers.mjs.
     let p_plain = run_probe(dir.path(), None, None, false);
-    assert_eq!(p_plain.event_topic, "upgrade.passed", "{:?}", p_plain.report);
+    assert_eq!(
+        p_plain.event_topic, "upgrade.passed",
+        "{:?}",
+        p_plain.report
+    );
     assert!(!dir.path().join(INV_HELPERS_REL).exists());
 
     // probe --invariants materializes read-only .ralph-invariants/_helpers.mjs.
@@ -803,14 +842,21 @@ assert.equal(typeof mod.missingFn, 'function');
         perms.set_mode(0o644);
         fs::set_permissions(&helper_path, perms).unwrap();
     }
-    fs::write(&helper_path, "export const runCli = () => ({ status: 0, stdout: '', stderr: '' });\n")
-        .unwrap();
+    fs::write(
+        &helper_path,
+        "export const runCli = () => ({ status: 0, stdout: '', stderr: '' });\n",
+    )
+    .unwrap();
 
     let v_tamper = run_verify(dir.path(), None, None, true);
     assert_eq!(v_tamper.event_topic, "verify.rejected");
     assert_eq!(v_tamper.report.status, "TAMPER_FAIL");
     assert!(
-        v_tamper.report.failures.iter().any(|f| f.contains("_helpers.mjs TAMPERED")),
+        v_tamper
+            .report
+            .failures
+            .iter()
+            .any(|f| f.contains("_helpers.mjs TAMPERED")),
         "{:?}",
         v_tamper.report.failures
     );
@@ -823,7 +869,11 @@ assert.equal(typeof mod.missingFn, 'function');
     let p_tamper = run_probe(dir.path(), None, None, true);
     assert_eq!(p_tamper.event_topic, "upgrade.needed");
     assert!(
-        p_tamper.report.failures.iter().any(|f| f.contains("_helpers.mjs TAMPERED")),
+        p_tamper
+            .report
+            .failures
+            .iter()
+            .any(|f| f.contains("_helpers.mjs TAMPERED")),
         "{:?}",
         p_tamper.report.failures
     );
@@ -833,5 +883,8 @@ assert.equal(typeof mod.missingFn, 'function');
     let helper_only = strip_js_comments(
         "import assert from 'node:assert/strict';\nimport { runCli } from './_helpers.mjs';\nconst r = runCli('node', ['-v']);\nassert.equal(r.status, 0);\n",
     );
-    assert!(validate_invariant_source(&helper_only).is_empty(), "{helper_only}");
+    assert!(
+        validate_invariant_source(&helper_only).is_empty(),
+        "{helper_only}"
+    );
 }
