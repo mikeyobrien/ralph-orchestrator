@@ -31,9 +31,10 @@ regex.workspace = true
 keyring.workspace = true
 reqwest.workspace = true
 
-# For Unix file locking (flock)
+# For Unix file locking (flock) and cross-platform waitid(WNOWAIT)
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true }
+rustix = { workspace = true }
 
 [dev-dependencies]
 tempfile.workspace = true

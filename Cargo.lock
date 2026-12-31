@@ -2864,6 +2864,7 @@ dependencies = [
  "ralph-proto",
  "regex",
  "reqwest 0.12.28",
+ "rustix 1.1.3",
  "serde",
  "serde_json",
  "serde_yaml",

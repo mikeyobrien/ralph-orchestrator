@@ -94,8 +94,8 @@ pub(crate) struct WaveWorktreeInfo {
 #[cfg(unix)]
 pub(crate) async fn terminate_pid_group(pid_raw: i32, grace: Duration) {
     use nix::sys::signal::{Signal, kill};
-    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
     use nix::unistd::Pid;
+    use ralph_core::{ChildWaitState, poll_child_exited_nowait};
 
     if pid_raw <= 0 {
         return;
@@ -110,15 +110,12 @@ pub(crate) async fn terminate_pid_group(pid_raw: i32, grace: Duration) {
     let start = Instant::now();
     let mut leader_gone = false;
     while start.elapsed() < grace {
-        match waitid(
-            Id::Pid(pid),
-            WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
-        ) {
-            Ok(WaitStatus::StillAlive) => {
+        match poll_child_exited_nowait(pid_raw) {
+            ChildWaitState::StillAlive => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Ok(_) => break,
-            Err(_) => {
+            ChildWaitState::Exited => break,
+            ChildWaitState::Gone => {
                 leader_gone = true;
                 break;
             }

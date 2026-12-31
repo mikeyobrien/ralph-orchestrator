@@ -53,7 +53,7 @@ impl From<BoardKind> for TrailKind {
 /// Arguments for `ralph swarm post`.
 #[derive(Args, Debug)]
 pub(crate) struct SwarmPostArgs {
-    /// Kind of note (`finding`, `dead_end`, `claim`, `veto`).
+    /// Kind of note (`finding`, `dead-end`, `claim`, `veto`).
     #[arg(long, value_enum)]
     pub(crate) kind: BoardKind,
 
