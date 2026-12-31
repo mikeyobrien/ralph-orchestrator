@@ -75,6 +75,7 @@ nav:
     - Backpressure: concepts/backpressure.md
   - User Guide:
     - guide/index.md
+    - Software Factory: guide/software-factory.md
     - Configuration: guide/configuration.md
     - Presets: guide/presets.md
     - CLI Reference: guide/cli-reference.md
@@ -144,6 +145,7 @@ plugins:
           - concepts/backpressure.md
         User Guide:
           - guide/index.md
+          - guide/software-factory.md: 3-step Software Factory setup, factory sugar tiers, inspection commands, and safe overrides.
           - guide/configuration.md
           - guide/presets.md
           - guide/cli-reference.md

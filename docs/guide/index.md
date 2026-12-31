@@ -6,6 +6,7 @@ Practical guides for using Ralph Orchestrator effectively.
 
 | Guide | Description |
 |-------|-------------|
+| [Software Factory](software-factory.md) | 3-step closed-loop workflow with `factory:` config, invariants, and parallel verifiers |
 | [Configuration](configuration.md) | Full core config reference |
 | [Presets](presets.md) | Built-in hat collections |
 | [CLI Reference](cli-reference.md) | Command-line interface |
@@ -18,6 +19,8 @@ Practical guides for using Ralph Orchestrator effectively.
 
 ### Getting Started
 
+- Scaffold Software Factory: `ralph factory init`
+- Validate and run: `ralph preflight -c ralph.yml && ralph run -P PROMPT.md`
 - Initialize core config: `ralph init --backend claude`
 - List built-in hat collections: `ralph init --list-presets`
 - Run with hats: `ralph run -c ralph.yml -H builtin:code-assist`
@@ -40,6 +43,7 @@ Practical guides for using Ralph Orchestrator effectively.
 
 | Your Situation | Recommended Approach |
 |----------------|---------------------|
+| Closed-loop feature build | `ralph factory init` ([Software Factory](software-factory.md)) |
 | Simple task | Core only (no hats) |
 | Implementation work | `-H builtin:code-assist` |
 | Bug investigation | `-H builtin:debug` |
@@ -47,6 +51,15 @@ Practical guides for using Ralph Orchestrator effectively.
 | Exploration and architecture mapping | `-H builtin:research` |
 
 ## Common Tasks
+
+### Start a Software Factory Loop
+
+```bash
+ralph factory init
+# Write PROMPT.md (edit cli.backend in ralph.yml if not using claude)
+ralph preflight -c ralph.yml
+ralph run -P PROMPT.md
+```
 
 ### Start a New Feature
 

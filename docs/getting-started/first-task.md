@@ -4,14 +4,49 @@ Let's walk through creating and running a complete task with Ralph.
 
 ## Choose Your Mode
 
-Ralph offers two modes. Choose based on your task complexity:
+Ralph offers three modes. Choose based on your task complexity:
 
 | Mode | When to Use |
 |------|-------------|
+| **Software Factory** | Closed-loop delivery with deterministic `ralph factory` gates and read-only verification |
 | **Traditional** | Simple tasks, quick automation, getting started |
-| **Hat-Based** | Complex workflows, multi-step processes, role separation |
+| **Hat-Based** | Custom workflows, multi-step processes, role separation |
 
-For this guide, we'll use traditional mode first, then show hat-based mode.
+Start with [Software Factory](#software-factory-mode-example) for the fastest closed-loop setup, or use traditional and hat-based modes below.
+
+## Software Factory Mode Example
+
+### 1. Scaffold Config
+
+```bash
+mkdir my-first-ralph-task
+cd my-first-ralph-task
+git init  # Ralph works best with git
+
+ralph factory init
+```
+
+This writes `COMPASS.md` and a concise `factory:` `ralph.yml` defaulting to `cli.backend: "claude"`. Edit `cli.backend` if you use another backend.
+
+### 2. Write `PROMPT.md`
+
+```markdown
+# Task: Build a Simple Calculator (Rust)
+
+Create a Rust calculator module with:
+- Functions: add, subtract, multiply, divide
+- Handle division by zero gracefully
+- Unit tests passing with `cargo test`
+```
+
+### 3. Preflight and Run
+
+```bash
+ralph preflight -c ralph.yml
+ralph run -P PROMPT.md
+```
+
+Inspect the expanded hats anytime with `ralph hats list -c ralph.yml` and `ralph hats validate -i -c ralph.yml`. See the [Software Factory guide](../guide/software-factory.md) for `--with-invariants` and `--parallel-verify`.
 
 ## Traditional Mode Example
 
@@ -233,6 +268,7 @@ kiro -p "Hello"
 
 ## Next Steps
 
+- Try [Software Factory](../guide/software-factory.md) for closed-loop verification, invariants, and parallel aspect verifiers
 - Learn about [Hats & Events](../concepts/hats-and-events.md)
 - Explore [Presets](../guide/presets.md) for your workflow
 - Master [Writing Prompts](../guide/prompts.md)

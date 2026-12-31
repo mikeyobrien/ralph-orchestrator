@@ -1,282 +1,139 @@
-# Loop Detection
+# Loop Detection & Stall Protection
 
-## Overview
+In Ralph Orchestrator (`v2.14.0`), stuck-loop protection operates across two complementary layers:
 
-Ralph Orchestrator includes automatic loop detection to prevent agents from getting stuck in repetitive cycles. This feature uses fuzzy string matching to compare recent agent outputs and detect when an agent is producing similar responses repeatedly.
+1. **Native engine `ProgressWatchdog`** (`crates/ralph-adapters/src/stall_detector.rs`) — Monitors normalized tool calls and lightweight workspace/events progress probes inside every iteration across CLI, PTY, ACP, and wave-worker executors, without relying on prompt prose.
+2. **Behavioral guardrails (`core.guardrails`)** — Remains the first-class user-facing prompt layer on top for workflow invariants (fresh context, search before assuming, backpressure, live testing, decision recording, atomic commits).
 
-## How It Works
+Loop-level termination checks (`LoopThrashing`, `LoopStale`, `ValidationFailure`, `MaxIterations`, `MaxScriptRuns`, `MaxRuntime`, `MaxCost`, `MaxTokens`) backstop both layers.
 
-The `SafetyGuard` class maintains a sliding window of the last 5 agent outputs. After each successful iteration, the current output is compared against this history using [rapidfuzz](https://github.com/rapidfuzz/RapidFuzz), a fast fuzzy string matching library.
+> **Note:** Earlier versions of this page described a legacy Python `SafetyGuard` class based on `rapidfuzz` output similarity. That mechanism is superseded in Ralph Orchestrator `v2.14.0` by the native Rust `ProgressWatchdog` and event-loop termination checks documented below.
 
-### Detection Algorithm
+## Native Engine `ProgressWatchdog`
 
-1. After each successful iteration, the agent's output is captured
-2. The output is compared against the last 5 stored outputs
-3. If any comparison exceeds the 90% similarity threshold, a loop is detected
-4. The current output is added to the history (oldest removed if at capacity)
-5. When a loop is detected, the orchestrator logs a warning and exits
+Configure `ProgressWatchdog` under `event_loop.stall_detection` (`StallDetectionConfig` in `crates/ralph-core/src/config.rs`):
 
-#### Sliding Window Visualization
-
-```
-                                         🔄 Sliding Window (deque maxlen=5)
-
-┌────────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐     ┌──────────┐  evicted   ╭───╮
-│ New Output │ ──> │ Output 5 │ ──> │ Output 4 │ ──> │ Output 3 │ ──> │ Output 2 │ ──> │ Output 1 │ ─────────> │ X │
-└────────────┘     └──────────┘     └──────────┘     └──────────┘     └──────────┘     └──────────┘            ╰───╯
+```yaml
+event_loop:
+  stall_detection:
+    enabled: true
+    max_identical_reads: 2
+    max_no_progress_tool_calls: 8
+    no_progress_timeout_secs: 120
+    max_stalls: 2
 ```
 
-<details>
-<summary>graph-easy source</summary>
+| Field | Default | Description |
+|-------|---------|-------------|
+| `enabled` | `true` | Enables intra-iteration stall detection. |
+| `max_identical_reads` | `2` | Maximum identical read-only tool calls without intervening progress (`0` disables). Trips at `max_identical_reads` consecutive identical reads (default `2`) **or** `max_identical_reads + 1` total identical reads since the last mutation/emit (default `3`), catching alternating `A → B → A → B` loops. Calibrated against 130 real `agy` NDJSON traces (2,451 tool calls, 0 false positives). |
+| `max_no_progress_tool_calls` | `8` | Maximum tool calls completed since the last progress token without any new evidence or mutation (`0` disables). |
+| `no_progress_timeout_secs` | `120` | Maximum wall-clock seconds since the last progress token while actively completing tool calls without progress (`0` disables). **Never interrupts a single slow in-flight build or test command mid-execution** — evaluated only when a tool completes without progress or on text output activity. |
+| `max_stalls` | `2` | Consecutive stalled iterations before terminating with `TerminationReason::LoopStalled` (effective minimum `1`). Resets to `0` on any non-stalled iteration. |
 
-```
-graph { label: "🔄 Sliding Window (deque maxlen=5)"; flow: east; }
-[ New Output ] -> [ Output 5 ] -> [ Output 4 ] -> [ Output 3 ] -> [ Output 2 ] -> [ Output 1 ]
-[ Output 1 ] -- evicted --> [ X ] { shape: rounded; }
-```
+### Failure Modes (`StallTrigger`)
 
-</details>
+| Trigger | Condition | Summary Format |
+|---------|-----------|----------------|
+| `IdenticalReadLoop` | Same normalized `(tool, path, start-end, query)` read `>= max_identical_reads` times consecutively or `>= max_identical_reads + 1` times total without mutation/emit | `identical read repeated {count}x: {signature}` |
+| `NoProgressToolCalls` | Completed tool calls since last progress token reach `max_no_progress_tool_calls` | `{calls} tool calls without progress (limit {limit})` |
+| `NoProgressTimeout` | Wall-clock time since last progress token reaches `no_progress_timeout_secs` while churning without progress | `{elapsed_secs}s elapsed without progress (limit {limit_secs}s)` |
 
-### Similarity Threshold
+### Tool Classification & Progress Signals
 
-The default threshold is **90% similarity** (0.9 ratio). This was chosen based on industry best practices:
+`ProgressWatchdog` normalizes backend tool aliases so read loops are caught identically across models:
 
-- **0.95**: Too strict - only catches nearly identical outputs
-- **0.90**: Balanced - catches repetitive patterns while allowing variation (recommended)
-- **0.85**: Loose - higher false positive rate
+- **Read** (`read`, `glob`, `grep`, `ls`) — e.g. `Read`, `read_file`, `view_file`, `grep_search`, `ripgrep`, `find_by_name`, `list_dir`. Canonical signature: `{norm_tool}:{path}:{start}-{end}:{query}`.
+- **Mutate** — e.g. `Edit`, `Write`, `MultiEdit`, `edit_file`, `write_file`, `replace_file_content`, `apply_patch`, `str_replace`, `fs_write`. Always resets progress and clears read/command loop state.
+- **Exec** — e.g. `Bash`, `run_command`, `shell`, `exec`, `execute_command`, `terminal`. Tracks command signature and hashed stdout outputs; commands containing `ralph emit` also reset progress when the events file advances or stdout contains `Event emitted:`.
+- **Other** — Any other tool checks the workspace fingerprint on completion.
 
-#### Decision Flow
+Any of the following counts as real progress:
 
-```
-              🔍 Loop Detection Decision
+- A mutating tool call or completion
+- A changed workspace fingerprint (`.ralph/events.jsonl` or `.ralph/current-events` target size+mtime, `git rev-parse --verify HEAD`, `git status --porcelain=v1`, plus size+mtime of up to 64 dirty files)
+- A `ralph emit` advancing the events file or returning `Event emitted:`
+- A **distinct new** read signature (resets `no_progress_tool_calls` and the clock while retaining `seen_reads` so alternating `A → B → A → B` loops remain detectable until mutation/emit)
+- A **novel stdout hash** for a shell command signature
 
-                         ╭────────────────────╮
-                         │   Current Output   │
-                         ╰────────────────────╯
-                           │
-                           │
-                           ∨
-                         ┌────────────────────┐
-                         │ Compare to History │ <┐
-                         └────────────────────┘  │
-                           │                     │
-                           │                     │
-                           ∨                     │
-╔═══════════════╗  yes   ┌────────────────────┐  │
-║ LOOP DETECTED ║ <───── │   ratio >= 90%?    │  │ yes
-╚═══════════════╝        └────────────────────┘  │
-                           │                     │
-                           │ no                  │
-                           ∨                     │
-                         ┌────────────────────┐  │
-                         │   More outputs?    │ ─┘
-                         └────────────────────┘
-                           │
-                           │ no
-                           ∨
-                         ┌────────────────────┐
-                         │   Add to History   │
-                         └────────────────────┘
-                           │
-                           │
-                           ∨
-                         ╭────────────────────╮
-                         │      Continue      │
-                         ╰────────────────────╯
-```
+For plain-text streams (`OutputFormat::Text`), `on_text_activity()` never trips on silence or tool counts: it only checks the workspace/events fingerprint when output arrives, tripping `NoProgressTimeout` if active churning output exceeds `no_progress_timeout_secs` with no workspace/events change.
 
-<details>
-<summary>graph-easy source</summary>
+## Executor Coverage
 
-```
-graph { label: "🔍 Loop Detection Decision"; flow: south; }
-[ Current Output ] { shape: rounded; } -> [ Compare to History ]
-[ Compare to History ] -> [ ratio >= 90%? ]
-[ ratio >= 90%? ] -- yes --> [ LOOP DETECTED ] { border: double; }
-[ ratio >= 90%? ] -- no --> [ More outputs? ]
-[ More outputs? ] -- yes --> [ Compare to History ]
-[ More outputs? ] -- no --> [ Add to History ]
-[ Add to History ] -> [ Continue ] { shape: rounded; }
-```
+`ProgressWatchdog` runs uniformly across all execution paths:
 
-</details>
+| Executor | Source | Wiring |
+|----------|--------|--------|
+| `CliExecutor` | `crates/ralph-adapters/src/cli_executor.rs` | Configured via `set_stall_detection(config, workspace_root)`; wraps stream handlers with `WatchdogStreamHandler` / `WatchdogOnlyHandler`. |
+| `PtyExecutor` | `crates/ralph-adapters/src/pty_executor.rs` | Configured via `set_stall_detection(Option<StallDetectionConfig>)`; tracks live stream events and returns `TerminationType::Stalled` on trip. |
+| `AcpExecutor` | `crates/ralph-adapters/src/acp_executor.rs` | Configured via `set_stall_detection(Option<StallDetectionConfig>)`; feeds `AcpEvent::ToolCall` and `AcpEvent::ToolResult` directly into the watchdog. |
+| Wave workers | `crates/ralph-cli/src/loop_runner.rs` & `swarm_runner.rs` | `WaveStreamWatchdogState::observe_line()` feeds PTY output lines into `ProgressWatchdog` and triggers `terminate_wave_worker_pty_group()` (`SIGTERM` → 2s `waitid(..., WNOWAIT)` → `SIGKILL` to `-pgid`) on trip. |
 
-## Example
+## 1-Strike Recovery Hint
 
-```python
-# Example of how loop detection works internally
+When a single iteration stalls, Ralph gives the agent a recovery attempt before terminating the loop:
 
-from rapidfuzz import fuzz
+1. `process_stalled_output()` increments `iteration` (and `script_runs` for script iterations) and `consecutive_stalls`, records `last_stall_reason`, and intentionally **does not** increment `consecutive_failures`. With the default `max_stalls: 2`, a single stall always recovers once unless a hard budget limit is hit first.
+2. Unread partial events from the stalled iteration are discarded.
+3. `publish_hat_stalled()` queues a one-line recovery hint prepended to the next prompt:
+   ```text
+   [Engine stall detector] Previous iteration stopped (<reason>). Change approach — do not repeat the same read/tool call — or emit loop.cancel if blocked.
+   ```
+4. If a hat subscribes to `<hat>.stalled`, Ralph publishes `<hat>.stalled` with JSON `{ "hat", "reason", "discarded_events", "consecutive_stalls" }`. Otherwise it publishes `task.resume` targeted back to the stalled hat (multi-hat mode) or to Ralph (solo/default mode).
+5. Any subsequent non-stalled iteration resets `consecutive_stalls` to `0`.
+6. Reaching `consecutive_stalls >= max_stalls.max(1)` terminates with `TerminationReason::LoopStalled` (`loop_stalled`, exit code `1`).
 
-# Agent outputs from iterations 1-3
-outputs = [
-    "Let me check the database for user information...",
-    "I'll query the database to find the user data...",
-    "Checking the database for user information...",  # Similar to #1
-]
+## Behavioral Guardrails (`core.guardrails`)
 
-# Similarity check
-ratio = fuzz.ratio(outputs[0], outputs[2]) / 100.0
-# Result: ~0.91 (91% similar) - LOOP DETECTED
+`ProgressWatchdog` catches objective no-progress mechanics; `core.guardrails` stays the first-class layer for behavioral guidance injected into every prompt:
+
+```yaml
+core:
+  guardrails:
+    - "Fresh context each iteration - scratchpad is memory"
+    - "Don't assume 'not implemented' - search first"
+    - "Backpressure is law - tests/typecheck/lint/audit must pass"
+    - "When behavior is runnable or user-facing, exercise the real app with the strongest available harness (Playwright, tmux, real CLI/API) and try at least one adversarial path before reporting done"
+    - "Make reversible decisions yourself and record consequential ones in .ralph/agent/decisions.md"
+    - "Commit atomically - one logical change per commit, capture the why"
 ```
 
-## Configuration
+Customize `core.guardrails` to capture project-specific conventions without disabling `stall_detection`.
 
-Currently, loop detection uses fixed parameters:
+## Loop Termination Reasons
 
-| Parameter        | Value | Description                          |
-| ---------------- | ----- | ------------------------------------ |
-| `loop_threshold` | 0.9   | Similarity threshold (90%)           |
-| `recent_outputs` | 5     | Number of outputs to compare against |
+All `TerminationReason` variants in `crates/ralph-core/src/event_loop/mod.rs`:
 
-Future versions may expose these as configuration options.
-
-## Interaction with Other Safety Features
-
-Loop detection works alongside other safety mechanisms:
-
-1. **Iteration Limit**: Maximum iterations (default: 100)
-2. **Runtime Limit**: Maximum time (default: 4 hours)
-3. **Cost Limit**: Maximum cost (default: $10)
-4. **Consecutive Failure Limit**: Max failures in a row (default: 5)
-5. **Loop Detection**: Similarity-based output comparison
-
-The orchestrator exits when **any** of these conditions are met.
-
-### Integration Architecture
-
-The following diagram shows how loop detection integrates with the main orchestration loop:
-
-```
-            ⚙️ SafetyGuard in Orchestration Loop
-
-                               ╭─────────────────────╮
-  ┌──────────────────────────> │   Start Iteration   │ <┐
-  │                            ╰─────────────────────╯  │
-  │                              │                      │
-  │                              │                      │
-  │                              ∨                      │
-  │                            ┌─────────────────────┐  │
-  │                            │ SafetyGuard.check() │  │
-  │                            └─────────────────────┘  │
-  │                              │                      │
-  │                              │                      │
-  │                              ∨                      │
-  │  ╔════════════════╗  no    ┌─────────────────────┐  │
-  │  ║  STOP: Limit   ║ <───── │     Limits OK?      │  │
-  │  ╚════════════════╝        └─────────────────────┘  │
-  │                              │                      │
-  │                              │ yes                  │
-  │                              ∨                      │
-  │                            ┌─────────────────────┐  │
-  │                            │  Check Completion   │  │
-  │                            └─────────────────────┘  │
-  │                              │                      │
-  │                              │                      │
-  │                              ∨                      │
-  │  ╔════════════════╗  yes   ┌─────────────────────┐  │
-  │  ║   STOP: Done   ║ <───── │   TASK_COMPLETE?    │  │ no
-  │  ╚════════════════╝        └─────────────────────┘  │
-  │                              │                      │
-  └────┐                         │ no                   │
-       │                         ∨                      │
-       │                       ┌─────────────────────┐  │
-       │                       │    Execute Agent    │  │
-       │                       └─────────────────────┘  │
-       │                         │                      │
-       │                         │                      │
-       │                         ∨                      │
-     ┌────────────────┐  no    ┌─────────────────────┐  │
-     │ Handle Failure │ <───── │      Success?       │  │
-     └────────────────┘        └─────────────────────┘  │
-                                 │                      │
-                                 │ yes                  │
-                                 ∨                      │
-                               ┌─────────────────────┐  │
-                               │    detect_loop()    │  │
-                               └─────────────────────┘  │
-                                 │                      │
-                                 │                      │
-                                 ∨                      │
-                               ┌─────────────────────┐  │
-                               │     Loop Found?     │ ─┘
-                               └─────────────────────┘
-                                 │
-                                 │ yes
-                                 ∨
-                               ╔═════════════════════╗
-                               ║     STOP: Loop      ║
-                               ╚═════════════════════╝
-```
-
-<details>
-<summary>graph-easy source</summary>
-
-```
-graph { label: "⚙️ SafetyGuard in Orchestration Loop"; flow: south; }
-[ Start Iteration ] { shape: rounded; } -> [ SafetyGuard.check() ]
-[ SafetyGuard.check() ] -> [ Limits OK? ]
-[ Limits OK? ] -- no --> [ STOP: Limit ] { border: double; }
-[ Limits OK? ] -- yes --> [ Check Completion ]
-[ Check Completion ] -> [ TASK_COMPLETE? ]
-[ TASK_COMPLETE? ] -- yes --> [ STOP: Done ] { border: double; }
-[ TASK_COMPLETE? ] -- no --> [ Execute Agent ]
-[ Execute Agent ] -> [ Success? ]
-[ Success? ] -- no --> [ Handle Failure ]
-[ Handle Failure ] -> [ Start Iteration ]
-[ Success? ] -- yes --> [ detect_loop() ]
-[ detect_loop() ] -> [ Loop Found? ]
-[ Loop Found? ] -- yes --> [ STOP: Loop ] { border: double; }
-[ Loop Found? ] -- no --> [ Start Iteration ]
-```
-
-</details>
-
-## When Loop Detection Triggers
-
-Loop detection helps in these scenarios:
-
-- **Agent stuck on same task**: Repeatedly attempting the same action
-- **Oscillation**: Agent switching between two similar approaches
-- **API errors**: Consistent retry messages
-- **Placeholder responses**: Agent returning similar "working on it" messages
-
-## Logging
-
-When loop detection triggers, you'll see:
-
-```
-WARNING - Loop detected: 92.3% similarity to previous output
-WARNING - Breaking loop due to repetitive agent outputs
-```
-
-## Resetting Loop Detection
-
-The loop detection history is automatically cleared when:
-
-- A new orchestration session starts
-- `SafetyGuard.reset()` is called
-- The orchestrator completes (success or failure)
-
-## Dependencies
-
-Loop detection requires the `rapidfuzz` package:
-
-```bash
-pip install "rapidfuzz>=3.0.0,<4.0.0"
-```
-
-If rapidfuzz is not installed, loop detection is gracefully skipped with a debug log message.
+| Variant | `as_str()` | Exit Code | Trigger |
+|---------|------------|-----------|---------|
+| `CompletionPromise` | `completed` | `0` | Completion promise accepted (after any configured gate) |
+| `Cancelled` | `cancelled` | `0` | Graceful cancel via `cancellation_promise` (e.g. `loop.cancel`) |
+| `ConsecutiveFailures` | `consecutive_failures` | `1` | `consecutive_failures >= max_consecutive_failures` (default `5`) |
+| `LoopThrashing` | `loop_thrashing` | `1` | Abandoned task redispatched `>= 3` times |
+| `LoopStale` | `loop_stale` | `1` | Same event signature emitted `>= 3` times consecutively |
+| `LoopStalled` | `loop_stalled` | `1` | `consecutive_stalls >= max_stalls.max(1)` (default `2`) |
+| `ValidationFailure` | `validation_failure` | `1` | `>= 3` consecutive malformed JSONL lines in events file |
+| `Stopped` | `stopped` | `1` | `.ralph/stop-requested` sentinel present |
+| `WorkspaceGone` | `workspace_gone` | `1` | Workspace directory removed externally |
+| `MaxIterations` | `max_iterations` | `2` | Model iterations reach `max_iterations` (default `100`; script runs excluded) |
+| `MaxScriptRuns` | `max_script_runs` | `2` | Script hat runs reach `max_script_runs` (default `500`) |
+| `MaxRuntime` | `max_runtime` | `2` | Elapsed time reaches `max_runtime_seconds` (default `14400` / 4h) |
+| `MaxCost` | `max_cost` | `2` | Cumulative cost reaches `max_cost_usd` |
+| `MaxTokens` | `max_tokens` | `2` | Cumulative effective tokens reach `event_loop.swarm.max_tokens` |
+| `RestartRequested` | `restart_requested` | `3` | `.ralph/restart-requested` sentinel present |
+| `Interrupted` | `interrupted` | `130` | `SIGINT` / `SIGTERM` |
 
 ## Best Practices
 
-1. **Monitor for loops**: Watch for loop detection warnings in logs
-2. **Improve prompts**: If loops occur frequently, refine your task description
-3. **Check task completeness**: Ensure tasks have clear completion criteria
-4. **Use completion markers**: Add `- [x] TASK_COMPLETE` when done
+1. **Leave `stall_detection.enabled: true` by default.** Only tune thresholds upward if a specialized workflow intentionally re-reads the same file without mutations, or set an individual threshold to `0` to disable just that check.
+2. **Subscribe to `<hat>.stalled` for custom recovery.** Otherwise Ralph falls back cleanly to `task.resume` with the `[Engine stall detector]` feedback note.
+3. **Budget script hats separately.** Use `event_loop.max_script_runs` (default `500`) to bound deterministic script-hat loops, since script iterations do not consume `max_iterations`.
+4. **Use `event_loop.swarm.max_tokens` for token ceilings.** Parallel waves and sequential iterations both count toward `max_tokens` (`TerminationReason::MaxTokens`).
 
 ## Related Topics
 
-- [Safety Mechanisms](../guide/overview.md#safety-features)
+- [Agent Waves & Bounded Swarms](agent-waves.md) — Parallel worker watchdogs, process-group cleanup, and `max_tokens`
+- [Event System Design](event-system.md) — `gates:`, `default_publishes`, scope enforcement, and script caps
+- [Safety Mechanisms](../guide/overview.md#3-safety-mechanisms)
 - [Troubleshooting](../reference/troubleshooting.md)
 - [Glossary: Loop Detection](../reference/glossary.md#l)

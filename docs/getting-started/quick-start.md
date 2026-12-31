@@ -2,6 +2,28 @@
 
 Run your first Ralph orchestration in about 10 minutes.
 
+## Fastest Path: Software Factory (3 Steps)
+
+Once Ralph and a backend CLI (e.g. `claude`) are installed:
+
+```bash
+# 1. Scaffold COMPASS.md and a concise factory: ralph.yml
+ralph factory init
+
+# 2. Write PROMPT.md (edit cli.backend in ralph.yml if not using claude)
+cat > PROMPT.md << 'EOF'
+Build a markdown to HTML converter with input/output file arguments and tests.
+EOF
+
+# 3. Preflight and run
+ralph preflight -c ralph.yml
+ralph run -P PROMPT.md
+```
+
+See the [Software Factory guide](../guide/software-factory.md) for `--with-invariants`, `--parallel-verify`, inspecting compiled hats, and safe overrides.
+
+For a full walkthrough starting from installation and traditional/custom hat configs, follow the steps below.
+
 ## 1. Install Ralph
 
 If you haven't installed Ralph yet, follow the full [Installation](installation.md) guide.
@@ -163,6 +185,7 @@ Build a markdown to HTML converter:
 
 ## Next Steps
 
+- Read the [Software Factory guide](../guide/software-factory.md) for closed-loop verification workflows
 - Read [Your First Task](first-task.md) for a detailed walkthrough
 - Understand [Concepts](../concepts/index.md) like hats and events
 - Explore [Presets](../guide/presets.md) for common workflows
