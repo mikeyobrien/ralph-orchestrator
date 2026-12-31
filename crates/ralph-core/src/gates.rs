@@ -308,6 +308,24 @@ impl<E: HookExecutorContract> GateCommandRunner for HookGateCommandRunner<E> {
         // stdin lets a large payload fill the pipe before the executor starts
         // its output collectors and timeout, which deadlocks a chatty command.
         let stdin_payload = serde_json::json!({ "topic": request.event_topic });
+        let mut env = request.env;
+        if let Ok(current_exe) = std::env::current_exe() {
+            if let Some(bin_dir) = current_exe.parent() {
+                let mut paths = vec![bin_dir.to_path_buf()];
+                let existing = env
+                    .get("PATH")
+                    .map(std::ffi::OsString::from)
+                    .or_else(|| std::env::var_os("PATH"));
+                if let Some(existing) = existing {
+                    paths.extend(std::env::split_paths(&existing));
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    env.insert("PATH".to_string(), joined.to_string_lossy().into_owned());
+                }
+            }
+            env.entry("RALPH_BIN".to_string())
+                .or_insert_with(|| current_exe.to_string_lossy().into_owned());
+        }
         let result = self
             .executor
             .run(HookRunRequest {
@@ -316,7 +334,7 @@ impl<E: HookExecutorContract> GateCommandRunner for HookGateCommandRunner<E> {
                 command: request.command,
                 workspace_root: request.workspace_root,
                 cwd: None,
-                env: request.env,
+                env,
                 timeout_seconds: request.timeout_seconds,
                 max_output_bytes: GATE_COMMAND_MAX_OUTPUT_BYTES,
                 stdin_payload,
@@ -1673,5 +1691,27 @@ mod tests {
         let env_payload = &calls[0].env["RALPH_EVENT_PAYLOAD"];
         assert!(!env_payload.contains('\0'));
         assert_eq!(env_payload.len(), GATE_EVENT_PAYLOAD_ENV_MAX_BYTES);
+    }
+
+    #[test]
+    fn hook_gate_runner_prepends_current_exe_dir_and_sets_ralph_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = HookGateCommandRunner::new();
+        let ctx = hook_context(&dir, &runner);
+        let exe = std::env::current_exe().unwrap();
+        let exe_dir = exe.parent().unwrap().to_string_lossy().into_owned();
+        let script = format!(
+            "test \"$RALPH_BIN\" = '{}' && case \"$PATH\" in '{}:'*|'{exe_dir}') exit 0;; *) exit 1;; esac",
+            exe.display(),
+            exe_dir
+        );
+        let check = gate(vec![GateRequirement::Command(CommandRequirement {
+            command: ["sh", "-c", &script]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            timeout: Some(5),
+        })]);
+        assert!(evaluate(&check, "LOOP_COMPLETE", "", &ctx).is_ok());
     }
 }

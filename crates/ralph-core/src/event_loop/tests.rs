@@ -1310,6 +1310,12 @@ fn publishing_hat(
         disallowed_tools: vec![],
         timeout: None,
         concurrency: 1,
+        max_in_flight: None,
+        token_budget: None,
+        wall_budget_secs: None,
+        scale: None,
+        isolation: crate::config::IsolationMode::default(),
+        requires_seen: vec![],
         aggregate: None,
         run: None,
     }
@@ -3529,6 +3535,108 @@ fn test_termination_reason_strings_and_flags() {
 }
 
 #[test]
+fn test_stall_recovery_then_loop_stalled_multi_hat_and_reset() {
+    let yaml = r#"
+event_loop:
+  starting_event: "build.start"
+  max_consecutive_failures: 1
+  stall_detection:
+    enabled: true
+    max_stalls: 2
+hats:
+  builder:
+    name: "Builder"
+    triggers: ["build.start"]
+    publishes: ["verify.ready"]
+"#;
+    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+    let mut event_loop = EventLoop::new(config);
+    let builder = HatId::new("builder");
+    let ralph = HatId::new("ralph");
+
+    // 1st stall must NOT terminate (even though max_consecutive_failures=1).
+    let term1 =
+        event_loop.process_stalled_output(&builder, "identical read repeated 2x: read:a.rs:-:");
+    assert_eq!(term1, None);
+    assert_eq!(event_loop.state().consecutive_stalls, 1);
+
+    let event =
+        event_loop.publish_hat_stalled(&builder, "identical read repeated 2x: read:a.rs:-:", 2);
+    assert_eq!(event.topic.as_str(), "task.resume");
+    assert_eq!(event.target.as_ref(), Some(&builder));
+
+    let prompt = event_loop.build_prompt(&ralph).expect("recovery prompt");
+    assert!(
+        prompt.contains("[Engine stall detector] Previous iteration stopped (identical read repeated 2x: read:a.rs:-:). Change approach — do not repeat the same read/tool call — or emit loop.cancel if blocked."),
+        "prompt missing stall feedback line:\n{prompt}"
+    );
+
+    // A non-stalled iteration resets consecutive_stalls to 0.
+    assert_eq!(event_loop.process_output(&ralph, "ok", true), None);
+    assert_eq!(event_loop.state().consecutive_stalls, 0);
+    assert_eq!(event_loop.state().last_stall_reason, None);
+
+    // Two consecutive stalls terminate with LoopStalled.
+    assert_eq!(
+        event_loop.process_stalled_output(&builder, "8 tool calls without progress (limit 8)"),
+        None
+    );
+    assert_eq!(
+        event_loop.process_stalled_output(&builder, "8 tool calls without progress (limit 8)"),
+        Some(TerminationReason::LoopStalled)
+    );
+    assert_eq!(TerminationReason::LoopStalled.exit_code(), 1);
+    assert_eq!(TerminationReason::LoopStalled.as_str(), "loop_stalled");
+}
+
+#[test]
+fn test_stall_publishes_hat_stalled_when_subscribed_and_solo_recovery() {
+    let yaml = r#"
+event_loop:
+  starting_event: "build.start"
+  stall_detection:
+    enabled: true
+    max_stalls: 2
+hats:
+  builder:
+    name: "Builder"
+    triggers: ["build.start"]
+    publishes: ["verify.ready"]
+  recovery:
+    name: "Recovery"
+    triggers: ["builder.stalled"]
+    publishes: ["build.start"]
+"#;
+    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+    let mut event_loop = EventLoop::new(config);
+    let builder = HatId::new("builder");
+    assert_eq!(
+        event_loop.process_stalled_output(&builder, "identical read repeated 2x: read:x.rs:-:"),
+        None
+    );
+    let ev =
+        event_loop.publish_hat_stalled(&builder, "identical read repeated 2x: read:x.rs:-:", 1);
+    assert_eq!(ev.topic.as_str(), "builder.stalled");
+    let parsed: serde_json::Value = serde_json::from_str(&ev.payload).unwrap();
+    assert_eq!(parsed["hat"], "builder");
+    assert_eq!(parsed["discarded_events"], 1);
+    assert_eq!(parsed["consecutive_stalls"], 1);
+
+    // Solo mode recovery injects the feedback line cleanly.
+    let mut solo = EventLoop::new(RalphConfig::default());
+    let ralph = HatId::new("ralph");
+    assert_eq!(
+        solo.process_stalled_output(&ralph, "120s elapsed without progress (limit 120s)"),
+        None
+    );
+    let solo_ev = solo.publish_hat_stalled(&ralph, "120s elapsed without progress (limit 120s)", 0);
+    assert_eq!(solo_ev.topic.as_str(), "task.resume");
+    assert!(solo_ev.target.is_none());
+    let solo_prompt = solo.build_prompt(&ralph).expect("solo recovery prompt");
+    assert!(solo_prompt.contains("[Engine stall detector] Previous iteration stopped (120s elapsed without progress (limit 120s))."));
+}
+
+#[test]
 fn test_has_pending_human_events_detects_guidance() {
     let mut event_loop = EventLoop::new(RalphConfig::default());
     event_loop
@@ -3607,6 +3715,57 @@ hats:
 
     let ralph_id = HatId::new("ralph");
     let ralph_pending = event_loop.bus.peek_pending(&ralph_id);
+    assert!(ralph_pending.is_none_or(|events| events.is_empty()));
+}
+
+#[test]
+fn test_inject_fallback_event_targets_last_active_hat_in_multi_hat_mode() {
+    let yaml = r#"
+event_loop:
+  starting_event: "work.start"
+  enforce_hat_scope: true
+hats:
+  builder:
+    name: "Builder"
+    triggers: ["work.start"]
+    publishes: ["verify.ready"]
+    default_publishes: "verify.ready"
+  verify_gate:
+    name: "Verify Gate"
+    triggers: ["verify.ready"]
+    publishes: ["checks.green"]
+    run: "true"
+"#;
+    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+    let mut event_loop = EventLoop::new(config);
+
+    // Simulate multi-hat execution where next_hat() returned "ralph" while
+    // `builder` was the active custom hat, and the backend exited non-zero.
+    event_loop.state.last_active_hat_ids = vec![HatId::new("builder")];
+    event_loop.process_output(&HatId::new("ralph"), "", false);
+
+    assert!(event_loop.inject_fallback_event());
+
+    let builder_id = HatId::new("builder");
+    let pending = event_loop
+        .bus
+        .peek_pending(&builder_id)
+        .expect("builder should receive targeted recovery event");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].topic.as_str(), "task.resume");
+    assert_eq!(
+        pending[0].target.as_ref().map(|id| id.as_str()),
+        Some("builder")
+    );
+    assert!(
+        pending[0].payload.contains("exited non-zero"),
+        "Fallback payload should note non-zero exit: {}",
+        pending[0].payload
+    );
+
+    // Active hat resolution stays scoped to builder — zero catch-all `ralph` leak.
+    assert_eq!(event_loop.get_active_hat_id().as_str(), "builder");
+    let ralph_pending = event_loop.bus.peek_pending(&HatId::new("ralph"));
     assert!(ralph_pending.is_none_or(|events| events.is_empty()));
 }
 
@@ -3705,6 +3864,12 @@ fn test_guidance_persists_to_custom_global_scratchpad_when_hat_scratchpad_disabl
             disallowed_tools: vec![],
             timeout: None,
             concurrency: 1,
+            max_in_flight: None,
+            token_budget: None,
+            wall_budget_secs: None,
+            scale: None,
+            isolation: crate::config::IsolationMode::default(),
+            requires_seen: vec![],
             aggregate: None,
             run: None,
         },
@@ -4669,4 +4834,188 @@ fn test_text_fallback_completions_succeeds_when_all_checks_pass() {
         Some(TerminationReason::CompletionPromise),
         "Text fallback completion should succeed when all safety checks pass"
     );
+}
+
+#[test]
+fn test_isolated_reviewer_scratchpad_excludes_builder_notes_and_logs_isolation() {
+    use std::fs;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let global_scratchpad = temp_dir.path().join(".ralph/agent/scratchpad.md");
+    let reviewer_scratchpad = temp_dir.path().join(".ralph/agent/reviewer.md");
+    fs::create_dir_all(global_scratchpad.parent().unwrap()).unwrap();
+    let builder_secret = "BUILDER_INTERNAL_NOTES_DO_NOT_LEAK_414";
+    fs::write(&global_scratchpad, format!("# Plan\n- {builder_secret}\n")).unwrap();
+    fs::write(&reviewer_scratchpad, "# Review checklist\n- Check diffs\n").unwrap();
+
+    let yaml = format!(
+        r#"
+core:
+  scratchpad:
+    enabled: true
+    path: {}
+memories:
+  enabled: false
+tasks:
+  enabled: false
+hats:
+  builder:
+    name: Builder
+    description: Implements changes
+    triggers: ["build.task"]
+    publishes: ["review.ready"]
+    instructions: "Implement the task."
+  reviewer:
+    name: Reviewer
+    description: Reviews changes independently
+    triggers: ["review.ready"]
+    publishes: ["review.done"]
+    scratchpad:
+      path: {}
+    instructions: "Review independently."
+"#,
+        global_scratchpad.display(),
+        reviewer_scratchpad.display()
+    );
+    let mut config: RalphConfig = serde_yaml::from_str(&yaml).unwrap();
+    config.core.workspace_root = temp_dir.path().to_path_buf();
+    let diagnostics = crate::DiagnosticsCollector::with_enabled(temp_dir.path(), true).unwrap();
+    let mut event_loop = EventLoop::with_diagnostics(config, diagnostics);
+
+    // 1. Builder inherits global scratchpad and sees its notes.
+    event_loop
+        .bus
+        .publish(Event::new("build.task", "ship feature"));
+    let builder_prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+    assert!(
+        builder_prompt.contains(builder_secret),
+        "builder prompt must include global scratchpad notes"
+    );
+    event_loop.log_prompt(1, "builder", &builder_prompt);
+
+    // 2. Reviewer uses its isolated scratchpad path and sees NONE of builder's notes.
+    event_loop
+        .bus
+        .publish(Event::new("review.ready", "feature ready"));
+    let reviewer_prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+    assert!(
+        !reviewer_prompt.contains(builder_secret),
+        "reviewer prompt must exclude builder scratchpad notes:\n{reviewer_prompt}"
+    );
+    assert!(
+        reviewer_prompt.contains("Check diffs"),
+        "reviewer prompt should include its own isolated scratchpad"
+    );
+    event_loop.log_prompt(2, "reviewer", &reviewer_prompt);
+
+    // 3. Diagnostics prompt log surfaces scratchpad isolation explicitly.
+    let prompt_log = fs::read_to_string(
+        event_loop
+            .diagnostics
+            .session_dir()
+            .unwrap()
+            .join("prompt-log.md"),
+    )
+    .unwrap();
+    assert!(
+        prompt_log.contains(&format!(
+            "Scratchpad: enabled ({})",
+            global_scratchpad.display()
+        )),
+        "prompt-log.md must record builder's scratchpad path:\n{prompt_log}"
+    );
+    assert!(
+        prompt_log.contains(&format!(
+            "Scratchpad: enabled ({})",
+            reviewer_scratchpad.display()
+        )),
+        "prompt-log.md must record reviewer's isolated scratchpad path:\n{prompt_log}"
+    );
+}
+
+#[test]
+fn test_disabled_reviewer_scratchpad_preserves_global_for_builder() {
+    use std::fs;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let global_scratchpad = temp_dir.path().join(".ralph/agent/scratchpad.md");
+    fs::create_dir_all(global_scratchpad.parent().unwrap()).unwrap();
+    let builder_secret = "BUILDER_PRIVATE_REASONING_414";
+    fs::write(&global_scratchpad, format!("# Notes\n- {builder_secret}\n")).unwrap();
+
+    let yaml = format!(
+        r#"
+core:
+  scratchpad:
+    enabled: true
+    path: {}
+memories:
+  enabled: false
+tasks:
+  enabled: false
+hats:
+  builder:
+    name: Builder
+    description: Implements changes
+    triggers: ["build.task"]
+    publishes: ["review.ready"]
+    instructions: "Implement the task."
+  reviewer:
+    name: Reviewer
+    description: Reviews changes with fresh context
+    triggers: ["review.ready"]
+    publishes: ["review.done"]
+    scratchpad:
+      enabled: false
+    instructions: "Inspect the diff directly."
+"#,
+        global_scratchpad.display()
+    );
+    let mut config: RalphConfig = serde_yaml::from_str(&yaml).unwrap();
+    config.core.workspace_root = temp_dir.path().to_path_buf();
+    let diagnostics = crate::DiagnosticsCollector::with_enabled(temp_dir.path(), true).unwrap();
+    let mut event_loop = EventLoop::with_diagnostics(config, diagnostics);
+
+    // Builder still gets global scratchpad notes.
+    event_loop
+        .bus
+        .publish(Event::new("build.task", "implement"));
+    let builder_prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+    assert!(builder_prompt.contains(builder_secret));
+    assert!(builder_prompt.contains("<scratchpad"));
+
+    // Reviewer has scratchpad disabled: no <scratchpad> block and none of builder's notes.
+    event_loop.bus.publish(Event::new("review.ready", "review"));
+    let reviewer_prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+    assert!(
+        !reviewer_prompt.contains(builder_secret),
+        "disabled reviewer scratchpad must exclude builder notes:\n{reviewer_prompt}"
+    );
+    assert!(
+        !reviewer_prompt.contains("<scratchpad"),
+        "disabled reviewer scratchpad must omit <scratchpad> block:\n{reviewer_prompt}"
+    );
+    event_loop.log_prompt(2, "reviewer", &reviewer_prompt);
+
+    let prompt_log = fs::read_to_string(
+        event_loop
+            .diagnostics
+            .session_dir()
+            .unwrap()
+            .join("prompt-log.md"),
+    )
+    .unwrap();
+    assert!(
+        prompt_log.contains("Scratchpad: disabled (fresh context)"),
+        "prompt-log.md must mark fresh-context reviewer explicitly:\n{prompt_log}"
+    );
+
+    // Subsequent builder activation still has the global scratchpad enabled.
+    event_loop
+        .bus
+        .publish(Event::new("build.task", "follow-up fix"));
+    let next_builder_prompt = event_loop.build_prompt(&HatId::new("ralph")).unwrap();
+    assert!(next_builder_prompt.contains(builder_secret));
 }

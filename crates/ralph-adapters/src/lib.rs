@@ -41,10 +41,12 @@ mod cli_backend;
 mod cli_executor;
 mod copilot_stream;
 mod json_rpc_handler;
+mod opencode_stream;
 mod pi_family;
 mod pty_executor;
 pub mod pty_handle;
 mod runtime_env;
+mod stall_detector;
 mod stream_handler;
 pub mod text_renderer;
 pub mod tool_preview;
@@ -58,13 +60,18 @@ pub use auto_detect::{
     NoBackendError, default_priority, detect_backend, detect_backend_default, is_backend_available,
 };
 pub use claude_stream::{
-    AssistantMessage, ClaudeStreamEvent, ClaudeStreamParser, ContentBlock, Usage, UserContentBlock,
-    UserMessage,
+    AssistantMessage, ClaudeSessionMetrics, ClaudeStreamEvent, ClaudeStreamParser, ContentBlock,
+    Usage, UserContentBlock, UserMessage,
 };
 pub use cli_backend::{BackendConstructError, CliBackend, OutputFormat, PromptMode};
 pub use cli_executor::{CliExecutor, ExecutionResult};
 pub use copilot_stream::{CopilotAssistantMessage, CopilotStreamEvent, CopilotStreamParser};
 pub use json_rpc_handler::{JsonRpcStreamHandler, stdout_json_rpc_handler};
+pub use opencode_stream::{
+    OpenCodeCacheTokens, OpenCodeSessionMetrics, OpenCodeStepFinishPart, OpenCodeStreamEvent,
+    OpenCodeStreamParser, OpenCodeTextPart, OpenCodeTokens, OpenCodeToolPart, OpenCodeToolState,
+    dispatch_opencode_stream_event,
+};
 pub use pi_family::{
     PiFamilyAssistantEvent, PiFamilyContentBlock, PiFamilyCost, PiFamilyEvent,
     PiFamilySessionState, PiFamilyStreamParser, PiFamilyToolResult, PiFamilyTurnMessage,
@@ -74,6 +81,9 @@ pub use pty_executor::{
     CtrlCAction, CtrlCState, PtyConfig, PtyExecutionResult, PtyExecutor, TerminationType,
 };
 pub use pty_handle::{ControlCommand, PtyHandle};
+pub use stall_detector::{
+    ProgressWatchdog, StallTrigger, WatchdogOnlyHandler, WatchdogStreamHandler,
+};
 pub use stream_handler::{
     ConsoleStreamHandler, PrettyStreamHandler, QuietStreamHandler, SessionResult, StreamHandler,
     TuiStreamHandler,

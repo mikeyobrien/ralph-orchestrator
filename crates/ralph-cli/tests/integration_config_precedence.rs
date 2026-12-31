@@ -326,14 +326,14 @@ fn test_builtin_hats_source_overrides_combined_config_hats() {
         .filter_map(|h| h["name"].as_str())
         .collect();
 
-    // builtin:code-assist defines planner and builder hats with display names
-    assert!(
-        names.iter().any(|name| name.contains("Planner")),
-        "expected planner hat from builtin:code-assist; got: {names:?}"
-    );
+    // builtin:code-assist defines builder and reviewer hats with display names
     assert!(
         names.iter().any(|name| name.contains("Builder")),
         "expected builder hat from builtin:code-assist; got: {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name.contains("Reviewer")),
+        "expected reviewer hat from builtin:code-assist; got: {names:?}"
     );
 
     // The combined config's "myplanner" hat must have been replaced

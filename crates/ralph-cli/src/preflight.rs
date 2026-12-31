@@ -339,13 +339,16 @@ async fn load_core_value(
         }
     };
 
-    let mut merged = config_resolution::default_core_value()?;
+    let mut explicit = Value::Mapping(Mapping::new());
     if let Some((user_value, _)) = &user_layer {
-        merged = config_resolution::merge_yaml_values(merged, user_value.clone())?;
+        explicit = config_resolution::merge_yaml_values(explicit, user_value.clone())?;
     }
     if let Some(primary_value) = primary_value {
-        merged = config_resolution::merge_yaml_values(merged, primary_value)?;
+        explicit = config_resolution::merge_yaml_values(explicit, primary_value)?;
     }
+    ralph_core::expand_factory_yaml_value(&mut explicit)?;
+    let merged =
+        config_resolution::merge_yaml_values(config_resolution::default_core_value()?, explicit)?;
 
     let merged_label = config_resolution::compose_core_label(
         user_layer.as_ref().map(|(_, label)| label.as_str()),
@@ -719,6 +722,7 @@ const ALLOWED_HATS_TOP_LEVEL: &[&str] = &[
     "events",
     "event_loop",
     "fragments",
+    "gates",
     "name",
     "description",
 ];
@@ -726,6 +730,7 @@ const ALLOWED_HATS_EVENT_LOOP_OVERLAY_KEYS: &[&str] = &[
     "completion_promise",
     "starting_event",
     "cancellation_promise",
+    "swarm",
 ];
 
 fn hats_disallowed_keys(mapping: &Mapping) -> Vec<String> {
@@ -771,6 +776,7 @@ fn extract_hat_overlay_from_preset(preset_value: Value) -> Result<Value> {
         "events",
         "hats",
         "fragments",
+        "gates",
     ] {
         if let Some(value) = mapping_get(mapping, key) {
             mapping_insert(&mut overlay, key, value.clone());
@@ -809,6 +815,41 @@ fn merge_hats_overlay(mut core: Value, hats: Value) -> Result<Value> {
         };
         merged.extend(hats_list.iter().cloned());
         mapping_insert(core_mapping, "fragments", Value::Sequence(merged));
+    }
+
+    // Merge top-level gates without clobbering explicit user gates for the same event.
+    if let Some(hats_gates) = mapping_get(hats_mapping, "gates") {
+        let hats_list = hats_gates
+            .as_sequence()
+            .ok_or_else(|| anyhow::anyhow!("hats 'gates' must be a list when provided"))?;
+        let mut merged = match mapping_get(core_mapping, "gates") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Sequence(core_list)) => core_list.clone(),
+            Some(_) => anyhow::bail!("core 'gates' must be a list when provided"),
+        };
+        let existing_events: std::collections::HashSet<String> = merged
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .as_mapping()
+                    .and_then(|m| mapping_get(m, "event"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        for gate in hats_list {
+            let gate_event = gate
+                .as_mapping()
+                .and_then(|m| mapping_get(m, "event"))
+                .and_then(Value::as_str);
+            if let Some(ev) = gate_event
+                && existing_events.contains(ev)
+            {
+                continue;
+            }
+            merged.push(gate.clone());
+        }
+        mapping_insert(core_mapping, "gates", Value::Sequence(merged));
     }
 
     if let Some(event_loop_overlay) = mapping_get(hats_mapping, "event_loop") {
@@ -1650,6 +1691,27 @@ hats:
         assert_eq!(config.event_loop.completion_promise, "REVIEW_COMPLETE");
         assert!(config.hats.contains_key("reviewer"));
         assert!(!config.hats.contains_key("builder"));
+    }
+
+    #[tokio::test]
+    async fn load_config_for_preflight_preserves_builtin_swarm_overlay() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("ralph.yml");
+        std::fs::write(&cfg_path, "cli:\n  backend: claude\n").unwrap();
+        let cfg = load_config_for_preflight(
+            &[ConfigSource::File(cfg_path)],
+            Some(&HatsSource::Builtin(
+                "software-factory-invariants-swarm".to_string(),
+            )),
+        )
+        .await
+        .expect("merged swarm invariants preset should load");
+        assert!(!cfg.event_loop.swarm.allow_parallel_hats);
+        assert_eq!(cfg.event_loop.swarm.max_parallel_workers, 2);
+        assert!(!cfg.hats.contains_key("build_planner"));
+        assert!(cfg.hats.contains_key("verdict"));
+        let warnings = cfg.validate().expect("merged config should validate");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
     }
 
     #[test]

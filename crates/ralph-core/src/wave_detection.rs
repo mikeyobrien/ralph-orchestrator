@@ -3,10 +3,10 @@
 //! Groups events by wave_id, validates consistency, and resolves
 //! the target hat for wave execution.
 
-use crate::config::HatConfig;
+use crate::config::{AggregateConfig, HatConfig};
 use crate::event_reader::Event;
 use crate::hat_registry::HatRegistry;
-use ralph_proto::HatId;
+use ralph_proto::{HatId, Topic};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -102,27 +102,66 @@ pub fn detect_wave_events(events: &[Event], registry: &HatRegistry) -> Option<De
     })
 }
 
-/// Resolve the GAP3 aggregator-wait for a wave's `join_all`.
+/// Resolve the full [`AggregateConfig`] for a wave hat by finding the first
+/// subscriber to any of the wave hat's published topics that defines `aggregate`.
+pub fn resolve_aggregate_config(
+    wave_hat: &HatConfig,
+    registry: &HatRegistry,
+) -> Option<AggregateConfig> {
+    for publish_topic in &wave_hat.publishes {
+        let topic = Topic::new(publish_topic);
+        for subscriber in registry.subscribers(&topic) {
+            if let Some(config) = registry.get_config(&subscriber.id)
+                && let Some(ref aggregate) = config.aggregate
+            {
+                return Some(aggregate.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the GAP3 aggregator-wait for a wave's execution loop.
 ///
 /// The aggregator-wait is **orthogonal** to the per-worker deadline (R13):
 /// R13 bounds each worker (`hat.timeout → override → default → 300s`, no
-/// `aggregate`), while GAP3 bounds the `join_all` that collects every worker's
-/// result. The aggregator is a *separate* `concurrency: 1` hat that subscribes
-/// (via `triggers`) to the wave hat's first `publishes` topic and activates the
-/// iteration after the wave — so the cross-hat read at the wave-execution call
-/// site is intentional, not a layering defect.
+/// `aggregate`), while GAP3 bounds the wave wait that collects worker
+/// results. The aggregator is a *separate* `concurrency: 1` hat that subscribes
+/// (via `triggers`) to the wave hat's published topic and activates the
+/// iteration after the wave.
 ///
-/// Returns `Some(aggregator.aggregate.timeout)` when the wave hat publishes a
-/// topic that a registered aggregator subscribes to and that aggregator has an
-/// `aggregate` block. Returns `None` otherwise (no `publishes`, no subscriber,
-/// or the resolved hat has `aggregate` unset), so the caller falls back to the
-/// derived `per_worker_timeout × ceil(total / concurrency) + 30s`.
+/// Returns `Some(aggregator.aggregate.timeout)` when a subscriber has an
+/// `aggregate` block; otherwise `None` so the caller falls back to the derived
+/// `per_worker_timeout × ceil(total / concurrency) + 30s` (still bounded by
+/// `hat.wall_budget_secs` when set).
 pub fn resolve_aggregate_wait(wave_hat: &HatConfig, registry: &HatRegistry) -> Option<Duration> {
-    let publish_topic = wave_hat.publishes.first()?;
-    let aggregator_id = registry.find_by_trigger(publish_topic)?;
-    let aggregator = registry.get_config(aggregator_id)?;
-    let aggregate = aggregator.aggregate.as_ref()?;
-    Some(Duration::from_secs(u64::from(aggregate.timeout)))
+    resolve_aggregate_config(wave_hat, registry)
+        .map(|aggregate| Duration::from_secs(u64::from(aggregate.timeout)))
+}
+
+/// Compute the effective worker concurrency limit for a wave activation after
+/// applying Tier 1 (`global_cap`), Tier 2 (`hat.concurrency`), and Tier 3
+/// (`hat.scale` response-threshold recruitment).
+pub fn effective_worker_limit(
+    hat: &HatConfig,
+    pending_items: u32,
+    recent_failures: u32,
+    global_cap: u32,
+) -> usize {
+    let tier2 = hat.concurrency.min(global_cap.max(1)).max(1);
+    let Some(scale) = hat.scale.as_ref() else {
+        return tier2 as usize;
+    };
+    let should_recruit = scale
+        .recruit_on
+        .pending_items
+        .is_some_and(|threshold| pending_items >= threshold)
+        || scale
+            .recruit_on
+            .failures
+            .is_some_and(|threshold| recent_failures >= threshold);
+    let desired = if should_recruit { scale.max } else { scale.min };
+    desired.min(tier2).max(1) as usize
 }
 
 #[cfg(test)]
