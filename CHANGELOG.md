@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.14.1] - 2026-12-31
+
+### Fixed
+
+- Replaced all four Linux-only `nix::sys::wait::{Id, waitid}` calls (`hooks/executor.rs`, `pty_executor.rs`, `cli_executor.rs`, `swarm_runner.rs`) with a shared cross-platform Unix helper (`ralph_core::unix_process::poll_child_exited_nowait`) backed by `rustix::process::waitid`, fixing macOS (`aarch64-apple-darwin` and `x86_64-apple-darwin`) compilation while preserving non-reaping `WNOWAIT` semantics and `unsafe_code = "forbid"`.
+- Aligned `ralph swarm post --kind` prompt/help strings from `dead_end` to `dead-end` in `factory_sugar.rs`, `software-factory-invariants-swarm.yml` (and its embedded copy), and `swarm_cli.rs` to match clap's kebab-case enum parsing.
+
+### Changed
+
+- Added a `Check macOS` CI job (`macos-15`, `cargo check --workspace --all-targets`) to `.github/workflows/ci.yml` so macOS compilation regressions are caught on every PR and `main` push.
+
 ## [2.14.0] - 2026-12-31
 
 ### Added
@@ -355,7 +366,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Modularized codebase and fixed TUI mode
 
-[Unreleased]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.14.0...HEAD
+[Unreleased]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.14.1...HEAD
+[2.14.1]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.14.0...v2.14.1
 [2.14.0]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.13.0...v2.14.0
 [2.13.0]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.12.0...v2.13.0
 [2.12.0]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.11.0...v2.12.0
