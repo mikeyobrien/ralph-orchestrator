@@ -7,8 +7,9 @@ Ralph supports multiple AI CLI backends. This guide covers setup and selection.
 | Backend | CLI Tool | Notes |
 |---------|----------|-------|
 | Claude Code | `claude` | Recommended, primary support |
-| Kiro | `kiro-cli` | Amazon/AWS |
+| Kiro | `kiro-cli` | Amazon/AWS (`kiro`, `kiro-acp`) |
 | Gemini CLI | `gemini` | Google |
+| Antigravity | `agy` | Google (`agy` or `antigravity`) |
 | Codex | `codex` | OpenAI |
 | Forge | `forge` | Multi-provider terminal agent |
 | Amp | `amp` | Sourcegraph |
@@ -27,20 +28,23 @@ ralph init
 # Auto-detects available backend
 ```
 
-Detection order (first available wins):
-1. Claude
-2. Kiro
-3. Gemini
-4. Codex
-5. Forge
-6. Amp
-7. Copilot
-8. OpenCode
-9. Pi
-10. Roo
-11. OMP
+Detection order (first available wins, from `ralph_core::backend`):
+1. `claude`
+2. `kiro`
+3. `kiro-acp`
+4. `gemini`
+5. `agy`
+6. `antigravity`
+7. `codex`
+8. `forge`
+9. `amp`
+10. `copilot`
+11. `opencode`
+12. `pi`
+13. `roo`
+14. `omp`
 
-OMP is last because it is the newest catalogued backend; this preserves the
+OMP is last because it is the newest catalogued tail entry; this preserves the
 detection order existing installations rely on.
 
 ## Explicit Selection
@@ -66,7 +70,7 @@ Each backend below includes:
 - **Hat YAML** configuration
 - **`ralph doctor`** validation notes
 
-Backend names (used in YAML and CLI flags): `claude`, `kiro`, `gemini`, `codex`, `forge`, `amp`, `copilot`, `opencode`, `pi`, `roo`, `omp`.
+Backend names (used in YAML and CLI flags): `claude`, `kiro`, `kiro-acp`, `gemini`, `agy`, `antigravity`, `codex`, `forge`, `amp`, `copilot`, `opencode`, `pi`, `roo`, `omp`.
 
 ### Claude Code (`claude`)
 
@@ -167,6 +171,40 @@ hats:
 **Doctor checks:**
 - `gemini --version` must succeed
 - Warns if `GEMINI_API_KEY` is missing
+
+### Antigravity (`agy` / `antigravity`)
+
+Google's Antigravity CLI. Both `agy` and `antigravity` are catalogued backend IDs that invoke the `agy` binary.
+
+```bash
+# Install
+# Visit https://antigravity.google
+
+# Verify
+agy --version
+```
+
+**Execution modes:**
+- Autonomous / headless: `agy --dangerously-skip-permissions --output-format stream-json -p "<prompt>"` (`OutputFormat::AgyStreamJson`)
+- Interactive (`ralph plan --backend agy`): `agy --dangerously-skip-permissions -i "<prompt>"` (`OutputFormat::Text`; `--output-format`, `stream-json`, and `json` are stripped when converting to interactive args)
+
+**Auth & env vars:**
+- `GEMINI_API_KEY` or `ANTIGRAVITY_API_KEY`, or
+- Google ADC file at `~/.config/gcloud/application_default_credentials.json`, or
+- Antigravity OAuth token at `~/.gemini/antigravity-cli/antigravity-oauth-token`
+
+**Default context window:** `1,000,000` tokens (unless overridden via `event_loop.context_window_tokens` or reported by the stream).
+
+**Hat YAML:**
+```yaml
+hats:
+  builder:
+    backend: "agy"  # or "antigravity"
+```
+
+**Doctor checks:**
+- `agy --version` must succeed
+- Checks `GEMINI_API_KEY`, `ANTIGRAVITY_API_KEY`, `~/.config/gcloud/application_default_credentials.json`, and `~/.gemini/antigravity-cli/antigravity-oauth-token`
 
 ### Codex (`codex`)
 
@@ -328,6 +366,18 @@ hats:
   strategist:
     backend: "opencode"
 ```
+
+**Execution modes & telemetry (`#441`):**
+- Autonomous / headless: `opencode run --format json "<prompt>"` (`OutputFormat::OpenCodeStreamJson`, parsed by `OpenCodeStreamParser`).
+- Interactive (`ralph plan --backend opencode`): `opencode --prompt "<prompt>"` (`--format json` is stripped when switching autonomous args to interactive).
+- NDJSON events handled: `step_start`, `text`, `tool_use`, `step_finish`, and `error`. From `step_finish` events, Ralph accumulates:
+  - `input_tokens`: peak live context per step (`input + cache.read + cache.write`)
+  - `output_tokens`: cumulative `output + reasoning` across steps
+  - `cache_read_tokens` / `cache_write_tokens`: peak prompt cache read/write counts in a single step
+  - `num_turns`: number of `step_finish` events observed
+  - `total_cost_usd`: cumulative finite, non-negative USD `cost` across steps
+  - `is_error`: true if the process exited non-zero or an `error` event was emitted
+- When no `step_finish` or `error` event is emitted, `OpenCodeSessionMetrics::finalize(...)` returns `None` so unavailable telemetry stays distinct from genuine zero usage in `SessionResult`. Note that `iteration.summary` in `events.jsonl` still writes `0` / `0.0` when `SessionResult` metrics are absent.
 
 **Doctor checks:**
 - `opencode --version` must succeed

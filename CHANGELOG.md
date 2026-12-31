@@ -6,6 +6,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.14.0] - 2026-12-31
+
+### Added
+
+- Software Factory workflow and `factory:` top-level YAML sugar (`invariants`, `parallel_verify`, `planning`, `max_workers`), native `ralph factory init|probe|verify|gate|invariants|verdict` CLI (`verify --invariants --fanout-aspects`, `invariants red-gate|dispute-gate|helpers`, `init --with-invariants --parallel-verify --force`), `COMPASS.md` scaffold (`<=30` lines), and SHA-256-locked immutable `.ralph-invariants/_helpers.mjs` (#456).
+- Bounded swarm semantics: `event_loop.swarm` global caps (`max_parallel_workers`, `max_tokens`, `trail_ttl_secs`, `allow_parallel_hats`) alongside per-hat `scale` (`min`/`max`/`recruit_on`) adaptive recruitment; `AggregateMode` (`Quorum`, `FirstVerified`, `VetoOnFail` with `cancel_remaining`); `IsolationMode` (`Auto`, `ReadOnly`, `Worktree`); `flock()`-protected `.ralph/swarm-trails.jsonl` with TTL evaporation and SHA-256 deduplication; `requires_seen` gating; and live `ralph swarm post|read` message board (`finding`, `dead-end`, `claim`, `veto`) (#456).
+- Native `ProgressWatchdog` stall detection (`event_loop.stall_detection` across CLI, PTY, and ACP executors) terminating stalled loops with `TerminationReason::LoopStalled` (exit code `1`), calibrated against `agy` NDJSON traces (`max_identical_reads` default `2`), while preserving user `core.guardrails` verbatim (#456).
+- Promoted Software Factory presets: `software-factory`, `software-factory-invariants`, `software-factory-swarm`, and `software-factory-invariants-swarm` (#456).
+- Astra review and evidence workflows (independent signoff, reusable evidence packets, retained behavior checks, and the `code-assist-astra` preset) with shared runtime and test paths across CLI, core, adapters, and scenario runners.
+
+### Changed
+
+- Replaced `code-assist` with a lean two-hat implementation workflow featuring independent read-only review (#456).
+- Bumped dashboard dependency `tailwind-merge` from `3.4.0` to `3.4.1` (#440).
+- Shared task status, RPC helpers, and test fixtures across the web server and dashboard, handling pending tasks on the detail page while preserving existing actions and response contracts.
+- Updated workspace formatting and lint compliance for Rust 1.101 `clippy` (including `clippy::ifs_as_logical_ops`) and `rustfmt` (#456).
+
+### Fixed
+
+- Deterministic local `ralph hats graph` rendering for `unicode`, `ascii`, `compact`, and `mermaid`, with `--format ai` kept as an explicit opt-in (#410, #456).
+- OpenCode `--format json` NDJSON stream parser (`opencode_stream.rs`) reporting live input/output tokens, prompt cache read/write counts, context utilization, turn count, and cumulative USD cost from `step_finish` events (#441, #456).
+- Wall-clock `hats.<hat>.timeout` enforcement on sequential activations, `TerminationType::WallTimeout` classification, termination hook guards, and ACP kill-race handling (#412, #456).
+- Routed `default_publishes` through `gate_event` and suppressed `default_publishes` on non-zero backend exits (#456).
+- Independent `64 KiB` output cap (`DEFAULT_SCRIPT_HAT_MAX_OUTPUT_BYTES`) for script hats (#456).
+- Process-group `SIGKILL` cleanup on timeouts across CLI, PTY, gate, and hook executors (#456).
+- Isolated sibling `.ralph-invariants/` writes during parallel runs and fixed swarm/factory preflight edge cases (#456).
+- Fixed search, diagnostics, and cancellation regressions during the v2 simplification pass.
+
+### Documentation
+
+- Added fresh-context per-hat scratchpad isolation documentation and tests, with `prompt-log.md` recording `Scratchpad: disabled (fresh context)` or `Scratchpad: enabled (<path>)` when `RALPH_DIAGNOSTICS=1` (#414, #456).
+- Moved the full agent guide to `docs/agent-guide.md` and trimmed `AGENTS.md` (#456).
+- Recorded Ralph workflow experiments and parked v3 designs.
+- Updated Software Factory and `code-assist` preset descriptions in `presets/index.json` (#456).
+- Overhauled release documentation with the Software Factory quick-start guide (`docs/guide/software-factory.md`) and updated getting-started, CLI, configuration, presets, backends, and advanced swarm/stall-detection/event docs, plus `docs/reference/changelog.md`.
+
 ## [2.13.0] - 2026-12-15
 
 ### Added
@@ -319,7 +355,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Modularized codebase and fixed TUI mode
 
-[Unreleased]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.13.0...HEAD
+[Unreleased]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.14.0...HEAD
+[2.14.0]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.13.0...v2.14.0
 [2.13.0]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.12.0...v2.13.0
 [2.12.0]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.11.0...v2.12.0
 [2.11.0]: https://github.com/mikeyobrien/ralph-orchestrator/compare/v2.10.1...v2.11.0

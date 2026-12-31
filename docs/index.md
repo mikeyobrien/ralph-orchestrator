@@ -20,12 +20,13 @@ Ralph implements the [Ralph Wiggum technique](https://ghuntley.com/ralph/) — a
 
 > "The orchestrator is a thin coordination layer, not a platform. Ralph is smart; let Ralph do the work."
 
-### Two Modes of Operation
+### Modes of Operation
 
 | Mode | Description | Best For |
 |------|-------------|----------|
+| **Software Factory** | Concise `factory:` config expanding to deterministic `ralph factory` gates and read-only verification | Closed-loop builds, invariants, and parallel aspect verification |
 | **Traditional** | Simple loop — Ralph iterates until done | Quick tasks, simple automation |
-| **Hat-Based** | Specialized personas coordinate through events | Complex workflows, multi-step processes |
+| **Hat-Based** | Specialized personas coordinate through events | Custom workflows, multi-step processes |
 
 ## Key Features
 
@@ -51,19 +52,21 @@ Ralph implements the [Ralph Wiggum technique](https://ghuntley.com/ralph/) — a
 
     Real-time terminal UI for monitoring Ralph's activity
 
--   :material-cog: **31 Presets**
+-   :material-cog: **12 Built-in Presets**
 
-    A small set of supported built-in workflows plus a larger catalog of documented examples
+    Includes 4 Software Factory workflows plus `code-assist`, `debug`, `research`, `review`, `autoresearch`, and `pdd-to-code-assist`
 
 </div>
 
 ## Quick Example
 
-```bash
-# Initialize with traditional mode
-ralph init --backend claude
+Run a closed-loop Software Factory in 3 steps:
 
-# Create a task
+```bash
+# 1. Scaffold COMPASS.md and ralph.yml (factory: sugar)
+ralph factory init
+
+# 2. Write PROMPT.md (edit cli.backend in ralph.yml if not using claude)
 cat > PROMPT.md << 'EOF'
 Build a REST API with these endpoints:
 - POST /users - Create user
@@ -73,11 +76,12 @@ Build a REST API with these endpoints:
 Use Express.js with TypeScript.
 EOF
 
-# Run Ralph
-ralph run
+# 3. Validate and run
+ralph preflight -c ralph.yml
+ralph run -P PROMPT.md
 ```
 
-Ralph iterates until it outputs `LOOP_COMPLETE` or hits the iteration limit.
+Ralph iterates until verification passes and it emits `LOOP_COMPLETE`, or until it hits the iteration limit. See the [Software Factory guide](guide/software-factory.md) for locked invariants (`--with-invariants`) and parallel aspect verifiers (`--parallel-verify`).
 
 ## The Ralph Tenets
 
@@ -99,6 +103,10 @@ Ralph iterates until it outputs `LOOP_COMPLETE` or hits the iteration limit.
 -   :material-rocket-launch: **[Quick Start](getting-started/quick-start.md)**
 
     Get up and running in 5 minutes
+
+-   :material-factory: **[Software Factory](guide/software-factory.md)**
+
+    3-step closed-loop workflow with `factory:` config and verification gates
 
 -   :material-book-open: **[Concepts](concepts/index.md)**
 
