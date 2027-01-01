@@ -90,8 +90,16 @@ fn reported_or_configured_context_window(reported: u64, configured: u64) -> u64 
 
 /// Task counts and the in-progress task for RPC `get_state`, read from the task store.
 fn rpc_task_state(tasks_path: &Path) -> (RpcTaskCounts, Option<RpcTaskSummary>) {
-    let Ok(store) = ralph_core::TaskStore::load(tasks_path) else {
-        return (RpcTaskCounts::default(), None);
+    let store = match ralph_core::TaskStore::load(tasks_path) {
+        Ok(store) => store,
+        Err(e) => {
+            warn!(
+                "Failed to load task store {} for RPC get_state: {}",
+                tasks_path.display(),
+                e
+            );
+            return (RpcTaskCounts::default(), None);
+        }
     };
     let tasks = store.all();
     let counts = RpcTaskCounts {
@@ -100,6 +108,10 @@ fn rpc_task_state(tasks_path: &Path) -> (RpcTaskCounts, Option<RpcTaskSummary>) 
         closed: tasks
             .iter()
             .filter(|t| t.status == ralph_core::TaskStatus::Closed)
+            .count(),
+        failed: tasks
+            .iter()
+            .filter(|t| t.status == ralph_core::TaskStatus::Failed)
             .count(),
         ready: store.ready().len(),
     };

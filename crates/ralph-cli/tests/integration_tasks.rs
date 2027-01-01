@@ -265,8 +265,12 @@ fn test_rpc_get_state_matches_task_list() {
     let active_id = ralph_task_ok(temp_path, &["add", "Active task", "--format", "quiet"])
         .trim()
         .to_string();
+    let failed_id = ralph_task_ok(temp_path, &["add", "Failed task", "--format", "quiet"])
+        .trim()
+        .to_string();
     ralph_task_ok(temp_path, &["add", "Open task"]);
     ralph_task_ok(temp_path, &["close", &closed_id]);
+    ralph_task_ok(temp_path, &["fail", &failed_id]);
     ralph_task_ok(temp_path, &["start", &active_id]);
 
     let tasks = list_tasks(temp_path, &["--all"]);
@@ -346,6 +350,14 @@ event_loop:
         counts["open"],
         tasks.iter().filter(|t| !t.status.is_terminal()).count()
     );
+    assert_eq!(
+        counts["failed"],
+        tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Failed)
+            .count()
+    );
+    assert_eq!(counts["failed"], 1);
     assert_eq!(counts["ready"], ready.len());
     assert_eq!(state["data"]["active_task"]["id"], active.id.as_str());
     assert_eq!(state["data"]["active_task"]["title"], active.title.as_str());

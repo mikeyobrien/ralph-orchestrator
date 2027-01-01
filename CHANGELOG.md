@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- RPC `get_state` reports the task store's counts and the in-progress task instead of zeros and no active task.
+- RPC `get_state` reports the task store's counts (now including `failed`) and the in-progress task instead of zeros and no active task, and logs a warning when `tasks.jsonl` cannot be loaded.
 
 ## [2.14.1] - 2026-12-31
 

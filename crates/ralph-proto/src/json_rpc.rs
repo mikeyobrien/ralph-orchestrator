@@ -477,6 +477,9 @@ pub struct RpcTaskCounts {
     pub total: usize,
     pub open: usize,
     pub closed: usize,
+    /// Failed/abandoned tasks, so `total == open + closed + failed`.
+    #[serde(default)]
+    pub failed: usize,
     pub ready: usize,
 }
 
@@ -1022,6 +1025,7 @@ mod tests {
                 total: 5,
                 open: 2,
                 closed: 3,
+                failed: 0,
                 ready: 1,
             },
             active_task: Some(RpcTaskSummary {
