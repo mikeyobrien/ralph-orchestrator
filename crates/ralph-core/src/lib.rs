@@ -74,9 +74,9 @@ pub use config::{
     AggregateConfig, AggregateMode, CliConfig, CommandRequirement, CommitVerify, ConfigError,
     ConfigWarning, CoreConfig, EffortLevel, EventLoopConfig, EventMetadata, FeaturesConfig,
     FieldRequirement, FieldVerify, FragmentConfig, GateConfig, GateRequirement, HatBackend,
-    HatConfig, HatRun, InjectMode, IsolationMode, MemoriesConfig, MemoriesFilter, RalphConfig,
-    RecruitTrigger, RobotMode, ScaleConfig, ScratchpadConfig, SkillOverride, SkillsConfig,
-    StallDetectionConfig, SwarmConfig, VerifyKeyword, resolve_context_window,
+    HatConfig, HatRun, InjectMode, IsolationMode, LandingSettings, MemoriesConfig, MemoriesFilter,
+    RalphConfig, RecruitTrigger, RobotMode, ScaleConfig, ScratchpadConfig, SkillOverride,
+    SkillsConfig, StallDetectionConfig, SwarmConfig, VerifyKeyword, resolve_context_window,
     resolve_context_window_for_backend,
 };
 // Re-export loop_name types (also available via FeaturesConfig.loop_naming)

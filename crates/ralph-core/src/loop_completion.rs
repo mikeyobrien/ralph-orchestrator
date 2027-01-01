@@ -34,7 +34,7 @@
 //! ```
 
 use crate::git_ops::auto_commit_changes;
-use crate::landing::{LandingHandler, LandingResult};
+use crate::landing::{LandingConfig, LandingHandler, LandingResult};
 use crate::loop_context::LoopContext;
 use crate::merge_queue::{MergeQueue, MergeQueueError};
 use tracing::{debug, info, warn};
@@ -109,6 +109,7 @@ pub enum CompletionError {
 pub struct LoopCompletionHandler {
     /// Whether auto-merge is enabled (default: true).
     auto_merge: bool,
+    landing: LandingConfig,
 }
 
 impl Default for LoopCompletionHandler {
@@ -125,7 +126,17 @@ impl LoopCompletionHandler {
     /// * `auto_merge` - If true, completed worktree loops are enqueued for merge-ralph.
     ///   If false, worktrees are left for manual merge.
     pub fn new(auto_merge: bool) -> Self {
-        Self { auto_merge }
+        Self {
+            auto_merge,
+            landing: LandingConfig::default(),
+        }
+    }
+
+    /// Control commits during landing and before enqueueing a worktree.
+    #[must_use]
+    pub fn with_auto_commit(mut self, auto_commit: bool) -> Self {
+        self.landing.auto_commit = auto_commit;
+        self
     }
 
     /// Handles loop completion, taking appropriate action based on context.
@@ -175,7 +186,7 @@ impl LoopCompletionHandler {
         let worktree_path = context.workspace().to_string_lossy().to_string();
         let landing = landing_result.as_ref().map(CompletionLanding::from);
 
-        if self.auto_merge {
+        if self.auto_merge && self.landing.auto_commit {
             // Auto-commit any uncommitted changes before enqueueing
             match auto_commit_changes(context.workspace(), &loop_id) {
                 Ok(result) => {
@@ -196,7 +207,9 @@ impl LoopCompletionHandler {
                     );
                 }
             }
+        }
 
+        if self.auto_merge {
             // Enqueue to merge queue for automatic merge-ralph processing
             let queue = MergeQueue::new(context.repo_root());
             queue.enqueue(&loop_id, prompt)?;
@@ -229,7 +242,7 @@ impl LoopCompletionHandler {
     ///
     /// Returns the landing result if successful, or None if landing failed.
     fn execute_landing(&self, context: &LoopContext, prompt: &str) -> Option<LandingResult> {
-        let handler = LandingHandler::new(context.clone());
+        let handler = LandingHandler::with_config(context.clone(), self.landing.clone());
 
         match handler.land(prompt) {
             Ok(result) => {
@@ -312,6 +325,33 @@ mod tests {
             "Expected Landed, got {:?}",
             action
         );
+    }
+
+    #[test]
+    fn worktree_auto_commit_opt_out_preserves_merge_policy() {
+        for auto_merge in [true, false] {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path();
+            let workspace = root.join("worktree");
+            std::fs::create_dir_all(&workspace).unwrap();
+            init_git_repo(&workspace);
+            let head = crate::git_ops::get_head_sha(&workspace).unwrap();
+            std::fs::write(workspace.join("README.md"), "pending changes").unwrap();
+            let context = LoopContext::worktree("research", workspace.clone(), root.to_path_buf());
+            context.ensure_directories().unwrap();
+
+            let action = LoopCompletionHandler::new(auto_merge)
+                .with_auto_commit(false)
+                .handle_completion(&context, "research")
+                .unwrap();
+
+            assert_eq!(crate::git_ops::get_head_sha(&workspace).unwrap(), head);
+            if auto_merge {
+                assert!(matches!(action, CompletionAction::Enqueued { .. }));
+            } else {
+                assert!(matches!(action, CompletionAction::ManualMerge { .. }));
+            }
+        }
     }
 
     #[test]

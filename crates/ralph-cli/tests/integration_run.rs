@@ -22,6 +22,63 @@ fn run_ralph_with_home(temp_path: &Path, home_path: &Path, args: &[&str]) -> Out
         .expect("execute ralph")
 }
 
+#[cfg(unix)]
+#[test]
+fn landing_auto_commit_respects_config() {
+    for (setting, should_commit) in [("", true), ("landing: { auto_commit: false }", false)] {
+        let repo = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let path = repo.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            output.stdout
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "Tester"]);
+        git(&["config", "user.email", "test@example.com"]);
+        let script = path.join("backend.sh");
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\necho LOOP_COMPLETE\n").unwrap();
+        make_executable(&script);
+        std::fs::write(
+            path.join("ralph.yml"),
+            format!(
+                "cli: {{ backend: custom, command: ./backend.sh, prompt_mode: stdin }}\n\
+                 event_loop: {{ max_iterations: 1, completion_promise: LOOP_COMPLETE }}\n{setting}\n"
+            ),
+        )
+        .unwrap();
+        git(&["add", "backend.sh", "ralph.yml"]);
+        git(&["commit", "-m", "initial"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        std::fs::create_dir_all(path.join(".ralph/agent")).unwrap();
+        std::fs::write(path.join(".ralph/agent/memories.md"), "findings").unwrap();
+
+        let output = run_ralph_with_home(
+            path,
+            home.path(),
+            &[
+                "run",
+                "--no-tui",
+                "--skip-preflight",
+                "--prompt",
+                "research",
+            ],
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(git(&["rev-parse", "HEAD"]) != head, should_commit);
+        assert_eq!(
+            !git(&["ls-files", ".ralph/agent/memories.md"]).is_empty(),
+            should_commit
+        );
+        assert!(git(&["diff", "--cached", "--name-only"]).is_empty());
+    }
+}
+
 #[test]
 fn test_run_dry_run_succeeds() {
     let temp_dir = TempDir::new().expect("temp dir");
