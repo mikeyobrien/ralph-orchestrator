@@ -54,6 +54,43 @@ fn test_run_dry_run_succeeds() {
     assert!(stdout.contains("Dry run mode"), "stdout: {stdout}");
 }
 
+#[test]
+fn dry_run_rejects_unsupported_config_overrides() {
+    let dir = TempDir::new().unwrap();
+    for (key, value) in [
+        ("cli.backend", "gemini"),
+        ("event_loop.max_iterations", "7"),
+    ] {
+        let arg = format!("{key}={value}");
+        let output = run_ralph(dir.path(), &["run", "--dry-run", "-c", &arg, "-p", "x"]);
+        assert!(!output.status.success(), "ignored override: {key}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("Unsupported override key '{key}'")),
+            "{stderr}"
+        );
+        assert!(stderr.contains("core.scratchpad"), "{stderr}");
+    }
+}
+
+#[test]
+fn dry_run_loads_existing_config_even_when_its_name_looks_like_an_override() {
+    let dir = TempDir::new().unwrap();
+    let name = "cli.backend=gemini";
+    std::fs::write(
+        dir.path().join(name),
+        "cli:\n  backend: claude\nevent_loop:\n  max_iterations: 17\n",
+    )
+    .unwrap();
+    let output = run_ralph(dir.path(), &["run", "--dry-run", "-c", name, "-p", "x"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Max iterations: 17"));
+}
+
 fn dry_run_with_user_defaults(local: Option<&str>) -> Output {
     let temp_dir = TempDir::new().expect("temp dir");
     let home_dir = TempDir::new().expect("temp home");

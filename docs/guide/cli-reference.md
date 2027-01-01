@@ -48,6 +48,8 @@ If `-H/--hats` is provided, it takes precedence over hats in `-c`:
 | `core.scratchpad` | Path to scratchpad file (string shorthand for `scratchpad.path`) |
 | `core.specs_dir` | Path to specs directory |
 
+Ralph rejects dotted overrides outside `core.*` unless the argument names an existing file. For example, use `ralph run --backend gemini` instead of `ralph run -c cli.backend=gemini`.
+
 ### Hat Collection Sources (`-H`)
 
 The `-H` flag specifies where to load hat collections from.

@@ -356,6 +356,23 @@ impl ConfigSource {
         }
     }
 
+    fn validate_override_key(&self) -> Result<()> {
+        if let Self::File(path) = self
+            && let Some((key, _)) = path.to_str().and_then(|s| s.split_once('='))
+            && key.contains('.')
+            && key.split('.').all(|part| {
+                !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+            && !path.exists()
+        {
+            anyhow::bail!(
+                "Unsupported override key '{key}'. Use -c core.scratchpad=PATH, \
+                 -c core.specs_dir=PATH, or pass a config file path."
+            );
+        }
+        Ok(())
+    }
+
     /// Convert back to CLI string representation for forwarding to subprocess.
     fn to_cli_string(&self) -> String {
         match self {
@@ -1150,16 +1167,19 @@ async fn main() -> Result<()> {
     let diagnostics = init_logging(&cli);
 
     // Parse all config sources from CLI
-    let config_values: Vec<String> = if cli.config.is_empty() {
-        vec![default_config_path().to_string_lossy().to_string()]
+    let config_sources = if cli.config.is_empty() {
+        vec![ConfigSource::parse(
+            &default_config_path().to_string_lossy(),
+        )]
     } else {
-        cli.config.clone()
+        let mut sources = Vec::new();
+        for value in &cli.config {
+            let source = ConfigSource::parse(value);
+            source.validate_override_key()?;
+            sources.push(source);
+        }
+        sources
     };
-
-    let config_sources: Vec<ConfigSource> = config_values
-        .iter()
-        .map(|s| ConfigSource::parse(s))
-        .collect();
     let hats_source = cli.hats.as_deref().map(HatsSource::parse);
 
     match cli.command {
@@ -3057,6 +3077,21 @@ mod tests {
                 .any(|step| step.title.contains("Hat collections"))
         );
         assert!(steps.iter().any(|step| step.title.contains("Workflow")));
+    }
+
+    #[test]
+    fn test_config_source_validates_dotted_overrides_without_rejecting_paths() {
+        for input in ["cli.backend=gemini", "event_loop.max_iterations=7"] {
+            assert!(ConfigSource::parse(input).validate_override_key().is_err());
+        }
+        for input in [
+            "ralph.yml",
+            "./cli.backend=gemini",
+            "core.scratchpad=notes.md",
+            "https://example.com/ralph.yml?ref=main",
+        ] {
+            ConfigSource::parse(input).validate_override_key().unwrap();
+        }
     }
 
     #[test]
