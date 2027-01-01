@@ -725,6 +725,7 @@ mod tests {
 
         let event = RpcEvent::LoopTerminated {
             reason: TerminationReason::Completed,
+            exit_code: Some(0),
             total_iterations: 5,
             duration_ms: 10000,
             total_cost_usd: 0.25,

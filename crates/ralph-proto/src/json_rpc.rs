@@ -303,6 +303,9 @@ pub enum RpcEvent {
     LoopTerminated {
         /// Reason for termination.
         reason: TerminationReason,
+        /// Loop exit code. Older senders may omit this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
         /// Total iterations completed.
         total_iterations: u32,
         /// Total duration in milliseconds.
@@ -434,8 +437,30 @@ pub enum TerminationReason {
     Completed,
     /// Maximum iterations reached.
     MaxIterations,
-    /// User requested abort.
+    /// Maximum script hat runs reached.
+    MaxScriptRuns,
+    /// Maximum runtime exceeded.
+    MaxRuntime,
+    /// Maximum cost exceeded.
+    MaxCost,
+    /// Too many consecutive failures.
+    ConsecutiveFailures,
+    /// Repeated blocked events.
+    LoopThrashing,
+    /// The same topic was emitted repeatedly.
+    LoopStale,
+    /// Too many malformed events.
+    ValidationFailure,
+    /// Loop stopped manually.
+    Stopped,
+    /// Loop interrupted by a signal.
     Interrupted,
+    /// A restart was requested.
+    RestartRequested,
+    /// The workspace was removed.
+    WorkspaceGone,
+    /// Loop cancelled gracefully.
+    Cancelled,
     /// An unrecoverable error occurred.
     Error,
     /// All tasks completed.
@@ -804,6 +829,7 @@ mod tests {
     fn test_loop_terminated_event_roundtrip() {
         let event = RpcEvent::LoopTerminated {
             reason: TerminationReason::Completed,
+            exit_code: Some(0),
             total_iterations: 5,
             duration_ms: 120_000,
             total_cost_usd: 0.25,
@@ -812,6 +838,20 @@ mod tests {
         let json = serde_json::to_string(&event).unwrap();
         let parsed: RpcEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(event, parsed);
+    }
+
+    #[test]
+    fn test_legacy_loop_terminated_without_exit_code() {
+        let legacy = json!({
+            "type": "loop_terminated",
+            "reason": "error",
+            "total_iterations": 5,
+            "duration_ms": 120_000,
+            "total_cost_usd": 0.25,
+            "terminated_at": 1_700_000_120_000_u64
+        });
+        let event: RpcEvent = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), legacy);
     }
 
     #[test]
@@ -851,7 +891,18 @@ mod tests {
         let reasons = [
             TerminationReason::Completed,
             TerminationReason::MaxIterations,
+            TerminationReason::MaxScriptRuns,
+            TerminationReason::MaxRuntime,
+            TerminationReason::MaxCost,
+            TerminationReason::ConsecutiveFailures,
+            TerminationReason::LoopThrashing,
+            TerminationReason::LoopStale,
+            TerminationReason::ValidationFailure,
+            TerminationReason::Stopped,
             TerminationReason::Interrupted,
+            TerminationReason::RestartRequested,
+            TerminationReason::WorkspaceGone,
+            TerminationReason::Cancelled,
             TerminationReason::Error,
             TerminationReason::AllTasksClosed,
             TerminationReason::BackpressureLimit,
