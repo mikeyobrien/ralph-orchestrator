@@ -4,6 +4,7 @@
 
 # Event loop settings
 event_loop:
+  starting_event: "build.task"
   completion_promise: "LOOP_COMPLETE"
   max_iterations: 100
   max_runtime_seconds: 28800      # 8 hours
@@ -26,7 +27,7 @@ hats:
   builder:
     name: "Code Assist Builder"
     description: "TDD-based implementation: Explore, Plan, Code, Commit."
-    triggers: ["build.task", "task.start"]
+    triggers: ["build.task"]
     publishes: ["build.done", "build.blocked"]
     instructions: |
       # Code Assist Builder Hat
