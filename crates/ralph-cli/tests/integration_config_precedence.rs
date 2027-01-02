@@ -109,15 +109,78 @@ fn dry_run(prompt: &str) -> [&str; 8] {
 }
 
 fn parse_hats(stdout: &str) -> serde_json::Value {
-    let json_start = stdout.find('[').expect("no JSON array start in stdout");
-    let json_end = stdout.rfind(']').expect("no JSON array end in stdout");
-    let json_str = &stdout[json_start..=json_end];
-    serde_json::from_str(json_str).expect("expected valid JSON from 'hats list --format json'")
+    serde_json::from_str(stdout).expect("expected valid JSON from 'hats list --format json'")
+}
+
+fn hats_without_config(dir: &TempDir) -> std::process::Command {
+    let mut cmd = common::ralph_command();
+    cmd.current_dir(dir.path())
+        .env_remove("RALPH_CONFIG")
+        .env_remove("RALPH_WORKSPACE_ROOT")
+        .env_remove("NO_COLOR")
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("APPDATA", dir.path())
+        .env("RUST_LOG", "warn")
+        .args(["hats", "list", "--format", "json"]);
+    cmd
+}
+
+fn run_hats_without_config(flags: &[&str], stderr: std::process::Stdio) -> std::process::Output {
+    let dir = TempDir::new().expect("temp dir");
+    let out = hats_without_config(&dir)
+        .args(flags)
+        .stderr(stderr)
+        .output()
+        .expect("execute ralph");
+    assert!(
+        out.status.success(),
+        "expected success; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout)
+        .expect("expected only a JSON array on stdout");
+    out
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_logging_keeps_piped_stdout_valid_json() {
+    run_hats_without_config(&[], std::process::Stdio::null());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_logging_auto_color_ignores_terminal_stdout_when_stderr_is_piped() {
+    let dir = TempDir::new().unwrap();
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let out = hats_without_config(&dir)
+        .stdout(pty.slave)
+        .output()
+        .expect("execute ralph");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("not found, using defaults"), "{stderr}");
+    assert!(!out.stderr.contains(&0x1b), "ANSI escape on piped stderr");
+}
+
+#[test]
+fn test_logging_color_never_warns_only_on_stderr_without_ansi() {
+    let out = run_hats_without_config(&["--color", "never"], std::process::Stdio::piped());
+    let warning = "not found, using defaults";
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("ralph.yml") && stderr.contains(warning),
+        "missing warning; stderr: {stderr}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(warning));
+    assert!(!out.stdout.contains(&0x1b), "ANSI escape on stdout");
+    assert!(!out.stderr.contains(&0x1b), "ANSI escape on stderr");
+}
 
 /// A combined `-c ralph.yml` that embeds hats must succeed in dry-run without
 /// errors.  This verifies the single-file combined config path is healthy.

@@ -99,14 +99,15 @@ Previous work completed on feature B.
 ";
     fs::write(agent_dir.join("scratchpad.md"), scratchpad_content)?;
 
-    // Run ralph run --continue --no-tui (needed for tracing output to stdout)
+    // Run ralph run --continue --no-tui (needed for tracing output to stderr)
     let output = run::with_config(temp_path, &["--continue", "--no-tui"])?;
 
-    let _stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    // Should find the existing scratchpad (logged via tracing to stdout)
-    assert!(stdout.contains("Found existing scratchpad"));
+    // Should find the existing scratchpad (logged via tracing to stderr)
+    assert!(stderr.contains("Found existing scratchpad"));
+    assert!(!stdout.contains("Found existing scratchpad"));
 
     Ok(())
 }
@@ -262,14 +263,15 @@ This scratchpad contains UNIQUE_CONTENT_MARKER for testing.
 ";
     fs::write(agent_dir.join("scratchpad.md"), scratchpad_content)?;
 
-    // Run ralph run --continue --no-tui (needed for tracing output to stdout)
+    // Run ralph run --continue --no-tui (needed for tracing output to stderr)
     let output = run::with_config(temp_path, &["--continue", "--no-tui"])?;
 
-    let _stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    // Should log that it found the existing scratchpad (logged via tracing output)
-    assert!(stdout.contains("Found existing scratchpad"));
+    // Should log that it found the existing scratchpad (logged via tracing to stderr)
+    assert!(stderr.contains("Found existing scratchpad"));
+    assert!(!stdout.contains("Found existing scratchpad"));
 
     Ok(())
 }

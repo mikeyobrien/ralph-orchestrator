@@ -159,7 +159,7 @@ fn install_panic_hook() {
 /// Color output mode for terminal display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum ColorMode {
-    /// Automatically detect if stdout is a TTY
+    /// Automatically detect whether the output stream is a TTY
     #[default]
     Auto,
     /// Always use colors
@@ -171,6 +171,10 @@ pub enum ColorMode {
 impl ColorMode {
     /// Returns true if colors should be used based on mode and terminal detection.
     fn should_use_colors(self) -> bool {
+        self.should_use_colors_for(stdout())
+    }
+
+    fn should_use_colors_for(self, stream: impl IsTerminal) -> bool {
         // NO_COLOR is a de-facto cross-tooling convention and should disable ANSI
         // colors by default, regardless of output mode.
         if std::env::var("NO_COLOR").is_ok() {
@@ -180,7 +184,7 @@ impl ColorMode {
         match self {
             ColorMode::Always => true,
             ColorMode::Never => false,
-            ColorMode::Auto => stdout().is_terminal(),
+            ColorMode::Auto => stream.is_terminal(),
         }
     }
 }
@@ -1117,11 +1121,13 @@ fn init_logging(cli: &Cli) -> Option<DiagnosticsCollector> {
     };
 
     let filter = if cli.verbose { "debug" } else { "info" };
+    let use_ansi = cli.color.should_use_colors_for(std::io::stderr());
     if protocol {
         // Protocol messages own stdout.
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
+            .with_ansi(use_ansi)
             .init();
         return None;
     }
@@ -1149,7 +1155,11 @@ fn init_logging(cli: &Cli) -> Option<DiagnosticsCollector> {
         }
     } else {
         registry
-            .with(tracing_subscriber::fmt::layer())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .with_ansi(use_ansi),
+            )
             .with(trace)
             .init();
     }
