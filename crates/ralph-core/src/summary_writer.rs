@@ -128,6 +128,11 @@ impl SummaryWriter {
         // Status
         let status = self.status_text(reason);
         content.push_str(&format!("**Status:** {status}\n"));
+        if *reason == TerminationReason::LoopStalled
+            && let Some(ref detail) = state.last_stall_reason
+        {
+            content.push_str(&format!("**Stall trigger:** {detail}\n"));
+        }
         content.push_str(&format!("**Iterations:** {}\n", state.iteration));
         content.push_str(&format!(
             "**Duration:** {}\n",
@@ -215,9 +220,11 @@ impl SummaryWriter {
             TerminationReason::MaxScriptRuns => "Stopped: max script runs reached",
             TerminationReason::MaxRuntime => "Stopped: max runtime exceeded",
             TerminationReason::MaxCost => "Stopped: max cost exceeded",
+            TerminationReason::MaxTokens => "Stopped: max tokens exceeded",
             TerminationReason::ConsecutiveFailures => "Failed: too many consecutive failures",
             TerminationReason::LoopThrashing => "Failed: loop thrashing detected",
             TerminationReason::LoopStale => "Failed: stale loop detected",
+            TerminationReason::LoopStalled => "Failed: loop stalled (no progress detected)",
             TerminationReason::ValidationFailure => "Failed: too many malformed JSONL events",
             TerminationReason::Stopped => "Stopped manually",
             TerminationReason::Interrupted => "Interrupted by signal",
@@ -310,6 +317,8 @@ mod tests {
         LoopState {
             iteration: 12,
             consecutive_failures: 0,
+            consecutive_stalls: 0,
+            last_stall_reason: None,
             cumulative_cost: 1.50,
             started_at: Instant::now(),
             last_hat: None,
@@ -331,6 +340,8 @@ mod tests {
             peak_input_tokens: 0,
             last_input_tokens: None,
             hat_peak_input_tokens: std::collections::HashMap::new(),
+            cumulative_tokens: 0,
+            hat_tokens: std::collections::HashMap::new(),
             unacknowledged_guidance: Vec::new(),
             script_runs: 0,
             script_iteration: false,

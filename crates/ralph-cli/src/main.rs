@@ -23,6 +23,7 @@ mod bot;
 mod config_resolution;
 mod display;
 mod doctor;
+mod factory;
 mod hats;
 mod hooks;
 mod init;
@@ -37,6 +38,8 @@ mod rpc_stdin;
 mod script_hat;
 mod skill_cli;
 mod sop_runner;
+mod swarm_cli;
+mod swarm_runner;
 mod task_cli;
 #[cfg(test)]
 mod test_support;
@@ -156,7 +159,7 @@ fn install_panic_hook() {
 /// Color output mode for terminal display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum ColorMode {
-    /// Automatically detect if stdout is a TTY
+    /// Automatically detect whether the output stream is a TTY
     #[default]
     Auto,
     /// Always use colors
@@ -168,6 +171,10 @@ pub enum ColorMode {
 impl ColorMode {
     /// Returns true if colors should be used based on mode and terminal detection.
     fn should_use_colors(self) -> bool {
+        self.should_use_colors_for(stdout())
+    }
+
+    fn should_use_colors_for(self, stream: impl IsTerminal) -> bool {
         // NO_COLOR is a de-facto cross-tooling convention and should disable ANSI
         // colors by default, regardless of output mode.
         if std::env::var("NO_COLOR").is_ok() {
@@ -177,7 +184,7 @@ impl ColorMode {
         match self {
             ColorMode::Always => true,
             ColorMode::Never => false,
-            ColorMode::Auto => stdout().is_terminal(),
+            ColorMode::Auto => stream.is_terminal(),
         }
     }
 }
@@ -351,6 +358,23 @@ impl ConfigSource {
         } else {
             ConfigSource::File(PathBuf::from(s))
         }
+    }
+
+    fn validate_override_key(&self) -> Result<()> {
+        if let Self::File(path) = self
+            && let Some((key, _)) = path.to_str().and_then(|s| s.split_once('='))
+            && key.contains('.')
+            && key.split('.').all(|part| {
+                !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+            && !path.exists()
+        {
+            anyhow::bail!(
+                "Unsupported override key '{key}'. Use -c core.scratchpad=PATH, \
+                 -c core.specs_dir=PATH, or pass a config file path."
+            );
+        }
+        Ok(())
     }
 
     /// Convert back to CLI string representation for forwarding to subprocess.
@@ -580,13 +604,18 @@ pub(crate) fn load_config_with_overrides(
     };
 
     let user_layer = config_resolution::load_optional_user_config_value()?;
-    let mut merged_value = config_resolution::default_core_value()?;
+    let mut explicit_value = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
     if let Some((user_value, _)) = &user_layer {
-        merged_value = config_resolution::merge_yaml_values(merged_value, user_value.clone())?;
+        explicit_value = config_resolution::merge_yaml_values(explicit_value, user_value.clone())?;
     }
     if let Some(primary_value) = primary_value {
-        merged_value = config_resolution::merge_yaml_values(merged_value, primary_value)?;
+        explicit_value = config_resolution::merge_yaml_values(explicit_value, primary_value)?;
     }
+    ralph_core::expand_factory_yaml_value(&mut explicit_value)?;
+    let merged_value = config_resolution::merge_yaml_values(
+        config_resolution::default_core_value()?,
+        explicit_value,
+    )?;
 
     let merged_label = config_resolution::compose_core_label(
         user_layer.as_ref().map(|(_, label)| label.as_str()),
@@ -673,6 +702,12 @@ enum Commands {
 
     /// Emit an event to the current run's events file with proper JSON formatting
     Emit(EmitArgs),
+
+    /// Run Software Factory v2.5 probes, verification gates, invariant gates, and scaffolding
+    Factory(factory::FactoryArgs),
+
+    /// Post or read the live TTL-expiring swarm message board (`.ralph/swarm-trails.jsonl`)
+    Swarm(swarm_cli::SwarmArgs),
 
     /// Start a Prompt-Driven Development planning session
     Plan(PlanArgs),
@@ -1086,7 +1121,7 @@ fn init_logging(cli: &Cli) -> Option<DiagnosticsCollector> {
     };
 
     let filter = if cli.verbose { "debug" } else { "info" };
-    let use_ansi = cli.color.should_use_colors();
+    let use_ansi = cli.color.should_use_colors_for(std::io::stderr());
     if protocol {
         // Protocol messages own stdout.
         tracing_subscriber::fmt()
@@ -1142,16 +1177,19 @@ async fn main() -> Result<()> {
     let diagnostics = init_logging(&cli);
 
     // Parse all config sources from CLI
-    let config_values: Vec<String> = if cli.config.is_empty() {
-        vec![default_config_path().to_string_lossy().to_string()]
+    let config_sources = if cli.config.is_empty() {
+        vec![ConfigSource::parse(
+            &default_config_path().to_string_lossy(),
+        )]
     } else {
-        cli.config.clone()
+        let mut sources = Vec::new();
+        for value in &cli.config {
+            let source = ConfigSource::parse(value);
+            source.validate_override_key()?;
+            sources.push(source);
+        }
+        sources
     };
-
-    let config_sources: Vec<ConfigSource> = config_values
-        .iter()
-        .map(|s| ConfigSource::parse(s))
-        .collect();
     let hats_source = cli.hats.as_deref().map(HatsSource::parse);
 
     match cli.command {
@@ -1209,6 +1247,8 @@ async fn main() -> Result<()> {
         Some(Commands::Init(args)) => init_command(cli.color, args),
         Some(Commands::Clean(args)) => clean_command(&config_sources, cli.color, args),
         Some(Commands::Emit(args)) => emit_command(cli.color, args),
+        Some(Commands::Factory(args)) => factory::execute(args, cli.color),
+        Some(Commands::Swarm(args)) => swarm_cli::execute(args),
         Some(Commands::Plan(args)) => {
             sop_command(
                 &config_sources,
@@ -2389,17 +2429,34 @@ fn emit_command(color_mode: ColorMode, args: EmitArgs) -> Result<()> {
     emit_command_with_root(color_mode, args, None, events_override)
 }
 
-fn emit_command_with_root(
+#[derive(Debug, Clone)]
+pub(crate) struct WaveEventMeta {
+    pub(crate) id: String,
+    pub(crate) index: u32,
+    pub(crate) total: u32,
+}
+
+pub(crate) fn emit_command_with_root(
     color_mode: ColorMode,
     args: EmitArgs,
     root: Option<&PathBuf>,
     events_override: Option<PathBuf>,
 ) -> Result<()> {
+    emit_event_with_wave(color_mode, args, root, events_override, None)
+}
+
+pub(crate) fn emit_event_with_wave(
+    color_mode: ColorMode,
+    args: EmitArgs,
+    root: Option<&PathBuf>,
+    events_override: Option<PathBuf>,
+    wave_meta: Option<&WaveEventMeta>,
+) -> Result<()> {
     let use_colors = color_mode.should_use_colors();
     let workspace_root = resolve_workspace_root(root);
     let current_events_marker = workspace_root.join(".ralph/current-events");
 
-    if std::env::var("RALPH_WAVE_ID").is_err() {
+    if wave_meta.is_none() && std::env::var("RALPH_WAVE_ID").is_err() {
         let urgent_steer_store = UrgentSteerStore::new(urgent_steer_path_from_workspace(root));
         if let Some(record) = urgent_steer_store
             .take()
@@ -2439,8 +2496,13 @@ fn emit_command_with_root(
         "ts": ts
     });
 
-    // Auto-tag with wave metadata from env vars (set by loop runner on wave workers)
-    if let (Ok(wave_id), Ok(wave_index_str)) = (
+    // Explicit wave metadata (e.g. `ralph factory verify --fanout-aspects`) takes
+    // precedence; otherwise auto-tag from loop-runner worker env vars.
+    if let Some(meta) = wave_meta {
+        record["wave_id"] = serde_json::Value::String(meta.id.clone());
+        record["wave_index"] = serde_json::Value::Number(meta.index.into());
+        record["wave_total"] = serde_json::Value::Number(meta.total.into());
+    } else if let (Ok(wave_id), Ok(wave_index_str)) = (
         std::env::var("RALPH_WAVE_ID"),
         std::env::var("RALPH_WAVE_INDEX"),
     ) && let Ok(wave_index) = wave_index_str.parse::<u32>()
@@ -3025,6 +3087,21 @@ mod tests {
                 .any(|step| step.title.contains("Hat collections"))
         );
         assert!(steps.iter().any(|step| step.title.contains("Workflow")));
+    }
+
+    #[test]
+    fn test_config_source_validates_dotted_overrides_without_rejecting_paths() {
+        for input in ["cli.backend=gemini", "event_loop.max_iterations=7"] {
+            assert!(ConfigSource::parse(input).validate_override_key().is_err());
+        }
+        for input in [
+            "ralph.yml",
+            "./cli.backend=gemini",
+            "core.scratchpad=notes.md",
+            "https://example.com/ralph.yml?ref=main",
+        ] {
+            ConfigSource::parse(input).validate_override_key().unwrap();
+        }
     }
 
     #[test]

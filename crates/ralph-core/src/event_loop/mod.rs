@@ -85,6 +85,32 @@ pub struct PersistedLoopState {
     /// iteration count that `max_iterations` bounds.
     #[serde(default)]
     pub script_runs: u32,
+    /// Consecutive iterations stopped by the native engine stall detector.
+    #[serde(default)]
+    pub consecutive_stalls: u32,
+    /// Trigger summary from the most recent stall, if any.
+    #[serde(default)]
+    pub last_stall_reason: Option<String>,
+    /// Cumulative effective tokens across sequential and parallel workers.
+    #[serde(default)]
+    pub cumulative_tokens: u64,
+    /// Per-hat cumulative effective tokens.
+    #[serde(default)]
+    pub hat_tokens: HashMap<String, u64>,
+}
+
+/// Dispatch payload for one hat in a heterogeneous parallel stage batch
+/// (`event_loop.swarm.allow_parallel_hats: true`).
+#[derive(Debug, Clone)]
+pub struct ParallelHatDispatch {
+    /// Hat identifier.
+    pub hat_id: HatId,
+    /// Hat configuration snapshot.
+    pub hat_config: crate::config::HatConfig,
+    /// Isolated prompt built for this hat alone.
+    pub prompt: String,
+    /// Events consumed to trigger this hat in the batch.
+    pub trigger_events: Vec<Event>,
 }
 
 /// Reason the event loop terminated.
@@ -100,12 +126,16 @@ pub enum TerminationReason {
     MaxRuntime,
     /// Maximum cost exceeded.
     MaxCost,
+    /// Maximum effective token budget exceeded (`event_loop.swarm.max_tokens`).
+    MaxTokens,
     /// Too many consecutive failures.
     ConsecutiveFailures,
     /// Loop thrashing detected (repeated blocked events).
     LoopThrashing,
     /// Stale loop detected (same topic emitted 3+ times consecutively).
     LoopStale,
+    /// Native engine stall detector halted consecutive no-progress iterations.
+    LoopStalled,
     /// Too many consecutive malformed JSONL lines in events file.
     ValidationFailure,
     /// Manually stopped.
@@ -134,13 +164,15 @@ impl TerminationReason {
             TerminationReason::ConsecutiveFailures
             | TerminationReason::LoopThrashing
             | TerminationReason::LoopStale
+            | TerminationReason::LoopStalled
             | TerminationReason::ValidationFailure
             | TerminationReason::Stopped
             | TerminationReason::WorkspaceGone => 1,
             TerminationReason::MaxIterations
             | TerminationReason::MaxScriptRuns
             | TerminationReason::MaxRuntime
-            | TerminationReason::MaxCost => 2,
+            | TerminationReason::MaxCost
+            | TerminationReason::MaxTokens => 2,
             TerminationReason::Interrupted => 130,
             // Restart uses exit code 3 to signal the caller to exec-replace
             TerminationReason::RestartRequested => 3,
@@ -160,9 +192,11 @@ impl TerminationReason {
             TerminationReason::MaxScriptRuns => "max_script_runs",
             TerminationReason::MaxRuntime => "max_runtime",
             TerminationReason::MaxCost => "max_cost",
+            TerminationReason::MaxTokens => "max_tokens",
             TerminationReason::ConsecutiveFailures => "consecutive_failures",
             TerminationReason::LoopThrashing => "loop_thrashing",
             TerminationReason::LoopStale => "loop_stale",
+            TerminationReason::LoopStalled => "loop_stalled",
             TerminationReason::ValidationFailure => "validation_failure",
             TerminationReason::Stopped => "stopped",
             TerminationReason::Interrupted => "interrupted",
@@ -214,6 +248,8 @@ pub struct EventLoop {
     /// Gate outcome of completion promises emitted this iteration.
     completion_gate: CompletionGate,
     review: Option<Box<dyn ReviewGate>>,
+    /// One-shot feedback line injected into the next prompt after a stall recovery.
+    pending_stall_feedback: Option<String>,
 }
 
 impl EventLoop {
@@ -367,6 +403,7 @@ impl EventLoop {
             iteration_start_head: None,
             completion_gate: CompletionGate::NotGated,
             review: None,
+            pending_stall_feedback: None,
         }
     }
 
@@ -495,6 +532,15 @@ impl EventLoop {
                 .map(|(hat, tokens)| (hat.as_str().to_string(), *tokens))
                 .collect(),
             script_runs: self.state.script_runs,
+            consecutive_stalls: self.state.consecutive_stalls,
+            last_stall_reason: self.state.last_stall_reason.clone(),
+            cumulative_tokens: self.state.cumulative_tokens,
+            hat_tokens: self
+                .state
+                .hat_tokens
+                .iter()
+                .map(|(hat, tokens)| (hat.as_str().to_string(), *tokens))
+                .collect(),
         }
     }
 
@@ -519,6 +565,14 @@ impl EventLoop {
             .map(|(hat, tokens)| (HatId::new(hat), tokens))
             .collect();
         self.state.script_runs = persisted.script_runs;
+        self.state.consecutive_stalls = persisted.consecutive_stalls;
+        self.state.last_stall_reason = persisted.last_stall_reason;
+        self.state.cumulative_tokens = persisted.cumulative_tokens;
+        self.state.hat_tokens = persisted
+            .hat_tokens
+            .into_iter()
+            .map(|(hat, tokens)| (HatId::new(hat), tokens))
+            .collect();
         Ok(())
     }
 
@@ -567,7 +621,159 @@ impl EventLoop {
 
     /// Logs the full prompt for an iteration to the diagnostics session.
     pub fn log_prompt(&self, iteration: u32, hat: &str, prompt: &str) {
-        self.diagnostics.log_prompt(iteration, hat, prompt);
+        let scratchpad = self.ralph.active_scratchpad();
+        let context_header = if scratchpad.enabled {
+            format!("Scratchpad: enabled ({})", scratchpad.path)
+        } else {
+            "Scratchpad: disabled (fresh context)".to_string()
+        };
+        let entry = format!("{context_header}\n\n{prompt}");
+        self.diagnostics.log_prompt(iteration, hat, &entry);
+    }
+
+    /// Publishes `<hat>.timeout` after a sequential hat activation hits its
+    /// wall-clock timeout and its output/unread events have been discarded.
+    pub fn publish_hat_timeout(
+        &mut self,
+        hat_id: &HatId,
+        timeout_secs: u64,
+        discarded_events: usize,
+    ) -> Event {
+        let mut payload = format!(
+            "Hat '{}' timed out after {}s; output discarded.",
+            hat_id.as_str(),
+            timeout_secs
+        );
+        if discarded_events > 0 {
+            payload.push_str(&format!(" ({discarded_events} emitted event(s) discarded)"));
+        }
+        let topic = format!("{}.timeout", hat_id.as_str());
+        warn!(
+            hat = %hat_id.as_str(),
+            timeout_secs,
+            discarded_events,
+            "Sequential hat timed out; publishing {topic}"
+        );
+        let event = Event::new(topic, payload).with_source(hat_id.clone());
+        self.state.record_event(&event);
+        self.bus.publish(event.clone());
+        event
+    }
+
+    /// Processes a stalled iteration halted by the native engine stall detector.
+    ///
+    /// Counts the iteration, increments `consecutive_stalls`, records the
+    /// trigger summary, and avoids incrementing `consecutive_failures` so a
+    /// single stall always gets its configured recovery attempt before
+    /// `TerminationReason::LoopStalled` fires (unless a hard budget limit is hit).
+    pub fn process_stalled_output(
+        &mut self,
+        hat_id: &HatId,
+        reason: &str,
+    ) -> Option<TerminationReason> {
+        self.state.iteration += 1;
+        if self.state.script_iteration {
+            self.state.script_runs += 1;
+        }
+        self.state.last_hat = Some(hat_id.clone());
+        self.state.consecutive_stalls = self.state.consecutive_stalls.saturating_add(1);
+        self.state.last_stall_reason = Some(reason.to_string());
+
+        self.diagnostics.log_orchestration(
+            self.state.iteration,
+            "loop",
+            crate::diagnostics::OrchestrationEvent::IterationStarted,
+        );
+        self.diagnostics.log_orchestration(
+            self.state.iteration,
+            "loop",
+            crate::diagnostics::OrchestrationEvent::HatSelected {
+                hat: hat_id.to_string(),
+                reason: "process_stalled_output".to_string(),
+            },
+        );
+
+        self.check_termination()
+    }
+
+    /// Publishes recovery routing after the native engine stall detector halts
+    /// an iteration and unread partial events have been discarded.
+    ///
+    /// - If a hat subscribes to `<hat>.stalled`, publishes `<hat>.stalled` with
+    ///   a concise structured JSON payload.
+    /// - Otherwise publishes `task.resume` targeted back to `hat_id` (in
+    ///   multi-hat mode) or to Ralph (in solo/default mode).
+    /// - Always queues a one-line `[Engine stall detector]` feedback note for
+    ///   injection into the next prompt.
+    pub fn publish_hat_stalled(
+        &mut self,
+        hat_id: &HatId,
+        reason: &str,
+        discarded_events: usize,
+    ) -> Event {
+        let feedback = format!(
+            "[Engine stall detector] Previous iteration stopped ({reason}). \
+             Change approach — do not repeat the same read/tool call — or emit loop.cancel if blocked."
+        );
+        self.pending_stall_feedback = Some(feedback);
+
+        let stalled_topic = format!("{}.stalled", hat_id.as_str());
+        let event = if self.registry.has_subscriber(&stalled_topic) {
+            let payload = serde_json::json!({
+                "hat": hat_id.as_str(),
+                "reason": reason,
+                "discarded_events": discarded_events,
+                "consecutive_stalls": self.state.consecutive_stalls,
+            })
+            .to_string();
+            warn!(
+                hat = %hat_id.as_str(),
+                reason,
+                discarded_events,
+                consecutive_stalls = self.state.consecutive_stalls,
+                "Engine stall detector halted iteration; publishing {stalled_topic}"
+            );
+            Event::new(stalled_topic, payload).with_source(hat_id.clone())
+        } else if !self.registry.is_empty()
+            && hat_id.as_str() != "ralph"
+            && self.registry.get(hat_id).is_some()
+        {
+            warn!(
+                hat = %hat_id.as_str(),
+                reason,
+                discarded_events,
+                consecutive_stalls = self.state.consecutive_stalls,
+                "Engine stall detector halted iteration; re-triggering hat via task.resume"
+            );
+            Event::new(
+                "task.resume",
+                "Previous iteration stalled; see engine stall detector feedback.",
+            )
+            .with_target(hat_id.clone())
+        } else {
+            warn!(
+                hat = %hat_id.as_str(),
+                reason,
+                discarded_events,
+                consecutive_stalls = self.state.consecutive_stalls,
+                "Engine stall detector halted iteration; scheduling recovery via task.resume"
+            );
+            Event::new(
+                "task.resume",
+                "Previous iteration stalled; see engine stall detector feedback.",
+            )
+        };
+
+        self.state.record_event(&event);
+        self.bus.publish(event.clone());
+        event
+    }
+
+    fn apply_stall_feedback(&mut self, prompt: String) -> String {
+        match self.pending_stall_feedback.take() {
+            Some(note) => format!("{note}\n\n{prompt}"),
+            None => prompt,
+        }
     }
 
     /// Gets the backend configuration for a hat.
@@ -624,6 +830,24 @@ impl EventLoop {
             && self.state.cumulative_cost >= max_cost
         {
             return Some(TerminationReason::MaxCost);
+        }
+
+        if let Some(max_tokens) = cfg.swarm.max_tokens
+            && self.state.cumulative_tokens >= max_tokens
+        {
+            return Some(TerminationReason::MaxTokens);
+        }
+
+        if cfg.stall_detection.enabled
+            && self.state.consecutive_stalls >= cfg.stall_detection.max_stalls.max(1)
+        {
+            warn!(
+                consecutive_stalls = self.state.consecutive_stalls,
+                max_stalls = cfg.stall_detection.max_stalls.max(1),
+                reason = self.state.last_stall_reason.as_deref().unwrap_or("unknown"),
+                "Loop stalled across consecutive iterations"
+            );
+            return Some(TerminationReason::LoopStalled);
         }
 
         if self.state.consecutive_failures >= cfg.max_consecutive_failures {
@@ -872,6 +1096,187 @@ impl EventLoop {
         debug!(topic = topic, "Published {} event", topic);
     }
 
+    /// Returns true if all `requires_seen` topics for `hat_id` have been observed.
+    fn hat_barrier_satisfied(&self, hat_id: &HatId) -> bool {
+        let Some(cfg) = self.registry.get_config(hat_id) else {
+            return true;
+        };
+        cfg.requires_seen
+            .iter()
+            .all(|topic| self.state.seen_topics.contains(topic))
+    }
+
+    /// Returns the first hat with pending events whose `requires_seen` barrier
+    /// is satisfied.
+    fn unblocked_pending_hat(&self) -> Option<&HatId> {
+        self.bus.hat_ids().find(|id| {
+            self.bus
+                .peek_pending(id)
+                .is_some_and(|events| !events.is_empty())
+                && self.hat_barrier_satisfied(id)
+        })
+    }
+
+    /// Records effective tokens consumed by `hat` for Tier 1/2 budget enforcement.
+    pub fn record_tokens(&mut self, hat: &HatId, tokens: u64) {
+        self.state.record_tokens(hat, tokens);
+    }
+
+    /// True if `event_loop.swarm.max_tokens` is configured and reached.
+    pub fn is_global_token_budget_exhausted(&self) -> bool {
+        self.config
+            .event_loop
+            .swarm
+            .max_tokens
+            .is_some_and(|limit| self.state.cumulative_tokens >= limit)
+    }
+
+    /// True if `hats.<hat>.token_budget` is configured and reached.
+    pub fn is_hat_token_budget_exhausted(&self, hat: &HatId) -> bool {
+        self.registry
+            .get_config(hat)
+            .and_then(|cfg| cfg.token_budget)
+            .is_some_and(|limit| self.state.tokens_for_hat(hat) >= limit)
+    }
+
+    /// Publishes an orchestrator-synthesized event onto the bus and marks it seen.
+    pub fn publish_system_event(&mut self, topic: &str, payload: &str) {
+        let event = Event::new(topic, payload);
+        self.state.seen_topics.insert(topic.to_string());
+        self.bus.publish(event);
+    }
+
+    /// When `event_loop.swarm.allow_parallel_hats: true` and `>= 2` distinct
+    /// unblocked non-script hats have pending events with safe isolation (at
+    /// most one non-`read_only`, non-`worktree` writer), drains those hats and
+    /// returns isolated dispatch prompts so the runner can execute them
+    /// concurrently under `max_parallel_workers`.
+    pub fn take_parallel_hat_batch(&mut self) -> Option<Vec<ParallelHatDispatch>> {
+        if !self.config.event_loop.swarm.allow_parallel_hats
+            || self.registry.is_empty()
+            || self.bus.has_human_pending()
+        {
+            return None;
+        }
+
+        let script_hat_ids = self.active_script_hat_ids();
+        let mut candidate_ids: Vec<HatId> = self.bus.hat_ids().cloned().collect();
+        candidate_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
+        let ready_ids: Vec<HatId> = candidate_ids
+            .into_iter()
+            .filter(|id| {
+                !script_hat_ids.contains(id)
+                    && self
+                        .bus
+                        .peek_pending(id)
+                        .is_some_and(|events| !events.is_empty())
+                    && self.hat_barrier_satisfied(id)
+                    && self.registry.get_config(id).is_some_and(|c| !c.is_script())
+            })
+            .collect();
+
+        if ready_ids.len() < 2 {
+            return None;
+        }
+
+        // Enforce write-isolation invariant at dispatch time: at most one
+        // shared-directory writer (non-ReadOnly, non-Worktree) may run in the batch.
+        let mut shared_writers = 0usize;
+        let mut selected_ids = Vec::new();
+        for id in ready_ids {
+            let Some(cfg) = self.registry.get_config(&id) else {
+                continue;
+            };
+            let iso = cfg.effective_isolation();
+            if iso != crate::config::IsolationMode::ReadOnly
+                && iso != crate::config::IsolationMode::Worktree
+            {
+                if shared_writers >= 1 {
+                    continue;
+                }
+                shared_writers += 1;
+            }
+            selected_ids.push(id);
+        }
+
+        if selected_ids.len() < 2 {
+            return None;
+        }
+
+        // Begin a single gated iteration for the parallel batch.
+        self.begin_gated_iteration();
+        self.state.script_iteration = false;
+        self.state.last_active_hat_ids = selected_ids.clone();
+
+        let mut dispatches = Vec::new();
+        let mut system_events = Vec::new();
+
+        for id in selected_ids {
+            let pending = self.bus.take_pending(&id);
+            if pending.is_empty() {
+                continue;
+            }
+            let (drop_pending, exhausted_event) = self.check_hat_exhaustion(&id, &pending);
+            if drop_pending {
+                if let Some(ev) = exhausted_event {
+                    system_events.push(ev);
+                }
+                continue;
+            }
+            if self.is_hat_token_budget_exhausted(&id) {
+                let topic = format!("{}.budget_exhausted", id.as_str());
+                let payload = format!(
+                    "Hat '{}' reached token_budget ({} tokens consumed)",
+                    id.as_str(),
+                    self.state.tokens_for_hat(&id)
+                );
+                system_events.push(Event::new(topic, payload));
+                continue;
+            }
+
+            let Some(hat) = self.registry.get(&id).cloned() else {
+                continue;
+            };
+            let Some(hat_config) = self.registry.get_config(&id).cloned() else {
+                continue;
+            };
+
+            self.record_hat_activations(std::slice::from_ref(&id));
+            let events_context = pending
+                .iter()
+                .map(|e| Self::format_event(e))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let resolved_scratchpad = ScratchpadConfig::resolve(
+                hat_config.scratchpad.as_ref(),
+                &self.config.core.scratchpad,
+            );
+            let prompt = self.apply_stall_feedback(self.instruction_builder.build_custom_hat(
+                &hat,
+                &events_context,
+                &resolved_scratchpad,
+            ));
+            dispatches.push(ParallelHatDispatch {
+                hat_id: id,
+                hat_config,
+                prompt,
+                trigger_events: pending,
+            });
+        }
+
+        for ev in system_events {
+            self.state.seen_topics.insert(ev.topic.as_str().to_string());
+            self.bus.publish(ev);
+        }
+
+        if dispatches.is_empty() {
+            None
+        } else {
+            Some(dispatches)
+        }
+    }
+
     /// Gets the next hat to execute (if any have pending events).
     ///
     /// Per "Hatless Ralph" architecture: When custom hats are defined, Ralph is
@@ -881,7 +1286,7 @@ impl EventLoop {
     /// - Solo mode (no custom hats): Returns "ralph" if Ralph has pending events
     /// - Multi-hat mode (custom hats defined): Always returns "ralph" if ANY hat has pending events
     pub fn next_hat(&self) -> Option<&HatId> {
-        let next = self.bus.next_hat_with_pending();
+        let next = self.unblocked_pending_hat();
 
         // If no pending hat events but human interactions are pending, route to Ralph.
         if next.is_none() && self.bus.has_human_pending() {
@@ -951,6 +1356,7 @@ impl EventLoop {
                 malformed: replay_malformed,
             },
             Vec::new(),
+            None,
         )?;
 
         if let Ok(metadata) = std::fs::metadata(&path) {
@@ -1002,7 +1408,7 @@ impl EventLoop {
     /// Use this after `process_output` to detect if the LLM failed to publish an event.
     /// If false after processing, the loop will terminate on the next iteration.
     pub fn has_pending_events(&self) -> bool {
-        self.bus.next_hat_with_pending().is_some() || self.bus.has_human_pending()
+        self.unblocked_pending_hat().is_some() || self.bus.has_human_pending()
     }
 
     /// Checks if any pending events are human-related (human.response, human.guidance).
@@ -1074,24 +1480,48 @@ impl EventLoop {
     /// Returns true if a fallback event was injected, false if recovery is not possible.
     pub fn inject_fallback_event(&mut self) -> bool {
         // If a custom hat was last executing, target the fallback back to it
-        // This preserves hat context instead of always falling back to Ralph
-        let fallback_event = match &self.state.last_hat {
-            Some(hat_id) if hat_id.as_str() != "ralph" => {
-                let publishes = self.get_hat_publishes(hat_id);
+        // This preserves hat context instead of always falling back to Ralph.
+        // In multi-hat mode `state.last_hat` is `"ralph"` (the constant coordinator),
+        // so fall back to `last_active_hat_ids` to keep recovery scoped to the
+        // actual non-script hat that ran and avoid catch-all `ralph` leaks.
+        let target_hat = self
+            .state
+            .last_hat
+            .as_ref()
+            .filter(|hat_id| hat_id.as_str() != "ralph")
+            .or_else(|| {
+                self.state.last_active_hat_ids.iter().find(|hat_id| {
+                    hat_id.as_str() != "ralph"
+                        && self.registry.get(hat_id).is_some()
+                        && !self.is_script_hat(hat_id)
+                })
+            })
+            .cloned();
+
+        let fallback_event = match target_hat {
+            Some(hat_id) => {
+                let publishes = self.get_hat_publishes(&hat_id);
+                let failure_note = if self.state.consecutive_failures > 0 {
+                    " Note: the previous backend execution exited non-zero; inspect workspace state before continuing."
+                } else {
+                    ""
+                };
                 let payload = if publishes.is_empty() {
                     format!(
-                        "RECOVERY: Previous iteration by hat `{}` did not publish an event. \
+                        "RECOVERY: Previous iteration by hat `{}` did not publish an event.{} \
                          Emit exactly one valid next event via `ralph emit`, or stop only after \
                          publishing the configured completion event.",
-                        hat_id.as_str()
+                        hat_id.as_str(),
+                        failure_note
                     )
                 } else {
                     format!(
-                        "RECOVERY: Previous iteration by hat `{}` did not publish an event. \
+                        "RECOVERY: Previous iteration by hat `{}` did not publish an event.{} \
                          This failed because no event was emitted. Emit exactly ONE valid next \
                          event via `ralph emit`. Allowed topics: `{}`. Do not only write prose \
                          or update files. Stop immediately after emitting.",
                         hat_id.as_str(),
+                        failure_note,
                         publishes.join("`, `")
                     )
                 };
@@ -1100,9 +1530,9 @@ impl EventLoop {
                     hat = %hat_id.as_str(),
                     "Injecting fallback event to recover - targeting last hat with task.resume"
                 );
-                Event::new("task.resume", payload).with_target(hat_id.clone())
+                Event::new("task.resume", payload).with_target(hat_id)
             }
-            _ => {
+            None => {
                 debug!("Injecting fallback event to recover - triggering Ralph with task.resume");
                 Event::new(
                     "task.resume",
@@ -1168,7 +1598,8 @@ impl EventLoop {
                 self.ralph.clear_robot_guidance();
                 let with_skills = self.prepend_auto_inject_skills(base_prompt);
                 let with_scratchpad = self.prepend_scratchpad(with_skills);
-                let final_prompt = self.prepend_ready_tasks(with_scratchpad);
+                let final_prompt =
+                    self.apply_stall_feedback(self.prepend_ready_tasks(with_scratchpad));
 
                 debug!("build_prompt: routing to HatlessRalph (solo mode)");
                 return Some(final_prompt);
@@ -1185,6 +1616,10 @@ impl EventLoop {
                 for id in &all_hat_ids {
                     if script_hat_ids.contains(id) {
                         // Left for a script iteration.
+                        continue;
+                    }
+                    if !self.hat_barrier_satisfied(id) {
+                        // Keep pending events parked until requires_seen barrier clears.
                         continue;
                     }
                     let pending = self.bus.take_pending(id);
@@ -1273,7 +1708,8 @@ impl EventLoop {
                 self.ralph.clear_robot_guidance();
                 let with_skills = self.prepend_auto_inject_skills(base_prompt);
                 let with_scratchpad = self.prepend_scratchpad(with_skills);
-                let final_prompt = self.prepend_ready_tasks(with_scratchpad);
+                let final_prompt =
+                    self.apply_stall_feedback(self.prepend_ready_tasks(with_scratchpad));
 
                 return Some(final_prompt);
             }
@@ -1311,10 +1747,10 @@ impl EventLoop {
             ScratchpadConfig::resolve(hat_scratchpad, &self.config.core.scratchpad);
         self.ralph
             .set_active_scratchpad(resolved_scratchpad.clone());
-        Some(
+        let prompt =
             self.instruction_builder
-                .build_custom_hat(hat, &events_context, &resolved_scratchpad),
-        )
+                .build_custom_hat(hat, &events_context, &resolved_scratchpad);
+        Some(self.apply_stall_feedback(prompt))
     }
 
     /// Stores guidance payloads, persists them to scratchpad, and prepares them for prompt injection.
@@ -1960,7 +2396,7 @@ impl EventLoop {
         if let Some(active_hat_id) = self
             .determine_active_hat_ids(&pending_events)
             .into_iter()
-            .next()
+            .find(|id| self.hat_barrier_satisfied(id))
         {
             return active_hat_id;
         }
@@ -1977,40 +2413,63 @@ impl EventLoop {
     /// `default_publishes` would only be published to the bus (triggering downstream hats)
     /// but never detected by `check_completion_event`, causing an infinite loop.
     pub fn check_default_publishes(&mut self, hat_id: &HatId) {
-        if let Some(config) = self.registry.get_config(hat_id)
-            && let Some(default_topic) = &config.default_publishes
-        {
-            if default_topic.as_str() == self.config.event_loop.completion_promise {
-                warn!(
-                    hat = %hat_id.as_str(),
-                    topic = %default_topic,
-                    "default_publishes matches completion_promise — requiring explicit agent event"
-                );
-                let resume_event = Event::new(
-                    "task.resume",
-                    format!(
-                        "Recovery: hat `{}` produced no events, and its default_publishes is the completion promise `{}`. Ralph will not complete silently; emit explicit completion evidence or a valid non-terminal event.",
-                        hat_id.as_str(),
-                        default_topic
-                    ),
-                )
-                .with_target(hat_id.clone());
-                self.state.record_event(&resume_event);
-                self.bus.publish(resume_event);
-                return;
-            }
+        let Some(default_topic) = self
+            .registry
+            .get_config(hat_id)
+            .and_then(|config| config.default_publishes.clone())
+        else {
+            return;
+        };
 
-            let default_event = Event::new(default_topic.as_str(), "").with_source(hat_id.clone());
-
-            debug!(
+        if default_topic.as_str() == self.config.event_loop.completion_promise {
+            warn!(
                 hat = %hat_id.as_str(),
                 topic = %default_topic,
-                "No events written by hat, injecting default_publishes event"
+                "default_publishes matches completion_promise — requiring explicit agent event"
             );
-
-            self.state.record_event(&default_event);
-            self.bus.publish(default_event);
+            let resume_event = Event::new(
+                "task.resume",
+                format!(
+                    "Recovery: hat `{}` produced no events, and its default_publishes is the completion promise `{}`. Ralph will not complete silently; emit explicit completion evidence or a valid non-terminal event.",
+                    hat_id.as_str(),
+                    default_topic
+                ),
+            )
+            .with_target(hat_id.clone());
+            self.state.record_event(&resume_event);
+            self.bus.publish(resume_event);
+            return;
         }
+
+        let default_event = match self.gate_event(default_topic.as_str(), "") {
+            Some(blocked) => {
+                debug!(
+                    hat = %hat_id.as_str(),
+                    topic = %default_topic,
+                    blocked_topic = %blocked.topic,
+                    "default_publishes blocked by gate, injecting blocked event"
+                );
+                blocked
+            }
+            None => {
+                debug!(
+                    hat = %hat_id.as_str(),
+                    topic = %default_topic,
+                    "No events written by hat, injecting default_publishes event"
+                );
+                Event::new(default_topic.as_str(), "").with_source(hat_id.clone())
+            }
+        };
+
+        self.state.record_event(&default_event);
+        self.diagnostics.log_orchestration(
+            self.state.iteration,
+            "default_publishes",
+            crate::diagnostics::OrchestrationEvent::EventPublished {
+                topic: default_event.topic.to_string(),
+            },
+        );
+        self.bus.publish(default_event);
     }
 
     /// Returns a mutable reference to the event bus for direct event publishing.
@@ -2083,6 +2542,10 @@ impl EventLoop {
                 reason: reason.to_string(),
             },
         );
+
+        // Non-stalled iteration resets consecutive stall count.
+        self.state.consecutive_stalls = 0;
+        self.state.last_stall_reason = None;
 
         // Track failures
         if success {
@@ -2562,7 +3025,7 @@ impl EventLoop {
     /// handle.
     pub fn process_events_from_jsonl(&mut self) -> std::io::Result<ProcessedEvents> {
         let result = self.event_reader.read_new_events()?;
-        self.process_parse_result(result, Vec::new())
+        self.process_parse_result(result, Vec::new(), None)
             .map(|(processed, _)| processed)
     }
 
@@ -2570,16 +3033,22 @@ impl EventLoop {
     ///
     /// This is the single source of truth for event validation, backpressure,
     /// scope enforcement, gates, and bus publishing. Both
-    /// `process_events_from_jsonl` and `process_events_from_jsonl_with_waves`
-    /// delegate to this method.
+    /// `process_events_from_jsonl`, `process_events_from_jsonl_with_waves`, and
+    /// `process_wave_results_from_jsonl` delegate to this method.
     ///
     /// `wave_events` are wave dispatch events, already partitioned out. They
     /// are only gated here: the ones that pass are returned for dispatch, and
     /// the ones that fail are replaced by blocked events routed like the rest.
+    ///
+    /// When `active_hat_override` is `Some`, scope enforcement checks merged
+    /// wave/parallel-hat result events against those worker hats (not the
+    /// previously active dispatcher hat, such as a script hat that emitted the
+    /// wave) and lets orchestrator-synthesized diagnostic events pass through.
     fn process_parse_result(
         &mut self,
         result: crate::event_reader::ParseResult,
         wave_events: Vec<crate::event_reader::Event>,
+        active_hat_override: Option<&[HatId]>,
     ) -> std::io::Result<(ProcessedEvents, Vec<crate::event_reader::Event>)> {
         let mut passing_wave_events = Vec::with_capacity(wave_events.len());
         let mut blocked_wave_events = Vec::new();
@@ -2638,10 +3107,35 @@ impl EventLoop {
         // --- Scope enforcement: filter events against active hat's publishes ---
         // Opt-in through enforce_hat_scope, except for script iterations: a
         // script has no prose to fall back on, so a wrong topic is a bug.
-        let events = if self.config.event_loop.enforce_hat_scope || self.state.script_iteration {
-            let active_hats = self.state.last_active_hat_ids.clone();
+        // Merged wave results are attributed to the wave worker hat (never the
+        // launching script/dispatcher hat), while orchestrator-synthesized wave
+        // events pass through directly so `wave.worker.failed` / `scope_violation`
+        // / `merge.conflict` / `swarm.trail.summary` are never swallowed.
+        let enforce_scope = if active_hat_override.is_some() {
+            self.config.event_loop.enforce_hat_scope
+        } else {
+            self.config.event_loop.enforce_hat_scope || self.state.script_iteration
+        };
+        let events = if enforce_scope {
+            let active_hats = match active_hat_override {
+                Some(worker_hats) => worker_hats.to_vec(),
+                None => self.state.last_active_hat_ids.clone(),
+            };
+            let is_merged_batch = active_hat_override.is_some();
             let (in_scope, out_of_scope): (Vec<_>, Vec<_>) =
                 events.into_iter().partition(|event| {
+                    if is_merged_batch
+                        && (matches!(
+                            event.topic.as_str(),
+                            "wave.worker.failed" | "merge.conflict" | "swarm.trail.summary"
+                        ) || active_hats.iter().any(|hat_id| {
+                            event.topic == format!("{}.scope_violation", hat_id.as_str())
+                                || event.topic == format!("{}.timeout", hat_id.as_str())
+                                || event.topic == format!("{}.failed", hat_id.as_str())
+                        }))
+                    {
+                        return true;
+                    }
                     if active_hats.is_empty() {
                         return true; // Ralph coordinating — no scope restriction
                     }
@@ -2747,8 +3241,15 @@ impl EventLoop {
                 continue;
             }
 
-            let event = Event::new(event.topic, payload);
-            validated_events.push(self.validate_evidence(event, is_wave_event));
+            let mut proto_event = Event::new(event.topic, payload);
+            if let Some(wave_id) = event.wave_id {
+                proto_event = proto_event.with_wave(
+                    wave_id,
+                    event.wave_index.unwrap_or(0),
+                    event.wave_total.unwrap_or(1),
+                );
+            }
+            validated_events.push(self.validate_evidence(proto_event, is_wave_event));
         }
         validated_events.extend(blocked_wave_events);
 
@@ -3250,6 +3751,35 @@ impl EventLoop {
     pub fn process_events_from_jsonl_with_waves(
         &mut self,
     ) -> std::io::Result<ProcessedEventsWithWaves> {
+        self.process_events_from_jsonl_with_waves_and_scope(None)
+    }
+
+    /// Process merged wave result events from JSONL, attributing scope
+    /// enforcement to `worker_hat_id` instead of the previously active hat
+    /// (for example, a script dispatcher hat that emitted the wave).
+    pub fn process_wave_results_from_jsonl(
+        &mut self,
+        worker_hat_id: &HatId,
+    ) -> std::io::Result<ProcessedEventsWithWaves> {
+        self.process_events_from_jsonl_with_waves_and_scope(Some(std::slice::from_ref(
+            worker_hat_id,
+        )))
+    }
+
+    /// Process merged events from a heterogeneous parallel hat batch,
+    /// attributing scope enforcement to `batch_hat_ids` instead of the
+    /// previously active hat.
+    pub fn process_parallel_hat_results_from_jsonl(
+        &mut self,
+        batch_hat_ids: &[HatId],
+    ) -> std::io::Result<ProcessedEventsWithWaves> {
+        self.process_events_from_jsonl_with_waves_and_scope(Some(batch_hat_ids))
+    }
+
+    fn process_events_from_jsonl_with_waves_and_scope(
+        &mut self,
+        active_hat_override: Option<&[HatId]>,
+    ) -> std::io::Result<ProcessedEventsWithWaves> {
         let result = self.event_reader.read_new_events()?;
 
         // Partition: wave dispatch events vs regular events.
@@ -3283,7 +3813,8 @@ impl EventLoop {
             events: regular_events,
             malformed: result.malformed,
         };
-        let (processed, wave_events) = self.process_parse_result(regular_result, wave_events)?;
+        let (processed, wave_events) =
+            self.process_parse_result(regular_result, wave_events, active_hat_override)?;
 
         Ok(ProcessedEventsWithWaves {
             processed,
@@ -3438,12 +3969,16 @@ fn termination_status_text(reason: &TerminationReason) -> &'static str {
         TerminationReason::MaxScriptRuns => "Stopped at script run limit.",
         TerminationReason::MaxRuntime => "Stopped at runtime limit.",
         TerminationReason::MaxCost => "Stopped at cost limit.",
+        TerminationReason::MaxTokens => "Stopped at token limit.",
         TerminationReason::ConsecutiveFailures => "Too many consecutive failures.",
         TerminationReason::LoopThrashing => {
             "Loop thrashing detected - same hat repeatedly blocked."
         }
         TerminationReason::LoopStale => {
             "Stale loop detected - same topic emitted 3+ times consecutively."
+        }
+        TerminationReason::LoopStalled => {
+            "Loop stalled - consecutive iterations halted with no progress."
         }
         TerminationReason::ValidationFailure => "Too many consecutive malformed JSONL events.",
         TerminationReason::Stopped => "Manually stopped.",

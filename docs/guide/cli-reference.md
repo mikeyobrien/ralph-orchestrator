@@ -48,6 +48,8 @@ If `-H/--hats` is provided, it takes precedence over hats in `-c`:
 | `core.scratchpad` | Path to scratchpad file (string shorthand for `scratchpad.path`) |
 | `core.specs_dir` | Path to specs directory |
 
+Ralph rejects dotted overrides outside `core.*` unless the argument names an existing file. For example, use `ralph run --backend gemini` instead of `ralph run -c cli.backend=gemini`.
+
 ### Hat Collection Sources (`-H`)
 
 The `-H` flag specifies where to load hat collections from.
@@ -115,7 +117,7 @@ ralph init [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
-| `--backend <NAME>` | Backend: `claude`, `kiro`, `gemini`, `codex`, `forge`, `amp`, `copilot`, `opencode`, `pi`, `roo`, `omp`, `custom` |
+| `--backend <NAME>` | Backend: `claude`, `kiro`, `kiro-acp`, `gemini`, `agy`, `antigravity`, `codex`, `forge`, `amp`, `copilot`, `opencode`, `pi`, `roo`, `omp`, `custom` |
 | `--preset <NAME>` | Removed (monolithic presets no longer supported) |
 | `--list-presets` | List available built-in hat collections |
 | `--force` | Overwrite existing config |
@@ -323,7 +325,12 @@ ralph hats [OPTIONS] [COMMAND]
 - `list [--format table|json]`
 - `show <name>`
 - `validate [-i|--instructions]`
-- `graph [--format unicode|ascii|compact|mermaid] [--backend <backend>]`
+- `graph [--format unicode|ascii|compact|mermaid|ai] [--backend <backend>]`
+
+`graph` renders the hat topology DAG. The `unicode` (default), `ascii`,
+`compact`, and `mermaid` formats render locally and deterministically without
+invoking a model; `--format ai` calls a model via the configured backend
+(`-b`/`--backend` is ignored by local formats).
 
 `validate` checks topology only: starting event has a subscriber, published
 events have subscribers, dead ends. `-i/--instructions` adds instruction sanity
@@ -406,6 +413,75 @@ Each payload becomes an event tagged with a shared `wave_id`. The loop runner sp
 Blocked when `RALPH_WAVE_WORKER=1` (prevents nested waves).
 
 See [Agent Waves](../advanced/agent-waves.md) for full details.
+
+### ralph factory
+
+Native Rust subcommands for the Software Factory workflow (`v2.14.0`). See [Software Factory](software-factory.md) for end-to-end architecture and guides.
+
+```bash
+ralph factory <COMMAND>
+```
+
+**Subcommands and flags:**
+
+| Command | Description |
+|---------|-------------|
+| `init [--with-invariants] [--parallel-verify] [--force]` | Scaffold `COMPASS.md` and a concise `factory:` `ralph.yml` (`--with-invariants` sets `factory.invariants: true`, `--parallel-verify` sets `factory.parallel_verify: true`, `--force` overwrites existing files) |
+| `probe [--invariants]` | Run polyglot workspace readiness, hygiene, security, and optional `COMPASS.md` probe; emits `upgrade.passed` or `upgrade.needed` |
+| `verify [--invariants] [--fanout-aspects] [--exit-code]` | Run deterministic pre-review verification (tests, hygiene, security, optional invariants). Emits `checks.green` or `verify.blocked` / `verify.rejected` (or 2 aspect wave events with `--fanout-aspects`). `--exit-code` skips event emission and exits non-zero unless status is `checks.green` |
+| `gate [--invariants]` | Run the final `LOOP_COMPLETE` gate (shares verification core with `verify` and promotes invariant locks when `--invariants` is set); exits non-zero on failure without emitting events |
+| `verdict` | Deterministic zero-token aggregator for parallel aspect verifier results (`RALPH_TRIGGER_EVENTS_FILE` or `RALPH_TRIGGER_TOPIC` / `RALPH_TRIGGER_PAYLOAD` / `RALPH_TRIGGER_WAVE_*`); fails closed on missing, duplicate, mixed, or rejected wave results and emits `review.passed` + `LOOP_COMPLETE`, `slice.passed`, or `verify.rejected` |
+| `invariants red-gate` | Run pre-build red-before-green validation and write `.ralph/invariants.sha256` |
+| `invariants dispute-gate` | Run the fail-closed 1-shot `invariants.dispute` escape-hatch gate (max 1 dispute per wave) |
+| `invariants helpers` | Materialize or verify read-only `.ralph-invariants/_helpers.mjs` and print its path and SHA-256 JSON |
+
+`--invariants` enforces SHA-256-locked `.ralph-invariants/*.mjs` integrity, execution, and promotion state on `probe`, `verify`, and `gate`.
+
+Optional environment variables read by `ralph factory`: `RALPH_FACTORY_MODE`, `RALPH_FACTORY_VERIFY_SCRIPT`, `RALPH_EVAL_WAVE` (default `1`), `RALPH_TRIGGER_EVENTS_FILE`, `RALPH_TRIGGER_TOPIC`, `RALPH_TRIGGER_PAYLOAD`, `RALPH_TRIGGER_WAVE_ID`, `RALPH_TRIGGER_WAVE_INDEX`, `RALPH_TRIGGER_WAVE_TOTAL`, and `RALPH_EVENTS_FILE`.
+
+### ralph swarm
+
+Zero-LLM-overhead CLI commands for the live swarm message board backed by `flock()`-protected `.ralph/swarm-trails.jsonl`.
+
+```bash
+ralph swarm <COMMAND>
+```
+
+#### ralph swarm post
+
+Post a concise, TTL-expiring note to the live message board.
+
+```bash
+ralph swarm post --kind <KIND> --scope <SCOPE> --summary <TEXT> [OPTIONS]
+```
+
+**Options:**
+
+| Option | Description |
+|--------|-------------|
+| `--kind <finding\|dead-end\|claim\|veto>` | Required note kind (stored and displayed as `dead_end` in `.ralph/swarm-trails.jsonl` and `ralph swarm read`) |
+| `--scope <SCOPE>` | Required file path, module seam, or topic scope (non-empty) |
+| `--summary <TEXT>` | Required concise note for sibling workers (non-empty) |
+| `--ttl <SECS>` | Expiration TTL in seconds (default: `600`, must be `> 0`) |
+| `--wave <ID>` | Wave ID tag (defaults to `$RALPH_WAVE_ID`, else `global`) |
+| `--worker <INDEX>` | Worker index tag (defaults to `$RALPH_WAVE_INDEX`, else `0`) |
+
+#### ralph swarm read
+
+Read the compact, TTL-filtered, 8-byte SHA-256 deduplicated message board.
+
+```bash
+ralph swarm read [OPTIONS]
+```
+
+**Options:**
+
+| Option | Description |
+|--------|-------------|
+| `--wave <ID>` | Optional wave ID filter |
+| `--limit <N>` | Maximum number of deduplicated entries to print (default: `20`; `0` prints nothing) |
+
+Expired entries are omitted on read. Identical normalized notes across workers collapse into one line showing `seen_by=<count>[<workers>]`. An empty board prints `(empty board)`.
 
 ### ralph tools
 

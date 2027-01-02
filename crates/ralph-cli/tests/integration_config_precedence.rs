@@ -112,10 +112,9 @@ fn parse_hats(stdout: &str) -> serde_json::Value {
     serde_json::from_str(stdout).expect("expected valid JSON from 'hats list --format json'")
 }
 
-fn run_hats_without_config(flags: &[&str], stderr: std::process::Stdio) -> std::process::Output {
-    let dir = TempDir::new().expect("temp dir");
-    let out = common::ralph_command()
-        .current_dir(dir.path())
+fn hats_without_config(dir: &TempDir) -> std::process::Command {
+    let mut cmd = common::ralph_command();
+    cmd.current_dir(dir.path())
         .env_remove("RALPH_CONFIG")
         .env_remove("RALPH_WORKSPACE_ROOT")
         .env_remove("NO_COLOR")
@@ -124,7 +123,13 @@ fn run_hats_without_config(flags: &[&str], stderr: std::process::Stdio) -> std::
         .env("XDG_CONFIG_HOME", dir.path())
         .env("APPDATA", dir.path())
         .env("RUST_LOG", "warn")
-        .args(["hats", "list", "--format", "json"])
+        .args(["hats", "list", "--format", "json"]);
+    cmd
+}
+
+fn run_hats_without_config(flags: &[&str], stderr: std::process::Stdio) -> std::process::Output {
+    let dir = TempDir::new().expect("temp dir");
+    let out = hats_without_config(&dir)
         .args(flags)
         .stderr(stderr)
         .output()
@@ -148,13 +153,28 @@ fn test_logging_keeps_piped_stdout_valid_json() {
     run_hats_without_config(&[], std::process::Stdio::null());
 }
 
+#[cfg(unix)]
+#[test]
+fn test_logging_auto_color_ignores_terminal_stdout_when_stderr_is_piped() {
+    let dir = TempDir::new().unwrap();
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let out = hats_without_config(&dir)
+        .stdout(pty.slave)
+        .output()
+        .expect("execute ralph");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("not found, using defaults"), "{stderr}");
+    assert!(!out.stderr.contains(&0x1b), "ANSI escape on piped stderr");
+}
+
 #[test]
 fn test_logging_color_never_warns_only_on_stderr_without_ansi() {
     let out = run_hats_without_config(&["--color", "never"], std::process::Stdio::piped());
-    let warning = "Config file \"ralph.yml\" not found, using defaults";
+    let warning = "not found, using defaults";
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains(warning),
+        stderr.contains("ralph.yml") && stderr.contains(warning),
         "missing warning; stderr: {stderr}"
     );
     assert!(!String::from_utf8_lossy(&out.stdout).contains(warning));
@@ -369,14 +389,14 @@ fn test_builtin_hats_source_overrides_combined_config_hats() {
         .filter_map(|h| h["name"].as_str())
         .collect();
 
-    // builtin:code-assist defines planner and builder hats with display names
-    assert!(
-        names.iter().any(|name| name.contains("Planner")),
-        "expected planner hat from builtin:code-assist; got: {names:?}"
-    );
+    // builtin:code-assist defines builder and reviewer hats with display names
     assert!(
         names.iter().any(|name| name.contains("Builder")),
         "expected builder hat from builtin:code-assist; got: {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name.contains("Reviewer")),
+        "expected reviewer hat from builtin:code-assist; got: {names:?}"
     );
 
     // The combined config's "myplanner" hat must have been replaced

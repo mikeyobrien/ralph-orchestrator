@@ -273,14 +273,16 @@ fn resolve_configured_skills_dir(root: &Path, dir: &Path) -> PathBuf {
 
 /// Load config from workspace root, falling back to defaults.
 fn load_config(root: &Path) -> RalphConfig {
-    let mut merged = match config_resolution::default_core_value() {
+    let merged = match config_resolution::default_core_value() {
         Ok(value) => value,
         Err(_) => return RalphConfig::default(),
     };
 
+    let mut explicit = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+
     if let Ok(Some((user_value, _))) = config_resolution::load_optional_user_config_value() {
-        if let Ok(next) = config_resolution::merge_yaml_values(merged, user_value) {
-            merged = next;
+        if let Ok(next) = config_resolution::merge_yaml_values(explicit, user_value) {
+            explicit = next;
         } else {
             return RalphConfig::default();
         }
@@ -291,12 +293,18 @@ fn load_config(root: &Path) -> RalphConfig {
         && let Ok(value) =
             config_resolution::parse_yaml_value(&content, &path.display().to_string())
     {
-        if let Ok(next) = config_resolution::merge_yaml_values(merged, value) {
-            merged = next;
+        if let Ok(next) = config_resolution::merge_yaml_values(explicit, value) {
+            explicit = next;
         } else {
             return RalphConfig::default();
         }
     }
+
+    let _ = ralph_core::expand_factory_yaml_value(&mut explicit);
+    let merged = match config_resolution::merge_yaml_values(merged, explicit) {
+        Ok(next) => next,
+        Err(_) => return RalphConfig::default(),
+    };
 
     let mut config: RalphConfig = serde_yaml::from_value(merged).unwrap_or_default();
 
