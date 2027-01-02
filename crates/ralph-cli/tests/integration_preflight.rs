@@ -30,7 +30,12 @@ fn test_preflight_check_config_json() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("not found, using defaults"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warning = "not found, using defaults";
+    assert!(
+        stderr.contains(warning) || stdout.contains(warning),
+        "{stderr}\n{stdout}"
+    );
     let json_start = stdout.find('{').expect("no json start");
     let json_end = stdout.rfind('}').expect("no json end");
     let json = &stdout[json_start..=json_end];

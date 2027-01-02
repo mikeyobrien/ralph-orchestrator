@@ -726,3 +726,113 @@ gates:
         h.event_loop.state.abandoned_tasks
     );
 }
+
+const DEFAULT_PUBLISHES_HATS: &str = r#"
+hats:
+  builder:
+    name: "Builder"
+    description: "Builds with gated default_publishes"
+    triggers: ["build.task", "foundation.blocked"]
+    publishes: ["foundation.done"]
+    default_publishes: "foundation.done"
+  reviewer:
+    name: "Reviewer"
+    description: "Reviews"
+    triggers: ["foundation.done"]
+    publishes: ["review.passed"]
+"#;
+
+const COMMAND_GATE: &str = r#"
+gates:
+  - event: "foundation.done"
+    requires:
+      - command: ["sh", "-c", "true"]
+"#;
+
+#[test]
+fn default_publishes_failing_gate_emits_blocked_and_does_not_pass_gated_topic() {
+    let mut h = Harness::with_hats(DEFAULT_PUBLISHES_HATS, COMMAND_GATE);
+    h.use_runner(1, "checks failed");
+    h.start_iteration();
+
+    h.event_loop.check_default_publishes(&HatId::new("builder"));
+
+    assert!(
+        h.pending("reviewer").is_empty(),
+        "gated default_publishes must not reach reviewer when gate fails: {:?}",
+        h.pending("reviewer")
+    );
+    let builder = h.pending("builder");
+    assert_eq!(builder.len(), 1, "{builder:?}");
+    let (topic, payload) = &builder[0];
+    assert_eq!(topic, "foundation.blocked");
+    assert!(
+        payload.starts_with("Gate on `foundation.done` failed:"),
+        "{payload}"
+    );
+    assert!(payload.contains("checks failed"), "{payload}");
+    assert!(
+        !h.event_loop.state.seen_topics.contains("foundation.done"),
+        "blocked default_publishes must not be recorded in seen_topics"
+    );
+    assert!(
+        h.event_loop
+            .state
+            .seen_topics
+            .contains("foundation.blocked"),
+        "blocked event topic should be recorded in seen_topics"
+    );
+    let reasons = h.backpressure_reasons();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("Gate on `foundation.done` failed")),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn default_publishes_passing_gate_publishes_default_topic() {
+    let mut h = Harness::with_hats(DEFAULT_PUBLISHES_HATS, COMMAND_GATE);
+    let calls = h.use_runner(0, "");
+    h.start_iteration();
+
+    h.event_loop.check_default_publishes(&HatId::new("builder"));
+
+    assert_eq!(calls.lock().unwrap().len(), 1, "gate command must execute");
+    assert_eq!(
+        h.pending("reviewer"),
+        vec![("foundation.done".to_string(), String::new())]
+    );
+    assert!(h.pending("builder").is_empty());
+    assert!(h.event_loop.state.seen_topics.contains("foundation.done"));
+    assert!(
+        !h.event_loop
+            .state
+            .seen_topics
+            .contains("foundation.blocked")
+    );
+    assert!(h.backpressure_reasons().is_empty());
+}
+
+#[test]
+fn default_publishes_field_gate_fails_closed_on_empty_payload() {
+    let mut h = Harness::with_hats(DEFAULT_PUBLISHES_HATS, COMMIT_GATE);
+    h.commit("start");
+    h.start_iteration();
+
+    h.event_loop.check_default_publishes(&HatId::new("builder"));
+
+    assert!(h.pending("reviewer").is_empty());
+    let builder = h.pending("builder");
+    assert_eq!(builder.len(), 1, "{builder:?}");
+    assert_eq!(builder[0].0, "foundation.blocked");
+    assert!(builder[0].1.contains("field `commit`"), "{}", builder[0].1);
+    assert!(!h.event_loop.state.seen_topics.contains("foundation.done"));
+    assert!(
+        h.event_loop
+            .state
+            .seen_topics
+            .contains("foundation.blocked")
+    );
+}

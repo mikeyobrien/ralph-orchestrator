@@ -386,6 +386,8 @@ impl HookExecutorContract for HookExecutor {
 
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const STREAM_READ_BUFFER_BYTES: usize = 4096;
+#[cfg(unix)]
+const TERMINATION_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 
 type StreamCollector = thread::JoinHandle<io::Result<HookStreamOutput>>;
 
@@ -484,15 +486,36 @@ fn terminate_for_timeout(
     hook_name: &str,
     command: &str,
 ) -> Result<ExitStatus, HookExecutorError> {
-    // A child leading its own process group: kill the group so descendants
-    // holding the output pipes die too. `child.kill()` below still covers
-    // the leader if the group signal fails.
+    // A child leading its own process group: send SIGTERM to -pgid, wait up to
+    // grace while keeping the leader unreaped (WNOWAIT prevents PID/PGID reuse),
+    // then unconditionally send SIGKILL to -pgid so surviving grandchildren
+    // (including ones that outlive a cooperative leader or hold output pipes)
+    // are always reaped. `child.kill()` below still covers the leader if the
+    // group signal fails.
     #[cfg(unix)]
-    if own_process_group && let Ok(pid) = i32::try_from(child.id()) {
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGKILL,
-        );
+    if own_process_group && let Ok(pid_raw) = i32::try_from(child.id()) {
+        use crate::unix_process::{ChildWaitState, poll_child_exited_nowait};
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+
+        let pgid = Pid::from_raw(-pid_raw);
+        let _ = kill(pgid, Signal::SIGTERM);
+
+        let grace_started = Instant::now();
+        let mut leader_gone = false;
+        while grace_started.elapsed() < TERMINATION_GRACE_TIMEOUT {
+            match poll_child_exited_nowait(pid_raw) {
+                ChildWaitState::StillAlive => thread::sleep(WAIT_POLL_INTERVAL),
+                ChildWaitState::Exited => break,
+                ChildWaitState::Gone => {
+                    leader_gone = true;
+                    break;
+                }
+            }
+        }
+        if !leader_gone {
+            let _ = kill(pgid, Signal::SIGKILL);
+        }
     }
 
     if let Err(source) = child.kill() {
@@ -963,5 +986,40 @@ mod tests {
             serde_json::from_str(&written_payload).expect("parse captured stdin json");
 
         assert_eq!(parsed_payload, payload);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_grandchild_ignoring_sigterm_after_leader_exits() {
+        let temp_dir = tempdir().expect("tempdir");
+        let sentinel = temp_dir.path().join("late-side-effect");
+        let script_path = write_executable_script(
+            &temp_dir,
+            "spawn-stubborn-grandchild.sh",
+            &format!(
+                "trap 'exit 0' TERM\n\
+                 (trap '' TERM; sleep 1.2; printf late > \"{}\") &\n\
+                 while :; do sleep 0.1; done\n",
+                sentinel.display()
+            ),
+        );
+
+        let mut request = request_with_command(
+            temp_dir.path(),
+            vec![script_path.to_string_lossy().into_owned()],
+        );
+        request.timeout_seconds = 1;
+        request.own_process_group = true;
+
+        let result = HookExecutor::new()
+            .run(request)
+            .expect("hook run completes on timeout");
+        assert!(result.timed_out);
+
+        thread::sleep(Duration::from_millis(1600));
+        assert!(
+            !sentinel.exists(),
+            "grandchild ignoring SIGTERM must be killed by group SIGKILL before producing late side-effects"
+        );
     }
 }

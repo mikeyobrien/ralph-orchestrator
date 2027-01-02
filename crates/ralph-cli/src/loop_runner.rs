@@ -8,9 +8,9 @@ use anyhow::{Context, Result};
 use ralph_adapters::{
     AcpExecutor, AgyStreamParser, ClaudeStreamEvent, ClaudeStreamParser, CliBackend, CliExecutor,
     ConsoleStreamHandler, ContentBlock, CopilotStreamParser, JsonRpcStreamHandler,
-    OutputFormat as BackendOutputFormat, PiFamilyAssistantEvent, PiFamilyContentBlock,
-    PiFamilyEvent, PiFamilyStreamParser, PrettyStreamHandler, PtyConfig, PtyExecutor,
-    QuietStreamHandler, StreamHandler, TuiStreamHandler,
+    OpenCodeStreamParser, OutputFormat as BackendOutputFormat, PiFamilyAssistantEvent,
+    PiFamilyContentBlock, PiFamilyEvent, PiFamilyStreamParser, PrettyStreamHandler, PtyConfig,
+    PtyExecutor, QuietStreamHandler, StreamHandler, TuiStreamHandler,
 };
 use ralph_core::diagnostics::{HookDisposition, HookRunTelemetryEntry};
 use ralph_core::{
@@ -41,7 +41,10 @@ use crate::display::{
 };
 use crate::process_management;
 use crate::rpc_stdin::{GuidanceMessage, RpcDispatcher, run_stdin_reader, run_stdout_emitter};
-use crate::script_hat::{SCRIPT_BACKEND, ScriptHatReport, ScriptHatRequest, execute_script_hat};
+use crate::script_hat::{
+    DEFAULT_SCRIPT_HAT_MAX_OUTPUT_BYTES, SCRIPT_BACKEND, ScriptHatReport, ScriptHatRequest,
+    execute_script_hat,
+};
 use crate::web_robot_service::WebRobotService;
 use crate::{ColorMode, Verbosity};
 
@@ -51,6 +54,10 @@ pub(crate) struct ExecutionOutcome {
     pub success: bool,
     /// Whether a text CLI backend was terminated by the post-event grace deadline.
     pub post_event_grace_expired: bool,
+    /// Whether the hat activation hit its wall-clock (or non-grace inactivity) timeout.
+    pub timed_out: bool,
+    /// Native engine stall trigger summary when halted for making no progress.
+    pub stall_reason: Option<String>,
     pub termination: Option<TerminationReason>,
     pub total_cost_usd: f64,
     pub input_tokens: u64,
@@ -165,16 +172,13 @@ pub(crate) async fn run_loop_impl(
     // Per spec: Claude backend requires PTY mode to avoid hangs
     // TUI mode is observation-only - uses streaming mode, not interactive
     let interactive_requested = config.cli.default_mode == "interactive" && !enable_tui;
-    let user_interactive = if interactive_requested {
-        if stdout().is_terminal() {
+    let user_interactive = interactive_requested
+        && if stdout().is_terminal() {
             true
         } else {
             warn!("Interactive mode requested but stdout is not a TTY, falling back to autonomous");
             false
-        }
-    } else {
-        false
-    };
+        };
     // PTY is required for TUI/RPC observation and true interactive sessions.
     // Headless `ralph run --no-tui` should use CliExecutor so backends get their
     // non-interactive prompt forms (for example `claude -p` or `codex exec`).
@@ -739,6 +743,20 @@ pub(crate) async fn run_loop_impl(
         CancelEvent,
     }
 
+    let max_hat_concurrency = config
+        .hats
+        .values()
+        .map(|h| h.concurrency)
+        .max()
+        .unwrap_or(1);
+    let effective_global_parallel_cap = config
+        .event_loop
+        .swarm
+        .effective_max_parallel_workers(max_hat_concurrency);
+    let global_swarm_semaphore = Arc::new(tokio::sync::Semaphore::new(
+        effective_global_parallel_cap as usize,
+    ));
+
     let (mut reason, mode) = 'run: loop {
         if let Some(reason) = startup_exit {
             break 'run (reason, ExitMode::Normal);
@@ -852,6 +870,36 @@ pub(crate) async fn run_loop_impl(
                 .await?
         {
             break 'run (reason, ExitMode::Normal);
+        }
+
+        // Heterogeneous parallel stage overlap (`allow_parallel_hats: true`):
+        // when >= 2 distinct isolation-safe hats are triggered simultaneously
+        // (e.g. read_only `build_planner` || `invariant_author`), run them
+        // concurrently under the Tier 1 global semaphore.
+        if let Some(parallel_batch) = event_loop.take_parallel_hat_batch() {
+            consecutive_fallbacks = 0;
+            let interrupted = handle_parallel_hat_batch(
+                parallel_batch,
+                iteration,
+                &mut event_loop,
+                &backend,
+                &config,
+                &ctx,
+                &global_swarm_semaphore,
+                &interrupt_rx,
+                use_colors,
+                enable_rpc,
+                rpc_event_tx.as_ref(),
+                tui_state.as_ref(),
+            )
+            .await;
+            if let Err(e) = event_loop.save_loop_state(&loop_state_path) {
+                warn!("Failed to persist loop state: {}", e);
+            }
+            if interrupted {
+                break 'run (TerminationReason::Interrupted, ExitMode::Signal);
+            }
+            continue;
         }
 
         // Get next hat to execute, with fallback recovery if no pending events
@@ -1085,14 +1133,10 @@ pub(crate) async fn run_loop_impl(
         // Step 3: R13 per-worker timeout — active hat.timeout, else the resolved
         // adapter settings timeout for the effective backend (override → default
         // → built-in 300s). aggregate.timeout is excluded (aggregator-wait only).
-        let timeout_secs = config.per_worker_timeout_secs(
-            hat_config_opt.and_then(|c| c.timeout),
-            &backend_name_for_timeout,
-        );
+        let hat_timeout = hat_config_opt.and_then(|c| c.timeout);
+        let timeout_secs = config.per_worker_timeout_secs(hat_timeout, &backend_name_for_timeout);
         let timeout = Some(Duration::from_secs(timeout_secs));
-        if astra && let Some(exec) = pty_executor.as_mut() {
-            exec.set_wall_limit(Duration::from_secs(timeout_secs));
-        }
+        let wall_limit = sequential_wall_limit(timeout_secs, user_interactive, hat_timeout);
         let backend_label = if script_triggers.is_some() {
             SCRIPT_BACKEND.to_string()
         } else {
@@ -1136,7 +1180,7 @@ pub(crate) async fn run_loop_impl(
                     workspace_root: &config.core.workspace_root,
                     events_file: &resolve_current_events_path(&ctx),
                     timeout_secs,
-                    max_output_bytes: config.hooks.defaults.max_output_bytes,
+                    max_output_bytes: DEFAULT_SCRIPT_HAT_MAX_OUTPUT_BYTES,
                 })
                 .await;
                 show_script_output(
@@ -1151,6 +1195,8 @@ pub(crate) async fn run_loop_impl(
                     output: String::new(),
                     success: report.succeeded(),
                     post_event_grace_expired: false,
+                    timed_out: false,
+                    stall_reason: None,
                     termination: None,
                     total_cost_usd: 0.0,
                     input_tokens: 0,
@@ -1163,7 +1209,7 @@ pub(crate) async fn run_loop_impl(
                 };
                 Ok((outcome, Some(report)))
             } else if effective_backend.output_format == BackendOutputFormat::Acp {
-                execute_acp(
+                let acp_future = execute_acp(
                     &effective_backend,
                     &config,
                     &prompt,
@@ -1173,9 +1219,37 @@ pub(crate) async fn run_loop_impl(
                     iteration,
                     display_hat.as_str(),
                     &backend_name_for_timeout,
-                )
-                .await
-                .map(|outcome| (outcome, None))
+                );
+                let outcome = match wall_limit {
+                    Some(limit) => match tokio::time::timeout(limit, acp_future).await {
+                        Ok(res) => res?,
+                        Err(_) => {
+                            warn!(
+                                hat = %display_hat.as_str(),
+                                timeout_secs = limit.as_secs(),
+                                "ACP hat activation hit wall-clock timeout"
+                            );
+                            ExecutionOutcome {
+                                output: String::new(),
+                                success: false,
+                                post_event_grace_expired: false,
+                                timed_out: true,
+                                stall_reason: None,
+                                termination: None,
+                                total_cost_usd: 0.0,
+                                input_tokens: 0,
+                                output_tokens: 0,
+                                cache_read_tokens: 0,
+                                cache_write_tokens: 0,
+                                context_window: 0,
+                                context_tokens: 0,
+                                num_turns: 0,
+                            }
+                        }
+                    },
+                    None => acp_future.await?,
+                };
+                Ok((outcome, None))
             } else if use_pty {
                 execute_pty(
                     pty_executor.as_mut(),
@@ -1183,6 +1257,7 @@ pub(crate) async fn run_loop_impl(
                     &config,
                     &prompt,
                     user_interactive,
+                    wall_limit,
                     interrupt_rx_for_pty,
                     verbosity,
                     tui_lines_for_pty,
@@ -1195,30 +1270,46 @@ pub(crate) async fn run_loop_impl(
                 .map(|outcome| (outcome, None))
             } else {
                 let mut executor = CliExecutor::new(effective_backend.clone());
-                if astra {
-                    executor.set_wall_limit(Duration::from_secs(timeout_secs));
+                if let Some(limit) = wall_limit {
+                    executor.set_wall_limit(limit);
                 }
+                executor.set_stall_detection(
+                    config.event_loop.stall_detection.clone(),
+                    config.core.workspace_root.clone(),
+                );
                 let result = executor
                     .execute(&prompt, stdout(), timeout, verbosity == Verbosity::Verbose)
                     .await?;
+                let stall_reason = result
+                    .stall
+                    .as_ref()
+                    .map(ralph_adapters::StallTrigger::summary);
+                let hat_timed_out =
+                    result.timed_out && !result.post_event_grace_expired && stall_reason.is_none();
                 // Pi-family backends carry pre-parsed assistant text (the
                 // processor owns extraction, including the mandatory final-text
                 // fallback); other backends keep normalizing the raw stream.
                 // Metrics come from the structured result whenever the executor
                 // parsed one (Pi-family and Claude stream-json).
-                let output = match &result.extracted_text {
-                    Some(text) => text.clone(),
-                    None => normalize_cli_output_for_parsing(
-                        effective_backend.output_format,
-                        &result.output,
-                    ),
+                let output = if hat_timed_out || stall_reason.is_some() {
+                    String::new()
+                } else {
+                    match &result.extracted_text {
+                        Some(text) => text.clone(),
+                        None => normalize_cli_output_for_parsing(
+                            effective_backend.output_format,
+                            &result.output,
+                        ),
+                    }
                 };
                 let metrics = result.session_result.as_ref();
                 Ok((
                     ExecutionOutcome {
                         output,
-                        success: result.success,
+                        success: result.success && !hat_timed_out && stall_reason.is_none(),
                         post_event_grace_expired: result.post_event_grace_expired,
+                        timed_out: hat_timed_out,
+                        stall_reason,
                         termination: None,
                         total_cost_usd: metrics.map_or(0.0, |m| m.total_cost_usd),
                         input_tokens: metrics.map_or(0, |m| m.input_tokens),
@@ -1283,6 +1374,10 @@ pub(crate) async fn run_loop_impl(
         let output = outcome.output;
         let success = outcome.success;
         let post_event_grace_expired = outcome.post_event_grace_expired;
+        let stall_reason = outcome.stall_reason;
+        let hat_stalled = stall_reason.is_some();
+        let hat_timed_out = outcome.timed_out && !post_event_grace_expired && !hat_stalled;
+        let discard_partial = hat_timed_out || hat_stalled;
 
         // Note: TUI lines are now written directly to IterationBuffer during streaming,
         // so no post-execution transfer is needed.
@@ -1320,6 +1415,10 @@ pub(crate) async fn run_loop_impl(
         // resumes, and before the footer so its running total includes this
         // iteration.
         event_loop.add_cost(outcome.total_cost_usd);
+        event_loop.record_tokens(
+            &display_hat,
+            outcome.input_tokens.saturating_add(outcome.output_tokens),
+        );
 
         // Per-iteration footer for --no-tui: one line with budget/cost/elapsed
         // so tailing agents can catch runaway loops without parsing events.
@@ -1336,14 +1435,16 @@ pub(crate) async fn run_loop_impl(
             );
         }
 
-        // Log events from output before processing
-        log_events_from_output(
-            &mut event_logger,
-            iteration,
-            &hat_id,
-            &output,
-            event_loop.registry(),
-        );
+        // Log events from output before processing (skip for timed-out or stalled activations whose output is discarded)
+        if !discard_partial {
+            log_events_from_output(
+                &mut event_logger,
+                iteration,
+                &hat_id,
+                &output,
+                event_loop.registry(),
+            );
+        }
 
         // Emit synthetic iteration.summary row to events.jsonl (spec §10).
         log_iteration_summary(
@@ -1363,7 +1464,11 @@ pub(crate) async fn run_loop_impl(
             outcome.output_tokens,
         );
 
-        let termination = event_loop.process_output(&hat_id, &output, success);
+        let termination = if let Some(ref reason) = stall_reason {
+            event_loop.process_stalled_output(&display_hat, reason)
+        } else {
+            event_loop.process_output(&hat_id, &output, success)
+        };
 
         // A script that failed after emitting is not trusted: drop what it
         // emitted, so only `<hat>.failed` routes (published below).
@@ -1393,6 +1498,7 @@ pub(crate) async fn run_loop_impl(
                 TerminationReason::MaxIterations
                     | TerminationReason::MaxRuntime
                     | TerminationReason::MaxCost
+                    | TerminationReason::MaxTokens
             )
         );
         let termination = if defer_consecutive_failures || defer_budget_limit {
@@ -1404,6 +1510,9 @@ pub(crate) async fn run_loop_impl(
             warn!("Failed to persist loop state: {}", e);
         }
         if let Some(reason) = termination {
+            if reason == TerminationReason::LoopStalled {
+                let _ = event_loop.discard_unread_events();
+            }
             // Per spec: Log "All done! {promise} detected." when completion promise found
             if reason == TerminationReason::CompletionPromise {
                 info!(
@@ -1420,65 +1529,76 @@ pub(crate) async fn run_loop_impl(
             warn!(error = %e, "Failed to check planning session responses");
         }
 
-        let should_dispatch_plan_created_hooks = event_loop
-            .has_pending_plan_events_in_jsonl()
-            .inspect_err(|e| {
-                warn!(
-                    error = %e,
-                    "Failed to inspect unread JSONL events for semantic plan.* topics"
-                )
-            })
-            .unwrap_or(false);
+        if !discard_partial {
+            let should_dispatch_plan_created_hooks = event_loop
+                .has_pending_plan_events_in_jsonl()
+                .inspect_err(|e| {
+                    warn!(
+                        error = %e,
+                        "Failed to inspect unread JSONL events for semantic plan.* topics"
+                    )
+                })
+                .unwrap_or(false);
 
-        if should_dispatch_plan_created_hooks
-            && let Some(reason) = hooks
-                .dispatch(
-                    &event_loop,
-                    HookPhaseEvent::PrePlanCreated,
-                    event_loop.state().iteration,
-                    selected_hat_context(display_hat.as_str()),
-                )
-                .await?
-        {
-            break 'run (reason, ExitMode::Normal);
+            if should_dispatch_plan_created_hooks
+                && let Some(reason) = hooks
+                    .dispatch(
+                        &event_loop,
+                        HookPhaseEvent::PrePlanCreated,
+                        event_loop.state().iteration,
+                        selected_hat_context(display_hat.as_str()),
+                    )
+                    .await?
+            {
+                break 'run (reason, ExitMode::Normal);
+            }
+
+            let pending_human_interact_context = event_loop
+                .pending_human_interact_context_in_jsonl()
+                .inspect_err(|e| {
+                    warn!(
+                        error = %e,
+                        "Failed to inspect unread JSONL events for human.interact boundary"
+                    )
+                })
+                .ok()
+                .flatten();
+
+            if let Some(human_interact_context) = pending_human_interact_context
+                && let Some(reason) = hooks
+                    .dispatch(
+                        &event_loop,
+                        HookPhaseEvent::PreHumanInteract,
+                        event_loop.state().iteration,
+                        HookPayloadContextInput {
+                            human_interact: Some(human_interact_context),
+                            ..selected_hat_context(display_hat.as_str())
+                        },
+                    )
+                    .await?
+            {
+                break 'run (reason, ExitMode::Normal);
+            }
         }
 
-        let pending_human_interact_context = event_loop
-            .pending_human_interact_context_in_jsonl()
-            .inspect_err(|e| {
-                warn!(
-                    error = %e,
-                    "Failed to inspect unread JSONL events for human.interact boundary"
-                )
-            })
-            .ok()
-            .flatten();
-
-        if let Some(human_interact_context) = pending_human_interact_context
-            && let Some(reason) = hooks
-                .dispatch(
-                    &event_loop,
-                    HookPhaseEvent::PreHumanInteract,
-                    event_loop.state().iteration,
-                    HookPayloadContextInput {
-                        human_interact: Some(human_interact_context),
-                        ..selected_hat_context(display_hat.as_str())
-                    },
-                )
-                .await?
-        {
-            break 'run (reason, ExitMode::Normal);
-        }
-
-        // Read events from JSONL, partitioning wave events from regular events
-        let (processed_events, wave_events) =
+        // Read events from JSONL, partitioning wave events from regular events.
+        // A timed-out or stalled sequential activation is not trusted: discard its unread
+        // events and publish `<hat>.timeout` / stall recovery instead of routing partial output.
+        let (processed_events, wave_events, hat_timeout_discarded) = if discard_partial {
+            let discarded = event_loop
+                .discard_unread_events()
+                .inspect_err(|e| warn!(error = %e, "Failed to discard an interrupted hat's events"))
+                .unwrap_or(0);
+            (None, Vec::new(), discarded)
+        } else {
             match event_loop.process_events_from_jsonl_with_waves() {
-                Ok(result) => (Some(result.processed), result.wave_events),
+                Ok(result) => (Some(result.processed), result.wave_events, 0),
                 Err(e) => {
                     warn!(error = %e, "Failed to read events from JSONL");
-                    (None, Vec::new())
+                    (None, Vec::new(), 0)
                 }
-            };
+            }
+        };
 
         // Only durable events that survived JSONL processing can turn a
         // post-event grace termination into a successful iteration. The
@@ -1563,6 +1683,8 @@ pub(crate) async fn run_loop_impl(
                 &backend,
                 &config,
                 &ctx,
+                &global_swarm_semaphore,
+                effective_global_parallel_cap,
                 use_colors,
                 enable_rpc,
                 rpc_event_tx.as_ref(),
@@ -1571,7 +1693,31 @@ pub(crate) async fn run_loop_impl(
             .await;
         }
 
-        if let Some(report) = &script_report {
+        if hat_timed_out {
+            let timeout_event =
+                event_loop.publish_hat_timeout(&display_hat, timeout_secs, hat_timeout_discarded);
+            let triggered = event_loop
+                .registry()
+                .find_by_trigger(timeout_event.topic.as_str());
+            let record =
+                EventRecord::new(iteration, display_hat.as_str(), &timeout_event, triggered);
+            if let Err(e) = event_logger.log(&record) {
+                warn!("Failed to log hat timeout event: {}", e);
+            }
+            let _ = event_loop.discard_unread_events();
+        } else if let Some(ref reason) = stall_reason {
+            let stalled_event =
+                event_loop.publish_hat_stalled(&display_hat, reason, hat_timeout_discarded);
+            let triggered = event_loop
+                .registry()
+                .find_by_trigger(stalled_event.topic.as_str());
+            let record =
+                EventRecord::new(iteration, display_hat.as_str(), &stalled_event, triggered);
+            if let Err(e) = event_logger.log(&record) {
+                warn!("Failed to log hat stalled event: {}", e);
+            }
+            let _ = event_loop.discard_unread_events();
+        } else if let Some(report) = &script_report {
             // A completion or cancel promise is an emission even though Ralph
             // acts on it instead of publishing it (so `had_events` is false).
             let emitted_promise = processed_events
@@ -1584,26 +1730,14 @@ pub(crate) async fn run_loop_impl(
                 agent_wrote_events || emitted_promise || !wave_events.is_empty(),
                 script_discarded_events,
             );
-        } else if !agent_wrote_events && wave_events.is_empty() {
-            // Inject default_publishes for active hats only when agent wrote no events.
-            // Prefer the displayed execution hat first so a non-emitting turn still
-            // falls back to the hat the user actually saw in the banner.
-            let mut fallback_hats = Vec::new();
-            if display_hat.as_str() != "ralph" {
-                fallback_hats.push(display_hat.clone());
-            }
-            for active_hat_id in event_loop.state().last_active_hat_ids.clone() {
-                if !fallback_hats.contains(&active_hat_id) {
-                    fallback_hats.push(active_hat_id);
-                }
-            }
-
-            for active_hat_id in &fallback_hats {
-                event_loop.check_default_publishes(active_hat_id);
-                if event_loop.has_pending_events() {
-                    break; // One default is sufficient
-                }
-            }
+        } else {
+            maybe_inject_default_publishes(
+                &mut event_loop,
+                &display_hat,
+                success,
+                agent_wrote_events,
+                !wave_events.is_empty(),
+            );
         }
 
         // Check cancellation first (no chain validation) — takes priority over completion
@@ -1807,9 +1941,11 @@ fn finish_merge_loop(queue: &MergeQueue, loop_id: &str, reason: &TerminationReas
             TerminationReason::MaxScriptRuns => "max script runs reached",
             TerminationReason::MaxRuntime => "max runtime exceeded",
             TerminationReason::MaxCost => "max cost exceeded",
+            TerminationReason::MaxTokens => "max token budget exceeded",
             TerminationReason::ConsecutiveFailures => "consecutive failures",
             TerminationReason::LoopThrashing => "loop thrashing detected",
             TerminationReason::LoopStale => "stale loop detected",
+            TerminationReason::LoopStalled => "loop stalled (no progress detected)",
             TerminationReason::ValidationFailure => "validation failure",
             TerminationReason::Stopped => "manually stopped",
             TerminationReason::Interrupted => "interrupted by signal",
@@ -2029,6 +2165,55 @@ fn show_script_output(
             println!("{line}");
         }
     }
+}
+
+/// Injects `default_publishes` for a non-script hat turn that succeeded
+/// (`exit 0`) without emitting any regular or wave events.
+///
+/// When a non-script backend exits non-zero (`!success`) without emitting valid
+/// events, `default_publishes` is suppressed so downstream hats do not spin on
+/// failed/empty work; Ralph's consecutive-failure and fallback recovery path
+/// handles retries and termination instead.
+fn maybe_inject_default_publishes(
+    event_loop: &mut EventLoop,
+    display_hat: &HatId,
+    success: bool,
+    agent_wrote_events: bool,
+    has_wave_events: bool,
+) -> bool {
+    if agent_wrote_events || has_wave_events {
+        return false;
+    }
+
+    if !success {
+        warn!(
+            hat = %display_hat.as_str(),
+            consecutive_failures = event_loop.state().consecutive_failures,
+            "Backend exited non-zero without emitting events; suppressing default_publishes"
+        );
+        return false;
+    }
+
+    // Prefer the displayed execution hat first so a non-emitting turn still
+    // falls back to the hat the user actually saw in the banner.
+    let mut fallback_hats = Vec::new();
+    if display_hat.as_str() != "ralph" {
+        fallback_hats.push(display_hat.clone());
+    }
+    for active_hat_id in event_loop.state().last_active_hat_ids.clone() {
+        if !fallback_hats.contains(&active_hat_id) {
+            fallback_hats.push(active_hat_id);
+        }
+    }
+
+    for active_hat_id in &fallback_hats {
+        event_loop.check_default_publishes(active_hat_id);
+        if event_loop.has_pending_events() {
+            return true; // One default is sufficient
+        }
+    }
+
+    false
 }
 
 /// Publishes what a script hat run leads to, once its emitted events have
@@ -3048,12 +3233,26 @@ fn disposition_from_on_error(on_error: HookOnError) -> HookDisposition {
 /// # Returns
 /// * `None` - Continue processing (iteration complete)
 /// * `Some(TerminationReason)` - Stop the loop
+fn sequential_wall_limit(
+    timeout_secs: u64,
+    interactive: bool,
+    hat_timeout: Option<u32>,
+) -> Option<Duration> {
+    if interactive {
+        hat_timeout.map(|secs| Duration::from_secs(u64::from(secs)))
+    } else {
+        Some(Duration::from_secs(timeout_secs))
+    }
+}
+
 fn convert_termination_type(
     termination_type: ralph_adapters::TerminationType,
     interactive: bool,
 ) -> Option<TerminationReason> {
     match termination_type {
         ralph_adapters::TerminationType::Natural => None,
+        ralph_adapters::TerminationType::WallTimeout => None,
+        ralph_adapters::TerminationType::Stalled => None,
         ralph_adapters::TerminationType::IdleTimeout => {
             if interactive {
                 // In interactive mode, idle timeout signals iteration complete,
@@ -3086,6 +3285,9 @@ fn normalize_cli_output_for_parsing(
         BackendOutputFormat::StreamJson => extract_claude_stream_text(raw_output),
         BackendOutputFormat::AgyStreamJson => AgyStreamParser::extract_all_text(raw_output),
         BackendOutputFormat::CopilotStreamJson => CopilotStreamParser::extract_all_text(raw_output),
+        BackendOutputFormat::OpenCodeStreamJson => {
+            OpenCodeStreamParser::extract_all_text(raw_output)
+        }
         // Pi-family text now flows from the structured ExecutionResult (the
         // shared processor owns extraction), so no raw re-parse arm is needed.
         _ => raw_output.to_string(),
@@ -3168,6 +3370,7 @@ async fn execute_acp(
     let mut executor = AcpExecutor::new(backend.clone(), config.core.workspace_root.clone());
     let context_window = context_window_for_backend(config, backend_name);
     executor.set_context_window(context_window);
+    executor.set_stall_detection(Some(config.event_loop.stall_detection.clone()));
 
     let pty_result = if let Some(lines) = tui_lines {
         let mut handler = TuiStreamHandler::with_lines(verbosity == Verbosity::Verbose, lines);
@@ -3197,8 +3400,14 @@ async fn execute_acp(
         }
     };
 
+    let stall_reason = pty_result
+        .stall
+        .as_ref()
+        .map(ralph_adapters::StallTrigger::summary);
     let context_tokens = context_tokens_from_pty_result(&pty_result);
-    let output = if pty_result.extracted_text.is_empty() {
+    let output = if stall_reason.is_some() {
+        String::new()
+    } else if pty_result.extracted_text.is_empty() {
         pty_result.stripped_output
     } else {
         pty_result.extracted_text
@@ -3206,8 +3415,10 @@ async fn execute_acp(
 
     Ok(ExecutionOutcome {
         output,
-        success: pty_result.success,
+        success: pty_result.success && stall_reason.is_none(),
         post_event_grace_expired: false,
+        timed_out: false,
+        stall_reason,
         termination: None,
         total_cost_usd: pty_result.total_cost_usd,
         input_tokens: pty_result.input_tokens,
@@ -3229,6 +3440,7 @@ async fn execute_pty(
     config: &RalphConfig,
     prompt: &str,
     interactive: bool,
+    wall_limit: Option<Duration>,
     interrupt_rx: tokio::sync::watch::Receiver<bool>,
     verbosity: Verbosity,
     tui_lines: Option<Arc<std::sync::Mutex<Vec<ratatui::text::Line<'static>>>>>,
@@ -3265,6 +3477,12 @@ async fn execute_pty(
         &mut temp_executor
     };
 
+    if let Some(limit) = wall_limit {
+        exec.set_wall_limit(limit);
+    } else {
+        exec.clear_wall_limit();
+    }
+
     // Set TUI mode flag when TUI is connected (tui_lines is Some)
     // This replaces the broken output_rx.is_none() detection in PtyExecutor
     if tui_lines.is_some() {
@@ -3277,6 +3495,7 @@ async fn execute_pty(
     // the user may flip `event_loop.context_window_tokens` between runs.
     let context_window = context_window_for_backend(config, backend_name);
     exec.set_context_window(context_window);
+    exec.set_stall_detection(Some(config.event_loop.stall_detection.clone()));
 
     // Enter raw mode for interactive mode to capture keystrokes
     // Skip if TUI is connected - TUI owns raw mode and will manage it
@@ -3353,6 +3572,13 @@ async fn execute_pty(
 
     match result {
         Ok(pty_result) => {
+            let stall_reason = pty_result
+                .stall
+                .as_ref()
+                .map(ralph_adapters::StallTrigger::summary);
+            let wall_timed_out = pty_result.termination
+                == ralph_adapters::TerminationType::WallTimeout
+                && stall_reason.is_none();
             let context_tokens = context_tokens_from_pty_result(&pty_result);
             let termination = convert_termination_type(pty_result.termination, interactive);
 
@@ -3360,15 +3586,19 @@ async fn execute_pty(
             // otherwise fall back to stripped_output (non-JSON backends or interactive mode).
             // This fixes event parsing for Claude's stream-json output where event tags like
             // <event topic="..."> are inside JSON string values and not directly visible.
-            let output_for_parsing = if pty_result.extracted_text.is_empty() {
+            let output_for_parsing = if wall_timed_out || stall_reason.is_some() {
+                String::new()
+            } else if pty_result.extracted_text.is_empty() {
                 pty_result.stripped_output
             } else {
                 pty_result.extracted_text
             };
             Ok(ExecutionOutcome {
                 output: output_for_parsing,
-                success: pty_result.success,
+                success: pty_result.success && !wall_timed_out && stall_reason.is_none(),
                 post_event_grace_expired: false,
+                timed_out: wall_timed_out,
+                stall_reason,
                 termination,
                 total_cost_usd: pty_result.total_cost_usd,
                 input_tokens: pty_result.input_tokens,
@@ -4060,6 +4290,498 @@ struct WaveOutputs<'a> {
     tui: Option<&'a Arc<std::sync::Mutex<ralph_tui::TuiState>>>,
 }
 
+/// Execute a batch of simultaneously triggered, isolation-safe hats
+/// concurrently under the Tier 1 global semaphore.
+///
+/// Returns `true` if interrupted by Ctrl+C / SIGTERM so the caller exits cleanly.
+async fn handle_parallel_hat_batch(
+    batch: Vec<ralph_core::ParallelHatDispatch>,
+    iteration: u32,
+    event_loop: &mut ralph_core::EventLoop,
+    backend: &CliBackend,
+    config: &RalphConfig,
+    ctx: &LoopContext,
+    global_semaphore: &Arc<tokio::sync::Semaphore>,
+    interrupt_rx: &tokio::sync::watch::Receiver<bool>,
+    use_colors: bool,
+    enable_rpc: bool,
+    _rpc_event_tx: Option<&tokio::sync::mpsc::Sender<RpcEvent>>,
+    tui_state: Option<&Arc<std::sync::Mutex<ralph_tui::TuiState>>>,
+) -> bool {
+    use ralph_core::{IsolationMode, SwarmTrailStore, TrailKind};
+
+    let main_events_file = resolve_current_events_path(ctx);
+    let wave_dir = main_events_file
+        .parent()
+        .unwrap_or(Path::new(".ralph"))
+        .to_path_buf();
+    let _ = fs::create_dir_all(&wave_dir);
+    let batch_id = format!("ph-{iteration}");
+    let workspace_root = config.core.workspace_root.clone();
+    let has_read_only = batch
+        .iter()
+        .any(|d| d.hat_config.effective_isolation() == IsolationMode::ReadOnly);
+    let has_sibling_writer = batch
+        .iter()
+        .any(|d| d.hat_config.effective_isolation() != IsolationMode::ReadOnly);
+    let pre_status = if has_read_only {
+        match crate::swarm_runner::snapshot_read_only_state(&workspace_root) {
+            Ok(snapshot) => Some(snapshot),
+            Err(err) => {
+                let violations: Vec<ralph_core::Event> = batch
+                    .iter()
+                    .filter(|d| d.hat_config.effective_isolation() == IsolationMode::ReadOnly)
+                    .map(|d| ralph_core::Event {
+                        topic: format!("{}.scope_violation", d.hat_id.as_str()),
+                        payload: Some(format!(
+                            "read_only guard snapshot failed before parallel batch (fail-closed): {err}"
+                        )),
+                        ts: chrono::Utc::now().to_rfc3339(),
+                        wave_id: None,
+                        wave_index: None,
+                        wave_total: None,
+                    })
+                    .collect();
+                if let Err(e) = append_events_atomically(&violations, &main_events_file) {
+                    warn!(error = %e, "Failed to emit read_only snapshot failure events");
+                }
+                if let Ok(reread) = event_loop.process_events_from_jsonl_with_waves()
+                    && reread.processed.had_events
+                {
+                    event_loop.reset_stale_topic_counter();
+                }
+                return false;
+            }
+        }
+    } else {
+        None
+    };
+
+    let trail_store = SwarmTrailStore::new(&workspace_root);
+    let trail_ttl_secs = config.event_loop.swarm.trail_ttl_secs;
+    let stall_detection = config.event_loop.stall_detection.clone();
+
+    let names: Vec<&str> = batch.iter().map(|d| d.hat_id.as_str()).collect();
+    info!(
+        iteration,
+        hats = %names.join(", "),
+        "Executing heterogeneous parallel hat batch"
+    );
+    if tui_state.is_none() && !enable_rpc {
+        print_iteration_separator(
+            iteration,
+            &format!("parallel: {}", names.join(" || ")),
+            event_loop.state().elapsed(),
+            event_loop.state().model_iterations(),
+            config.event_loop.max_iterations,
+            use_colors,
+        );
+    }
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let active_pids: Arc<std::sync::Mutex<std::collections::HashMap<u32, i32>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let created_worktrees: Arc<
+        std::sync::Mutex<std::collections::HashMap<u32, crate::swarm_runner::WaveWorktreeInfo>>,
+    > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let worktree_git_lock = Arc::new(std::sync::Mutex::new(()));
+
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut batch_timeout = Duration::from_mins(1);
+    let mut hat_by_index: Vec<(ralph_proto::HatId, ralph_core::HatConfig)> = Vec::new();
+    let mut fallback_events: Vec<ralph_core::Event> = Vec::new();
+
+    for (idx, dispatch) in batch.into_iter().enumerate() {
+        let index = idx as u32;
+        let worker_backend_name = dispatch
+            .hat_config
+            .backend
+            .as_ref()
+            .map(ralph_core::HatBackend::settings_name)
+            .unwrap_or_else(|| config.cli.backend.clone());
+        let hat_timeout_secs =
+            config.per_worker_timeout_secs(dispatch.hat_config.timeout, &worker_backend_name);
+        let hat_timeout = Duration::from_secs(hat_timeout_secs);
+        batch_timeout = batch_timeout.max(hat_timeout + Duration::from_secs(30));
+
+        let (mut worker_backend, _) = match resolve_hat_backend(
+            dispatch.hat_id.as_str(),
+            Some(&dispatch.hat_config),
+            &config.cli,
+            backend,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!(hat = %dispatch.hat_id, error = %e, "Failed to resolve backend for parallel hat");
+                fallback_events.push(ralph_core::Event {
+                    topic: format!("{}.failed", dispatch.hat_id.as_str()),
+                    payload: Some(format!("Backend resolution failed: {e}")),
+                    ts: chrono::Utc::now().to_rfc3339(),
+                    wave_id: None,
+                    wave_index: None,
+                    wave_total: None,
+                });
+                continue;
+            }
+        };
+
+        let worker_events_file =
+            wave_dir.join(format!("parallel-{}-{}.jsonl", iteration, dispatch.hat_id));
+        worker_backend.env_vars.extend([
+            ("RALPH_PARALLEL_HAT".into(), dispatch.hat_id.as_str().into()),
+            (
+                "RALPH_EVENTS_FILE".into(),
+                worker_events_file.display().to_string(),
+            ),
+        ]);
+
+        hat_by_index.push((dispatch.hat_id.clone(), dispatch.hat_config.clone()));
+        let hat_id = dispatch.hat_id;
+        let hat_cfg = dispatch.hat_config;
+        let prompt = dispatch.prompt;
+        let sem = Arc::clone(global_semaphore);
+        let mut my_cancel_rx = cancel_rx.clone();
+        let pids = Arc::clone(&active_pids);
+        let worktrees = Arc::clone(&created_worktrees);
+        let wt_lock = Arc::clone(&worktree_git_lock);
+        let ws_root = workspace_root.clone();
+        let trail = trail_store.clone();
+        let bid = batch_id.clone();
+        let stall_cfg = stall_detection.clone();
+        let (dummy_tx, _) = tokio::sync::mpsc::unbounded_channel();
+
+        join_set.spawn(async move {
+            let _permit = tokio::select! {
+                _ = my_cancel_rx.changed() => {
+                    return (
+                        index,
+                        hat_id,
+                        Err(("cancelled before start".to_string(), Duration::ZERO)),
+                        crate::swarm_runner::WaveWorkerMeta { cancelled: true, ..Default::default() },
+                    );
+                }
+                res = sem.acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return (
+                            index,
+                            hat_id,
+                            Err(("global semaphore closed".to_string(), Duration::ZERO)),
+                            crate::swarm_runner::WaveWorkerMeta::default(),
+                        );
+                    }
+                }
+            };
+
+            if *my_cancel_rx.borrow() {
+                return (
+                    index,
+                    hat_id,
+                    Err(("cancelled before spawn".to_string(), Duration::ZERO)),
+                    crate::swarm_runner::WaveWorkerMeta {
+                        cancelled: true,
+                        ..Default::default()
+                    },
+                );
+            }
+
+            let mut worker_cwd = ws_root.clone();
+            let mut worktree_info = None;
+            if hat_cfg.effective_isolation() == IsolationMode::Worktree
+                && crate::swarm_runner::is_git_repo(&ws_root)
+            {
+                let created = {
+                    let _g = wt_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::swarm_runner::create_wave_worktree(&ws_root, &bid, index)
+                };
+                match created {
+                    Ok(wt) => {
+                        let pre_existing_untracked =
+                            crate::swarm_runner::snapshot_untracked_files(&wt.path);
+                        let info = crate::swarm_runner::WaveWorktreeInfo {
+                            path: wt.path.clone(),
+                            branch: wt.branch,
+                            pre_existing_untracked,
+                        };
+                        worker_cwd = wt.path;
+                        worktree_info = Some(info.clone());
+                        if let Ok(mut guard) = worktrees.lock() {
+                            guard.insert(index, info);
+                        }
+                    }
+                    Err(e) => {
+                        return (
+                            index,
+                            hat_id,
+                            Err((format!("worktree setup failed: {e}"), Duration::ZERO)),
+                            crate::swarm_runner::WaveWorkerMeta::default(),
+                        );
+                    }
+                }
+            }
+
+            let _ = trail.record(
+                &bid,
+                index,
+                TrailKind::Lease,
+                hat_id.as_str(),
+                trail_ttl_secs,
+                None,
+            );
+
+            let (idx_out, outcome, mut meta) = run_wave_worker_with_options(
+                index,
+                &worker_backend,
+                &prompt,
+                &worker_events_file,
+                hat_timeout,
+                worker_cwd,
+                stall_cfg,
+                my_cancel_rx,
+                pids,
+                dummy_tx,
+                None,
+                None,
+            )
+            .await;
+            meta.worktree = worktree_info;
+            let _ = trail.release_worker_leases(&bid, index, trail_ttl_secs);
+            (idx_out, hat_id, outcome, meta)
+        });
+    }
+
+    let deadline = tokio::time::Instant::now() + batch_timeout;
+    let mut interrupt_rx_clone = interrupt_rx.clone();
+    let mut interrupted = false;
+    let mut completed_events: Vec<ralph_core::Event> = fallback_events;
+    let mut winning_worktrees: Vec<(
+        u32,
+        ralph_proto::HatId,
+        crate::swarm_runner::WaveWorktreeInfo,
+    )> = Vec::new();
+    let mut reported: std::collections::HashSet<u32> = std::collections::HashSet::new();
+
+    while !join_set.is_empty() {
+        let joined = tokio::select! {
+            _ = interrupt_rx_clone.changed() => {
+                interrupted = true;
+                let _ = cancel_tx.send(true);
+                break;
+            }
+            item = tokio::time::timeout_at(deadline, join_set.join_next()) => match item {
+                Ok(Some(res)) => res,
+                Ok(None) => break,
+                Err(_) => {
+                    warn!(timeout_secs = batch_timeout.as_secs(), "Parallel hat batch hit timeout, cancelling remaining hats");
+                    let _ = cancel_tx.send(true);
+                    break;
+                }
+            }
+        };
+
+        match joined {
+            Ok((index, hat_id, Ok((events, _duration, success)), meta)) => {
+                reported.insert(index);
+                event_loop.record_tokens(&hat_id, meta.tokens);
+                if let Some(reason) = meta.stalled {
+                    completed_events.push(ralph_core::Event {
+                        topic: format!("{}.timeout", hat_id.as_str()),
+                        payload: Some(format!("stalled: {reason}")),
+                        ts: chrono::Utc::now().to_rfc3339(),
+                        wave_id: None,
+                        wave_index: None,
+                        wave_total: None,
+                    });
+                } else if success {
+                    if let Some(wt) = meta.worktree {
+                        winning_worktrees.push((index, hat_id.clone(), wt));
+                    }
+                    completed_events.extend(events);
+                } else {
+                    completed_events.extend(events);
+                }
+            }
+            Ok((index, hat_id, Err((err, _duration)), meta)) => {
+                reported.insert(index);
+                event_loop.record_tokens(&hat_id, meta.tokens);
+                let suffix = if meta.stalled.is_some() || err.contains("timed out") {
+                    "timeout"
+                } else {
+                    "failed"
+                };
+                completed_events.push(ralph_core::Event {
+                    topic: format!("{}.{}", hat_id.as_str(), suffix),
+                    payload: Some(err),
+                    ts: chrono::Utc::now().to_rfc3339(),
+                    wave_id: None,
+                    wave_index: None,
+                    wave_total: None,
+                });
+            }
+            Err(join_err) => {
+                warn!(error = %join_err, "Parallel hat task panicked");
+            }
+        }
+    }
+
+    if !join_set.is_empty() {
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while !join_set.is_empty() {
+            match tokio::time::timeout_at(drain_deadline, join_set.join_next()).await {
+                Ok(Some(Ok((index, hat_id, outcome, meta)))) => {
+                    reported.insert(index);
+                    event_loop.record_tokens(&hat_id, meta.tokens);
+                    if let Ok((events, _, true)) = outcome
+                        && !interrupted
+                    {
+                        completed_events.extend(events);
+                    }
+                }
+                Ok(Some(Err(_))) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        join_set.abort_all();
+        #[cfg(unix)]
+        if let Ok(pids) = active_pids.lock() {
+            for pid in pids.values() {
+                crate::swarm_runner::force_kill_pid_group(*pid);
+            }
+        }
+    }
+
+    for (idx, (hat_id, _)) in hat_by_index.iter().enumerate() {
+        let index = idx as u32;
+        if !reported.contains(&index) {
+            let _ = trail_store.release_worker_leases(&batch_id, index, trail_ttl_secs);
+            if !interrupted {
+                completed_events.push(ralph_core::Event {
+                    topic: format!("{}.timeout", hat_id.as_str()),
+                    payload: Some("Parallel hat cancelled on batch timeout".to_string()),
+                    ts: chrono::Utc::now().to_rfc3339(),
+                    wave_id: None,
+                    wave_index: None,
+                    wave_total: None,
+                });
+            }
+        }
+    }
+
+    // Check `read_only` mutation invariants BEFORE merging any sibling `worktree`
+    // branches into `workspace_root`. When a `read_only` hat runs concurrently
+    // with a sibling writer (e.g. `build_planner || invariant_author`), ignore
+    // `.ralph-invariants/` mutations authored by that sibling writer while still
+    // catching any writes outside `.ralph-invariants/` (e.g. `src/foo.js`).
+    if let Some(before) = pre_status {
+        let raw_mutations =
+            crate::swarm_runner::detect_read_only_mutations(&before, &workspace_root);
+        let mutations = crate::swarm_runner::filter_sibling_invariant_mutations(
+            raw_mutations,
+            has_sibling_writer,
+        );
+        if !mutations.is_empty() {
+            if has_sibling_writer {
+                let ro_passed_topics: std::collections::HashSet<String> = hat_by_index
+                    .iter()
+                    .filter(|(_, cfg)| cfg.effective_isolation() == IsolationMode::ReadOnly)
+                    .flat_map(|(id, cfg)| {
+                        std::iter::once(format!("{}.passed", id.as_str())).chain(
+                            cfg.publishes
+                                .iter()
+                                .filter(|t| t.ends_with(".passed"))
+                                .cloned(),
+                        )
+                    })
+                    .collect();
+                completed_events.retain(|ev| !ro_passed_topics.contains(&ev.topic));
+            } else {
+                completed_events.retain(|ev| !ev.topic.ends_with(".passed"));
+            }
+            for (hat_id, hat_cfg) in &hat_by_index {
+                if hat_cfg.effective_isolation() == IsolationMode::ReadOnly {
+                    completed_events.push(ralph_core::Event {
+                        topic: format!("{}.scope_violation", hat_id.as_str()),
+                        payload: Some(format!(
+                            "read_only parallel batch mutated files: {}",
+                            mutations.join(", ")
+                        )),
+                        ts: chrono::Utc::now().to_rfc3339(),
+                        wave_id: None,
+                        wave_index: None,
+                        wave_total: None,
+                    });
+                }
+            }
+        }
+    }
+
+    winning_worktrees.sort_by_key(|(idx, _, _)| *idx);
+    for (index, hat_id, wt) in winning_worktrees {
+        match crate::swarm_runner::commit_and_merge_wave_worktree(
+            &workspace_root,
+            &wt,
+            &batch_id,
+            index,
+        ) {
+            Ok(crate::swarm_runner::WorktreeMergeOutcome::Conflict { details }) => {
+                completed_events.push(ralph_core::Event {
+                    topic: "merge.conflict".to_string(),
+                    payload: Some(format!(
+                        "Parallel hat '{}' (index {}) conflicted during merge: {}",
+                        hat_id.as_str(),
+                        index,
+                        details
+                    )),
+                    ts: chrono::Utc::now().to_rfc3339(),
+                    wave_id: None,
+                    wave_index: None,
+                    wave_total: None,
+                });
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(hat = %hat_id, error = %e, "Failed to merge parallel hat worktree");
+            }
+        }
+    }
+
+    if let Ok(mut wts) = created_worktrees.lock() {
+        for (_, info) in wts.drain() {
+            crate::swarm_runner::cleanup_wave_worktree(&workspace_root, &info);
+        }
+    }
+
+    if !completed_events.is_empty() && !interrupted {
+        if let Err(e) = append_events_atomically(&completed_events, &main_events_file) {
+            warn!(error = %e, "Failed to merge parallel hat events to events file");
+        }
+        let batch_hat_ids: Vec<HatId> = hat_by_index.iter().map(|(id, _)| id.clone()).collect();
+        if let Ok(reread) = event_loop.process_parallel_hat_results_from_jsonl(&batch_hat_ids)
+            && reread.processed.had_events
+        {
+            event_loop.reset_stale_topic_counter();
+        }
+    }
+
+    interrupted
+}
+
+fn append_events_atomically(events: &[ralph_core::Event], events_file: &Path) -> Result<()> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(events_file)
+        .with_context(|| format!("Failed to open events file: {}", events_file.display()))?;
+    let mut buf = String::new();
+    for event in events {
+        buf.push_str(&serde_json::to_string(event)?);
+        buf.push('\n');
+    }
+    file.write_all(buf.as_bytes())?;
+    Ok(())
+}
+
 /// Handle wave events: detect, execute, merge results, and update UI.
 ///
 /// Orchestrates the full wave lifecycle — detection, parallel execution,
@@ -4071,6 +4793,8 @@ async fn handle_wave_events(
     backend: &CliBackend,
     config: &RalphConfig,
     ctx: &LoopContext,
+    global_semaphore: &Arc<tokio::sync::Semaphore>,
+    effective_global_parallel_cap: u32,
     use_colors: bool,
     enable_rpc: bool,
     rpc_event_tx: Option<&tokio::sync::mpsc::Sender<RpcEvent>>,
@@ -4095,9 +4819,6 @@ async fn handle_wave_events(
         tui: tui_state,
     };
 
-    // R13 per-worker timeout: active hat.timeout, else the resolved adapter
-    // settings timeout for the wave's effective backend (override → default →
-    // built-in 300s). aggregate.timeout is excluded (aggregator-wait only).
     let worker_backend_name = detected
         .hat_config
         .backend
@@ -4107,17 +4828,12 @@ async fn handle_wave_events(
     let wave_timeout_secs =
         config.per_worker_timeout_secs(detected.hat_config.timeout, &worker_backend_name);
 
-    // GAP3 aggregator-wait (orthogonal to the per-worker deadline above): if the
-    // wave hat publishes a topic that a separate aggregator hat subscribes to,
-    // and that aggregator has `aggregate.timeout` set, use it for the join_all
-    // wait; otherwise `execute_wave` falls back to the derived
-    // per_worker × ceil(total/concurrency) + 30s. The aggregator is a distinct
-    // concurrency=1 hat activated the iteration after the wave, so the
-    // cross-hat read here is intentional.
-    let aggregate_wait =
-        ralph_core::resolve_aggregate_wait(&detected.hat_config, event_loop.registry());
+    let aggregate_config =
+        ralph_core::resolve_aggregate_config(&detected.hat_config, event_loop.registry());
+    let aggregate_wait = aggregate_config
+        .as_ref()
+        .map(|cfg| Duration::from_secs(u64::from(cfg.timeout)));
 
-    // Announce wave start to CLI / RPC / TUI
     if out.show_cli {
         print_wave_header(
             &detected.hat_config.name,
@@ -4173,8 +4889,36 @@ async fn handle_wave_events(
         push_to_tui_iteration(state, header_line);
     }
 
+    let global_tokens_counter = Arc::new(std::sync::atomic::AtomicU64::new(
+        event_loop.state().cumulative_tokens,
+    ));
+    let hat_tokens_counter = Arc::new(std::sync::atomic::AtomicU64::new(
+        event_loop.state().tokens_for_hat(&detected.target_hat),
+    ));
+    let prior_global_tokens = event_loop.state().cumulative_tokens;
+    let trail_store = ralph_core::SwarmTrailStore::new(&config.core.workspace_root);
+
+    let opts = crate::swarm_runner::WaveExecutionOptions {
+        workspace_root: config.core.workspace_root.clone(),
+        global_semaphore: Some(Arc::clone(global_semaphore)),
+        global_tokens: Some((
+            Arc::clone(&global_tokens_counter),
+            config.event_loop.swarm.max_tokens,
+        )),
+        hat_tokens: Some((
+            Arc::clone(&hat_tokens_counter),
+            detected.hat_config.token_budget,
+        )),
+        recent_failures: event_loop.state().consecutive_failures,
+        global_max_workers: effective_global_parallel_cap,
+        trail_ttl_secs: config.event_loop.swarm.trail_ttl_secs,
+        stall_detection: config.event_loop.stall_detection.clone(),
+        aggregate_config,
+        trail_store: Some(trail_store.clone()),
+    };
+
     let main_events_file = resolve_current_events_path(ctx);
-    let wave_result = execute_wave(
+    let wave_result = execute_wave_with_options(
         &detected,
         backend,
         &config.cli,
@@ -4185,12 +4929,19 @@ async fn handle_wave_events(
         out.use_colors,
         out.rpc_tx.cloned(),
         out.tui.map(Arc::clone),
+        opts,
     )
     .await;
 
+    let wave_tokens_delta = global_tokens_counter
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .saturating_sub(prior_global_tokens);
+    if wave_tokens_delta > 0 {
+        event_loop.record_tokens(&detected.target_hat, wave_tokens_delta);
+    }
+
     match wave_result {
         Ok(completed) => {
-            // Report completion to CLI / RPC / TUI
             if out.show_cli {
                 print_wave_summary(
                     completed.results.len(),
@@ -4243,28 +4994,36 @@ async fn handle_wave_events(
                 "Wave completed"
             );
 
-            // Merge result events into main events file so aggregator hat picks them up
-            if let Err(e) = merge_wave_results_to_events_file(
+            if let Err(e) = merge_wave_results_to_events_file_with_total(
                 &completed,
                 &main_events_file,
                 &detected.hat_config.publishes,
+                Some(detected.total),
             ) {
                 warn!(error = %e, "Failed to merge wave results to events file");
             }
 
-            // Re-read events file to publish wave results to the bus.
-            // The EventReader's position was before the merge, so it picks up
-            // only the newly appended events (e.g. review.done). These target
-            // the aggregator hat (concurrency=1), so they're partitioned as
-            // regular events and published to the bus — making next_hat()
-            // find the aggregator on the next iteration.
-            if let Ok(reread) = event_loop.process_events_from_jsonl_with_waves()
+            if let Ok(findings) =
+                trail_store.deduplicated_findings(Some(&completed.wave_id), chrono::Utc::now())
+                && findings.iter().any(|f| f.seen_by.len() > 1)
+                && let Ok(summary) = trail_store
+                    .format_deduplicated_context(Some(&completed.wave_id), chrono::Utc::now())
+            {
+                let summary_ev = ralph_core::Event {
+                    topic: "swarm.trail.summary".to_string(),
+                    payload: Some(summary),
+                    ts: chrono::Utc::now().to_rfc3339(),
+                    wave_id: Some(completed.wave_id.clone()),
+                    wave_index: None,
+                    wave_total: None,
+                };
+                let _ = append_events_atomically(&[summary_ev], &main_events_file);
+            }
+
+            if let Ok(reread) = event_loop.process_wave_results_from_jsonl(&detected.target_hat)
                 && reread.processed.had_events
             {
                 info!("Published wave result events to bus for aggregator");
-                // Wave results legitimately share the same topic (e.g.
-                // 3x review.done). Reset the stale-loop counter so
-                // this batch doesn't trigger LoopStale termination.
                 event_loop.reset_stale_topic_counter();
             }
         }
@@ -4335,10 +5094,8 @@ pub(crate) fn resolve_hat_backend(
     Ok((backend, backend_name))
 }
 
-/// Execute a detected wave by spawning parallel backend instances.
-///
-/// Creates per-worker event files, spawns workers with concurrency-limited
-/// semaphore, collects results, and returns a `CompletedWave`.
+/// Test-only backwards-compatible wrapper around [`execute_wave_with_options`].
+#[cfg(test)]
 async fn execute_wave(
     wave: &ralph_core::DetectedWave,
     global_backend: &CliBackend,
@@ -4351,66 +5108,136 @@ async fn execute_wave(
     rpc_event_tx: Option<tokio::sync::mpsc::Sender<RpcEvent>>,
     tui_state: Option<Arc<std::sync::Mutex<ralph_tui::TuiState>>>,
 ) -> Result<ralph_core::CompletedWave> {
-    use ralph_core::{WaveTracker, WaveWorkerContext, build_wave_worker_prompt};
+    execute_wave_with_options(
+        wave,
+        global_backend,
+        cli,
+        wave_timeout_secs,
+        aggregate_wait,
+        main_events_file,
+        show_progress,
+        use_colors,
+        rpc_event_tx,
+        tui_state,
+        crate::swarm_runner::WaveExecutionOptions::default(),
+    )
+    .await
+}
 
-    let concurrency = wave.hat_config.concurrency as usize;
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+/// Execute a detected wave with bounded `JoinSet` concurrency, cancellation,
+/// `ProgressWatchdog`, isolation (`read_only` / `worktree`), 3-tier caps,
+/// early-exit `AggregateMode`, and stigmergic trail lease management.
+async fn execute_wave_with_options(
+    wave: &ralph_core::DetectedWave,
+    global_backend: &CliBackend,
+    cli: &ralph_core::CliConfig,
+    wave_timeout_secs: u64,
+    aggregate_wait: Option<Duration>,
+    main_events_file: &Path,
+    show_progress: bool,
+    use_colors: bool,
+    rpc_event_tx: Option<tokio::sync::mpsc::Sender<RpcEvent>>,
+    tui_state: Option<Arc<std::sync::Mutex<ralph_tui::TuiState>>>,
+    opts: crate::swarm_runner::WaveExecutionOptions,
+) -> Result<ralph_core::CompletedWave> {
+    use ralph_core::{
+        AggregateMode, IsolationMode, TrailKind, WaveTracker, WaveWorkerContext,
+        build_wave_worker_prompt, effective_worker_limit,
+    };
 
+    let effective_concurrency = effective_worker_limit(
+        &wave.hat_config,
+        wave.events.len() as u32,
+        opts.recent_failures,
+        opts.global_max_workers,
+    );
+    let wave_semaphore = Arc::new(tokio::sync::Semaphore::new(effective_concurrency));
     let wave_timeout = Duration::from_secs(wave_timeout_secs);
 
-    // Register wave in tracker
+    let max_in_flight = wave
+        .hat_config
+        .max_in_flight
+        .map(|cap| cap as usize)
+        .unwrap_or(wave.events.len());
+    let dispatch_count = wave.events.len().min(max_in_flight);
+
     let mut tracker = WaveTracker::new();
     tracker.register_wave(wave.wave_id.clone(), wave.total);
 
-    // Resolve per-worker events directory
     let wave_dir = main_events_file
         .parent()
         .unwrap_or(Path::new(".ralph"))
         .to_path_buf();
+    let _ = fs::create_dir_all(&wave_dir);
 
-    // Build payload previews for display (first ~60 chars of each event payload)
     let payload_previews: Vec<String> = wave
         .events
         .iter()
         .map(|e| e.payload.as_deref().unwrap_or("").replace('\n', " "))
         .collect();
 
-    // Channel for real-time per-worker progress reporting
     let (progress_tx, mut progress_rx) =
         tokio::sync::mpsc::unbounded_channel::<(u32, bool, Duration)>();
 
-    // Spawn workers
-    let mut handles = Vec::new();
-    for (index, event) in wave.events.iter().enumerate() {
-        let permit = semaphore.clone().acquire_owned().await?;
-        let wave_id = wave.wave_id.clone();
+    let effective_isolation = wave.hat_config.effective_isolation();
+    let pre_wave_status = if effective_isolation == IsolationMode::ReadOnly {
+        match crate::swarm_runner::snapshot_read_only_state(&opts.workspace_root) {
+            Ok(snapshot) => Some(snapshot),
+            Err(err) => {
+                let msg = format!(
+                    "read_only guard snapshot failed before wave '{}' (fail-closed): {err}",
+                    wave.wave_id
+                );
+                let mut tracker = WaveTracker::new();
+                tracker.register_wave(wave.wave_id.clone(), wave.total);
+                for idx in 0..wave.total {
+                    tracker.record_failure(&wave.wave_id, idx, msg.clone(), Duration::ZERO);
+                }
+                let mut completed = tracker
+                    .take_wave_results(&wave.wave_id)
+                    .ok_or_else(|| anyhow::anyhow!("Wave {} not found in tracker", wave.wave_id))?;
+                completed.results.push(ralph_core::WaveResult {
+                    index: wave.total,
+                    events: vec![ralph_proto::Event::new(
+                        format!("{}.scope_violation", wave.target_hat.as_str()),
+                        msg,
+                    )],
+                });
+                return Ok(completed);
+            }
+        }
+    } else {
+        None
+    };
+
+    let aggregate_mode = opts
+        .aggregate_config
+        .as_ref()
+        .map(|cfg| cfg.mode.clone())
+        .unwrap_or(AggregateMode::WaitForAll);
+
+    let mut prepared_workers = Vec::with_capacity(dispatch_count);
+    for (index, event) in wave.events.iter().take(dispatch_count).enumerate() {
         let index = index as u32;
-        let event = event.clone();
-        let hat_config = wave.hat_config.clone();
-
-        // Create per-worker events file
-        let worker_events_file = wave_dir.join(format!("wave-{}-{}.jsonl", wave_id, index));
-
-        // Build worker prompt
+        let worker_events_file = wave_dir.join(format!("wave-{}-{}.jsonl", wave.wave_id, index));
         let ctx = WaveWorkerContext {
-            wave_id: wave_id.clone(),
+            wave_id: wave.wave_id.clone(),
             wave_index: index,
             wave_total: wave.total,
-            result_topics: hat_config.publishes.clone(),
+            result_topics: wave.hat_config.publishes.clone(),
         };
-        let prompt = build_wave_worker_prompt(&hat_config, &event, &ctx);
+        let prompt = build_wave_worker_prompt(&wave.hat_config, event, &ctx);
 
-        // Resolve backend for this worker the same way the hat's own iteration
-        // does, so a worker runs its hat's model and effort. An invalid hat
-        // backend fails closed rather than substituting the global backend.
-        let (mut worker_backend, _) =
-            resolve_hat_backend(&hat_config.name, Some(&hat_config), cli, global_backend)
-                .context("aborting wave (fail-closed)")?;
+        let (mut worker_backend, _) = resolve_hat_backend(
+            &wave.hat_config.name,
+            Some(&wave.hat_config),
+            cli,
+            global_backend,
+        )
+        .context("aborting wave (fail-closed)")?;
 
         #[cfg(test)]
         {
-            // Test-only: allow fake backend PATH injection to flow through the global backend
-            // when a wave worker resolves its command from a hat-specific backend.
             for (key, value) in &global_backend.env_vars {
                 if !worker_backend
                     .env_vars
@@ -4422,10 +5249,9 @@ async fn execute_wave(
             }
         }
 
-        // Inject wave env vars
         worker_backend.env_vars.extend([
             ("RALPH_WAVE_WORKER".into(), "1".into()),
-            ("RALPH_WAVE_ID".into(), wave_id.clone()),
+            ("RALPH_WAVE_ID".into(), wave.wave_id.clone()),
             ("RALPH_WAVE_INDEX".into(), index.to_string()),
             (
                 "RALPH_EVENTS_FILE".into(),
@@ -4433,33 +5259,222 @@ async fn execute_wave(
             ),
         ]);
 
-        let worker_events_path = worker_events_file.clone();
+        let scope = event
+            .payload
+            .as_deref()
+            .and_then(|p| p.lines().next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(wave.target_hat.as_str())
+            .chars()
+            .take(120)
+            .collect::<String>();
+
+        prepared_workers.push((index, worker_backend, prompt, worker_events_file, scope));
+    }
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let active_pids: Arc<std::sync::Mutex<std::collections::HashMap<u32, i32>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let created_worktrees: Arc<
+        std::sync::Mutex<std::collections::HashMap<u32, crate::swarm_runner::WaveWorktreeInfo>>,
+    > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let worktree_git_lock = Arc::new(std::sync::Mutex::new(()));
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for (index, worker_backend, prompt, worker_events_path, scope) in prepared_workers {
+        let wave_sem = Arc::clone(&wave_semaphore);
+        let global_sem = opts.global_semaphore.clone();
+        let mut my_cancel_rx = cancel_rx.clone();
+        let pids = Arc::clone(&active_pids);
+        let worktrees = Arc::clone(&created_worktrees);
+        let wt_lock = Arc::clone(&worktree_git_lock);
+        let ws_root = opts.workspace_root.clone();
+        let trail = opts.trail_store.clone();
+        let ttl = opts.trail_ttl_secs;
+        let stall_cfg = opts.stall_detection.clone();
+        let global_tokens = opts.global_tokens.clone();
+        let hat_tokens = opts.hat_tokens.clone();
+        let wave_id = wave.wave_id.clone();
+        let hat_id_str = wave.target_hat.as_str().to_string();
         let tx = progress_tx.clone();
         let worker_rpc_tx = rpc_event_tx.clone();
         let worker_tui_state = tui_state.clone();
 
-        let handle = tokio::spawn(async move {
-            let _permit = permit; // Hold permit for concurrency limiting
-            run_wave_worker(
+        join_set.spawn(async move {
+            let _wave_permit = tokio::select! {
+                _ = my_cancel_rx.changed() => {
+                    return (
+                        index,
+                        Err(("Cancelled before acquiring wave permit".to_string(), Duration::ZERO)),
+                        crate::swarm_runner::WaveWorkerMeta { cancelled: true, ..Default::default() },
+                    );
+                }
+                res = wave_sem.acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return (
+                            index,
+                            Err(("Wave semaphore closed".to_string(), Duration::ZERO)),
+                            crate::swarm_runner::WaveWorkerMeta::default(),
+                        );
+                    }
+                }
+            };
+
+            let _global_permit = if let Some(gsem) = global_sem {
+                Some(tokio::select! {
+                    _ = my_cancel_rx.changed() => {
+                        return (
+                            index,
+                            Err(("Cancelled before acquiring global permit".to_string(), Duration::ZERO)),
+                            crate::swarm_runner::WaveWorkerMeta { cancelled: true, ..Default::default() },
+                        );
+                    }
+                    res = gsem.acquire_owned() => match res {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            return (
+                                index,
+                                Err(("Global swarm semaphore closed".to_string(), Duration::ZERO)),
+                                crate::swarm_runner::WaveWorkerMeta::default(),
+                            );
+                        }
+                    }
+                })
+            } else {
+                None
+            };
+
+            if *my_cancel_rx.borrow() {
+                return (
+                    index,
+                    Err(("Cancelled before spawn".to_string(), Duration::ZERO)),
+                    crate::swarm_runner::WaveWorkerMeta {
+                        cancelled: true,
+                        ..Default::default()
+                    },
+                );
+            }
+
+            if let Some((ref counter, Some(limit))) = global_tokens {
+                let used = counter.load(std::sync::atomic::Ordering::Relaxed);
+                if used >= limit {
+                    return (
+                        index,
+                        Err((
+                            format!("Global max_tokens budget exhausted ({used} >= {limit})"),
+                            Duration::ZERO,
+                        )),
+                        crate::swarm_runner::WaveWorkerMeta::default(),
+                    );
+                }
+            }
+            if let Some((ref counter, Some(limit))) = hat_tokens {
+                let used = counter.load(std::sync::atomic::Ordering::Relaxed);
+                if used >= limit {
+                    return (
+                        index,
+                        Err((
+                            format!("Hat '{hat_id_str}' token_budget exhausted ({used} >= {limit})"),
+                            Duration::ZERO,
+                        )),
+                        crate::swarm_runner::WaveWorkerMeta::default(),
+                    );
+                }
+            }
+
+            let mut worker_cwd = ws_root.clone();
+            let mut worktree_info = None;
+            if effective_isolation == IsolationMode::Worktree
+                && crate::swarm_runner::is_git_repo(&ws_root)
+            {
+                let created = {
+                    let _guard = wt_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::swarm_runner::create_wave_worktree(&ws_root, &wave_id, index)
+                };
+                match created {
+                    Ok(wt) => {
+                        let pre_existing_untracked =
+                            crate::swarm_runner::snapshot_untracked_files(&wt.path);
+                        let info = crate::swarm_runner::WaveWorktreeInfo {
+                            path: wt.path.clone(),
+                            branch: wt.branch,
+                            pre_existing_untracked,
+                        };
+                        worker_cwd = wt.path;
+                        worktree_info = Some(info.clone());
+                        if let Ok(mut guard) = worktrees.lock() {
+                            guard.insert(index, info);
+                        }
+                    }
+                    Err(e) => {
+                        return (
+                            index,
+                            Err((format!("Worktree isolation failed: {e}"), Duration::ZERO)),
+                            crate::swarm_runner::WaveWorkerMeta::default(),
+                        );
+                    }
+                }
+            }
+
+            if let Some(ref store) = trail {
+                let _ = store.record(&wave_id, index, TrailKind::Lease, &scope, ttl, None);
+            }
+
+            let (idx_out, outcome, mut meta) = run_wave_worker_with_options(
                 index,
                 &worker_backend,
                 &prompt,
                 &worker_events_path,
                 wave_timeout,
+                worker_cwd,
+                stall_cfg,
+                my_cancel_rx,
+                pids,
                 tx,
                 worker_rpc_tx,
                 worker_tui_state,
             )
-            .await
-        });
+            .await;
 
-        handles.push(handle);
+            if meta.tokens > 0 {
+                if let Some((ref counter, _)) = global_tokens {
+                    counter.fetch_add(meta.tokens, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some((ref counter, _)) = hat_tokens {
+                    counter.fetch_add(meta.tokens, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+
+            if let Some(ref store) = trail {
+                let _ = store.release_worker_leases(&wave_id, index, ttl);
+                if let Ok((ref events, _, _)) = outcome {
+                    for ev in events {
+                        let kind = if crate::swarm_runner::is_veto_event(ev) {
+                            TrailKind::Veto
+                        } else {
+                            TrailKind::Finding
+                        };
+                        let _ = store.record(
+                            &wave_id,
+                            index,
+                            kind,
+                            ev.topic.as_str(),
+                            ttl,
+                            ev.payload.as_deref(),
+                        );
+                    }
+                }
+            }
+
+            meta.worktree = worktree_info;
+            (idx_out, outcome, meta)
+        });
     }
 
-    // Drop our sender so the receiver terminates when all workers finish
     drop(progress_tx);
 
-    // Spawn a task to report real-time progress (CLI, RPC, and/or TUI)
     let total = wave.total;
     let previews = payload_previews;
     let progress_handle = tokio::spawn(async move {
@@ -4514,79 +5529,345 @@ async fn execute_wave(
         }
     });
 
-    // Compute aggregate timeout: enough wall-clock time for all batches + buffer.
-    // With semaphore-based concurrency limiting, total time is bounded by
-    // ceil(total / concurrency) * per_worker_timeout.
-    //
-    // GAP3: an explicit aggregator-wait (the separate aggregator hat's
-    // `aggregate.timeout`, resolved via `find_by_trigger` at the call site)
-    // overrides the derived value. Wrap — don't replace — so callers passing
-    // `None` keep byte-identical derived behavior.
-    let batches = u64::from(wave.total).div_ceil(concurrency as u64);
-    let aggregate_timeout = aggregate_wait.unwrap_or_else(|| {
+    let batches = u64::from(dispatch_count as u32)
+        .div_ceil(effective_concurrency as u64)
+        .max(1);
+    let mut aggregate_timeout = aggregate_wait.unwrap_or_else(|| {
         Duration::from_secs(wave_timeout.as_secs().saturating_mul(batches))
             + Duration::from_secs(30)
     });
+    if let Some(wall_budget) = wave.hat_config.wall_budget_secs {
+        aggregate_timeout = aggregate_timeout.min(Duration::from_secs(u64::from(wall_budget)));
+    }
+    let deadline = tokio::time::Instant::now() + aggregate_timeout;
 
-    // Collect results with aggregate timeout to prevent indefinite hangs
-    let results =
-        match tokio::time::timeout(aggregate_timeout, futures::future::join_all(handles)).await {
-            Ok(results) => results,
+    let mut reported_indices = std::collections::HashSet::new();
+    let mut succeeded_count: u32 = 0;
+    let mut failed_count: u32 = 0;
+    let mut completed_worktrees: Vec<(u32, crate::swarm_runner::WaveWorktreeInfo)> = Vec::new();
+    let mut scope_violation_events: Vec<ralph_proto::Event> = Vec::new();
+    let mut first_verified_winner: Option<u32> = None;
+    let mut timed_out_aggregate = false;
+    let mut cancelled_early = false;
+
+    while !join_set.is_empty() {
+        let joined = match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+            Ok(Some(res)) => res,
+            Ok(None) => break,
             Err(_) => {
+                timed_out_aggregate = true;
                 warn!(
                     timeout_secs = aggregate_timeout.as_secs(),
-                    "Wave aggregate timeout reached, cancelling remaining workers"
+                    completed = reported_indices.len(),
+                    "Wave aggregate timeout reached — preserving completed results and cancelling remaining workers"
                 );
-                Vec::new()
+                let _ = cancel_tx.send(true);
+                break;
             }
         };
 
-    // Wait for progress reporter to finish
-    let _ = progress_handle.await;
-
-    let mut reported_indices = std::collections::HashSet::new();
-
-    for result in results {
-        match result {
-            Ok((index, Ok((events, _duration, _success)))) => {
+        match joined {
+            Ok((index, Ok((events, duration, success)), meta)) => {
                 reported_indices.insert(index);
+
+                if let Some(ref before) = pre_wave_status {
+                    let mutations = crate::swarm_runner::detect_read_only_mutations(
+                        before,
+                        &opts.workspace_root,
+                    );
+                    if !mutations.is_empty() {
+                        let scope_topic = format!("{}.scope_violation", wave.target_hat.as_str());
+                        let msg = format!(
+                            "read_only wave worker {} mutated files: {}",
+                            index,
+                            mutations.join(", ")
+                        );
+                        let ev = ralph_core::Event {
+                            topic: scope_topic,
+                            payload: Some(msg.clone()),
+                            ts: chrono::Utc::now().to_rfc3339(),
+                            wave_id: Some(wave.wave_id.clone()),
+                            wave_index: Some(index),
+                            wave_total: Some(wave.total),
+                        };
+                        scope_violation_events.push(ralph_proto::Event::from(ev));
+                        tracker.record_failure(&wave.wave_id, index, msg, duration);
+                        failed_count += 1;
+                        if matches!(aggregate_mode, AggregateMode::VetoOnFail { .. }) {
+                            cancelled_early = true;
+                            if matches!(
+                                aggregate_mode,
+                                AggregateMode::VetoOnFail {
+                                    cancel_remaining: true
+                                }
+                            ) {
+                                let _ = cancel_tx.send(true);
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                let has_veto = events.iter().any(crate::swarm_runner::is_veto_event);
                 let proto_events: Vec<ralph_proto::Event> =
                     events.into_iter().map(ralph_proto::Event::from).collect();
-                tracker.record_result(&wave.wave_id, index, proto_events);
+
+                match aggregate_mode.clone() {
+                    AggregateMode::FirstVerified {
+                        gate,
+                        cancel_remaining,
+                    } => {
+                        if success {
+                            let check_cwd = meta
+                                .worktree
+                                .as_ref()
+                                .map(|wt| wt.path.as_path())
+                                .unwrap_or(opts.workspace_root.as_path());
+                            match crate::swarm_runner::run_first_verified_gate(
+                                &gate,
+                                check_cwd,
+                                wave_timeout,
+                            )
+                            .await
+                            {
+                                Ok(true) => {
+                                    if let Some(ref store) = opts.trail_store {
+                                        let _ = store.record(
+                                            &wave.wave_id,
+                                            index,
+                                            TrailKind::Verified,
+                                            &gate.join(" "),
+                                            opts.trail_ttl_secs,
+                                            Some("first_verified gate passed"),
+                                        );
+                                    }
+                                    tracker.record_result(&wave.wave_id, index, proto_events);
+                                    if let Some(wt) = meta.worktree {
+                                        completed_worktrees.push((index, wt));
+                                    }
+                                    first_verified_winner = Some(index);
+                                    cancelled_early = true;
+                                    if cancel_remaining {
+                                        let _ = cancel_tx.send(true);
+                                    }
+                                    break;
+                                }
+                                Ok(false) => {
+                                    tracker.record_failure(
+                                        &wave.wave_id,
+                                        index,
+                                        "first_verified gate exited non-zero".to_string(),
+                                        duration,
+                                    );
+                                    failed_count += 1;
+                                }
+                                Err(err) => {
+                                    tracker.record_failure(
+                                        &wave.wave_id,
+                                        index,
+                                        format!("first_verified gate error: {err}"),
+                                        duration,
+                                    );
+                                    failed_count += 1;
+                                }
+                            }
+                        } else {
+                            tracker.record_result(&wave.wave_id, index, proto_events);
+                            failed_count += 1;
+                        }
+                    }
+                    AggregateMode::Quorum {
+                        min,
+                        cancel_remaining,
+                    } => {
+                        tracker.record_result(&wave.wave_id, index, proto_events);
+                        if success {
+                            succeeded_count += 1;
+                            if let Some(wt) = meta.worktree {
+                                completed_worktrees.push((index, wt));
+                            }
+                        } else {
+                            failed_count += 1;
+                        }
+                        let remaining = (dispatch_count as u32)
+                            .saturating_sub(succeeded_count.saturating_add(failed_count));
+                        if succeeded_count >= min || succeeded_count.saturating_add(remaining) < min
+                        {
+                            cancelled_early = true;
+                            if cancel_remaining {
+                                let _ = cancel_tx.send(true);
+                            }
+                            break;
+                        }
+                    }
+                    AggregateMode::VetoOnFail { cancel_remaining } => {
+                        tracker.record_result(&wave.wave_id, index, proto_events);
+                        if !success || has_veto {
+                            cancelled_early = true;
+                            if cancel_remaining {
+                                let _ = cancel_tx.send(true);
+                            }
+                            break;
+                        }
+                        succeeded_count += 1;
+                        if let Some(wt) = meta.worktree {
+                            completed_worktrees.push((index, wt));
+                        }
+                    }
+                    AggregateMode::WaitForAll => {
+                        tracker.record_result(&wave.wave_id, index, proto_events);
+                        if success {
+                            succeeded_count += 1;
+                            if let Some(wt) = meta.worktree {
+                                completed_worktrees.push((index, wt));
+                            }
+                        } else {
+                            failed_count += 1;
+                        }
+                    }
+                }
             }
-            Ok((index, Err((error, duration)))) => {
+            Ok((index, Err((error, duration)), _meta)) => {
                 reported_indices.insert(index);
                 tracker.record_failure(&wave.wave_id, index, error, duration);
+                failed_count += 1;
+
+                match aggregate_mode {
+                    AggregateMode::VetoOnFail { cancel_remaining } => {
+                        cancelled_early = true;
+                        if cancel_remaining {
+                            let _ = cancel_tx.send(true);
+                        }
+                        break;
+                    }
+                    AggregateMode::Quorum {
+                        min,
+                        cancel_remaining,
+                    } => {
+                        let remaining = (dispatch_count as u32)
+                            .saturating_sub(succeeded_count.saturating_add(failed_count));
+                        if succeeded_count.saturating_add(remaining) < min {
+                            cancelled_early = true;
+                            if cancel_remaining {
+                                let _ = cancel_tx.send(true);
+                            }
+                            break;
+                        }
+                    }
+                    AggregateMode::WaitForAll | AggregateMode::FirstVerified { .. } => {}
+                }
             }
             Err(join_err) => {
-                // Task panicked or was cancelled — index is lost from JoinError.
-                // The missing-index sweep below will record the failure.
                 warn!(error = %join_err, "Wave worker task panicked");
             }
         }
     }
 
-    // Record failures for any workers that didn't report back (panicked or timed out).
-    for i in 0..wave.total {
-        if !reported_indices.contains(&i) {
-            warn!(
-                worker = i,
-                wave_id = %wave.wave_id,
-                "Worker did not report — recording synthetic failure"
-            );
-            tracker.record_failure(
-                &wave.wave_id,
-                i,
-                "Worker panicked or was cancelled by aggregate timeout".into(),
-                aggregate_timeout,
-            );
+    if !join_set.is_empty() {
+        let _ = cancel_tx.send(true);
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while !join_set.is_empty() {
+            match tokio::time::timeout_at(drain_deadline, join_set.join_next()).await {
+                Ok(Some(Ok(_) | Err(_))) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        if !join_set.is_empty() {
+            join_set.abort_all();
+            #[cfg(unix)]
+            if let Ok(pids) = active_pids.lock() {
+                for pid in pids.values() {
+                    crate::swarm_runner::force_kill_pid_group(*pid);
+                }
+            }
         }
     }
 
-    // Take completed wave results
-    tracker
+    let _ = progress_handle.await;
+
+    for i in 0..wave.total {
+        if !reported_indices.contains(&i) {
+            if let Some(ref store) = opts.trail_store {
+                let _ = store.release_worker_leases(&wave.wave_id, i, opts.trail_ttl_secs);
+            }
+            let reason = if (i as usize) >= dispatch_count {
+                format!("Skipped by max_in_flight ({max_in_flight})")
+            } else if let Some(winner) = first_verified_winner {
+                format!("Cancelled after first_verified winner worker {winner}")
+            } else if cancelled_early {
+                "Cancelled early by aggregate stop-signal".to_string()
+            } else if timed_out_aggregate {
+                "Cancelled by aggregate timeout".to_string()
+            } else {
+                "Worker panicked or was cancelled".to_string()
+            };
+            if !cancelled_early || (i as usize) >= dispatch_count {
+                warn!(worker = i, wave_id = %wave.wave_id, reason = %reason, "Worker did not report — recording synthetic failure");
+                tracker.record_failure(&wave.wave_id, i, reason, aggregate_timeout);
+            }
+        }
+    }
+
+    completed_worktrees.sort_by_key(|(idx, _)| *idx);
+    let mut merge_conflict_events: Vec<ralph_proto::Event> = Vec::new();
+    for (index, wt) in &completed_worktrees {
+        if let Some(winner) = first_verified_winner
+            && *index != winner
+        {
+            continue;
+        }
+        match crate::swarm_runner::commit_and_merge_wave_worktree(
+            &opts.workspace_root,
+            wt,
+            &wave.wave_id,
+            *index,
+        ) {
+            Ok(crate::swarm_runner::WorktreeMergeOutcome::Conflict { details }) => {
+                warn!(
+                    wave_id = %wave.wave_id,
+                    worker = *index,
+                    "Wave worktree merge conflict detected"
+                );
+                merge_conflict_events.push(ralph_proto::Event::new(
+                    "merge.conflict",
+                    format!(
+                        "Wave '{}' worker {} merge conflict (aborted cleanly, no overwrite): {}",
+                        wave.wave_id, index, details
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                merge_conflict_events.push(ralph_proto::Event::new(
+                    "merge.conflict",
+                    format!(
+                        "Wave '{}' worker {} merge error: {}",
+                        wave.wave_id, index, e
+                    ),
+                ));
+            }
+        }
+    }
+
+    if let Ok(mut wts) = created_worktrees.lock() {
+        for (_, info) in wts.drain() {
+            crate::swarm_runner::cleanup_wave_worktree(&opts.workspace_root, &info);
+        }
+    }
+
+    let mut completed = tracker
         .take_wave_results(&wave.wave_id)
-        .ok_or_else(|| anyhow::anyhow!("Wave {} not found in tracker", wave.wave_id))
+        .ok_or_else(|| anyhow::anyhow!("Wave {} not found in tracker", wave.wave_id))?;
+    let mut extra_events = scope_violation_events;
+    extra_events.extend(merge_conflict_events);
+    if !extra_events.is_empty() {
+        completed.results.push(ralph_core::WaveResult {
+            index: wave.total,
+            events: extra_events,
+        });
+    }
+    Ok(completed)
 }
 
 type WaveWorkerOutcome =
@@ -4670,16 +5951,20 @@ impl StreamHandler for WaveWorkerStreamHandler {
     fn on_complete(&mut self, _result: &ralph_adapters::SessionResult) {}
 }
 
-async fn run_wave_worker(
+async fn run_wave_worker_with_options(
     index: u32,
     worker_backend: &CliBackend,
     prompt: &str,
     worker_events_path: &Path,
     wave_timeout: Duration,
+    cwd: PathBuf,
+    stall_detection: ralph_core::StallDetectionConfig,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    active_pids: Arc<std::sync::Mutex<std::collections::HashMap<u32, i32>>>,
     tx: tokio::sync::mpsc::UnboundedSender<(u32, bool, Duration)>,
     worker_rpc_tx: Option<tokio::sync::mpsc::Sender<RpcEvent>>,
     worker_tui_state: Option<Arc<std::sync::Mutex<ralph_tui::TuiState>>>,
-) -> (u32, WaveWorkerOutcome) {
+) -> (u32, WaveWorkerOutcome, crate::swarm_runner::WaveWorkerMeta) {
     match wave_worker_execution_mode(worker_backend.output_format) {
         WaveWorkerExecutionMode::Pty => {
             run_wave_worker_pty(
@@ -4688,6 +5973,10 @@ async fn run_wave_worker(
                 prompt,
                 worker_events_path,
                 wave_timeout,
+                cwd,
+                stall_detection,
+                cancel_rx,
+                active_pids,
                 tx,
                 worker_rpc_tx,
                 worker_tui_state,
@@ -4701,6 +5990,9 @@ async fn run_wave_worker(
                 prompt,
                 worker_events_path,
                 wave_timeout,
+                cwd,
+                stall_detection,
+                cancel_rx,
                 tx,
                 worker_rpc_tx,
                 worker_tui_state,
@@ -4711,8 +6003,9 @@ async fn run_wave_worker(
 }
 
 enum AcpWaveExecutionResult {
-    Completed(std::result::Result<bool, String>),
+    Completed(std::result::Result<(bool, u64), String>),
     TimedOut,
+    Cancelled,
 }
 
 #[cfg(test)]
@@ -4804,6 +6097,9 @@ async fn execute_wave_worker_acp_prompt(
     prompt: &str,
     _worker_events_path: &Path,
     wave_timeout: Duration,
+    cwd: PathBuf,
+    stall_detection: ralph_core::StallDetectionConfig,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     worker_rpc_tx: Option<tokio::sync::mpsc::Sender<RpcEvent>>,
     worker_tui_state: Option<Arc<std::sync::Mutex<ralph_tui::TuiState>>>,
 ) -> AcpWaveExecutionResult {
@@ -4817,7 +6113,7 @@ async fn execute_wave_worker_acp_prompt(
             mock.write_events(_worker_events_path);
             return match mock {
                 MockAcpExecution::Success { success, .. } => {
-                    AcpWaveExecutionResult::Completed(Ok(success))
+                    AcpWaveExecutionResult::Completed(Ok((success, 0)))
                 }
                 MockAcpExecution::Error { error, .. } => {
                     AcpWaveExecutionResult::Completed(Err(error))
@@ -4827,14 +6123,20 @@ async fn execute_wave_worker_acp_prompt(
         }
     }
 
-    let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let executor = AcpExecutor::new(worker_backend.clone(), workspace_root);
+    let mut executor = AcpExecutor::new(worker_backend.clone(), cwd);
+    executor.set_stall_detection(Some(stall_detection));
     let mut handler = WaveWorkerStreamHandler::new(index, worker_rpc_tx, worker_tui_state);
 
-    match tokio::time::timeout(wave_timeout, executor.execute(prompt, &mut handler)).await {
-        Ok(Ok(result)) => AcpWaveExecutionResult::Completed(Ok(result.success)),
-        Ok(Err(e)) => AcpWaveExecutionResult::Completed(Err(e.to_string())),
-        Err(_) => AcpWaveExecutionResult::TimedOut,
+    tokio::select! {
+        _ = cancel_rx.changed() => AcpWaveExecutionResult::Cancelled,
+        res = tokio::time::timeout(wave_timeout, executor.execute(prompt, &mut handler)) => match res {
+            Ok(Ok(result)) => AcpWaveExecutionResult::Completed(Ok((
+                result.success,
+                result.input_tokens.saturating_add(result.output_tokens),
+            ))),
+            Ok(Err(e)) => AcpWaveExecutionResult::Completed(Err(e.to_string())),
+            Err(_) => AcpWaveExecutionResult::TimedOut,
+        }
     }
 }
 
@@ -4844,10 +6146,13 @@ async fn run_wave_worker_acp(
     prompt: &str,
     worker_events_path: &Path,
     wave_timeout: Duration,
+    cwd: PathBuf,
+    stall_detection: ralph_core::StallDetectionConfig,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
     tx: tokio::sync::mpsc::UnboundedSender<(u32, bool, Duration)>,
     worker_rpc_tx: Option<tokio::sync::mpsc::Sender<RpcEvent>>,
     worker_tui_state: Option<Arc<std::sync::Mutex<ralph_tui::TuiState>>>,
-) -> (u32, WaveWorkerOutcome) {
+) -> (u32, WaveWorkerOutcome, crate::swarm_runner::WaveWorkerMeta) {
     let start = std::time::Instant::now();
     let result = execute_wave_worker_acp_prompt(
         index,
@@ -4855,6 +6160,9 @@ async fn run_wave_worker_acp(
         prompt,
         worker_events_path,
         wave_timeout,
+        cwd,
+        stall_detection,
+        cancel_rx,
         worker_rpc_tx,
         worker_tui_state,
     )
@@ -4864,15 +6172,41 @@ async fn run_wave_worker_acp(
     let _ = fs::remove_file(worker_events_path);
 
     match result {
-        AcpWaveExecutionResult::Completed(Ok(success)) => {
+        AcpWaveExecutionResult::Completed(Ok((success, tokens))) => {
             let _ = tx.send((index, success, duration));
-            (index, Ok((events, duration, success)))
+            (
+                index,
+                Ok((events, duration, success)),
+                crate::swarm_runner::WaveWorkerMeta {
+                    tokens,
+                    ..Default::default()
+                },
+            )
         }
         AcpWaveExecutionResult::Completed(Err(error)) => {
+            let stalled = error
+                .to_lowercase()
+                .contains("stall")
+                .then(|| error.clone());
             let _ = tx.send((index, false, duration));
             (
                 index,
                 Err((format!("ACP worker failed: {error}"), duration)),
+                crate::swarm_runner::WaveWorkerMeta {
+                    stalled,
+                    ..Default::default()
+                },
+            )
+        }
+        AcpWaveExecutionResult::Cancelled => {
+            let _ = tx.send((index, false, duration));
+            (
+                index,
+                Err(("ACP worker cancelled".to_string(), duration)),
+                crate::swarm_runner::WaveWorkerMeta {
+                    cancelled: true,
+                    ..Default::default()
+                },
             )
         }
         AcpWaveExecutionResult::TimedOut if events.is_empty() => {
@@ -4886,11 +6220,16 @@ async fn run_wave_worker_acp(
                     ),
                     duration,
                 )),
+                crate::swarm_runner::WaveWorkerMeta::default(),
             )
         }
         AcpWaveExecutionResult::TimedOut => {
             let _ = tx.send((index, false, duration));
-            (index, Ok((events, duration, false)))
+            (
+                index,
+                Ok((events, duration, false)),
+                crate::swarm_runner::WaveWorkerMeta::default(),
+            )
         }
     }
 }
@@ -4903,65 +6242,25 @@ fn forced_test_wave_pty_failure<'a>(worker_backend: &'a CliBackend, key: &str) -
         .find_map(|(name, value)| (name == key).then_some(value.as_str()))
 }
 
-/// Terminate a wave-worker PTY child's whole process group: SIGTERM → bounded
-/// grace → SIGKILL. Mirrors `PtyExecutor::terminate_child`
-/// (`crates/ralph-adapters/src/pty_executor.rs`): portable-pty 0.9.0 spawns the
-/// PTY child as a session leader (`setsid` in its `pre_exec`), so the child's
-/// pid is also its process-group id (`pid == pgid`) and a negative-pgid group
-/// kill reaps OMP-spawned descendants that ignore SIGHUP. The plain
-/// `Box<dyn portable_pty::Child>::kill()` portable-pty provides is single-PID
-/// (`libc::kill(pid, SIGHUP)` then SIGKILL — never a group signal), so it leaks
-/// SIGHUP-immune grandchildren (e.g. `nohup sleep 300`) past the wave-worker
-/// timeout — the OMP lifecycle defect this fixes.
-#[cfg(unix)]
-async fn terminate_wave_worker_pty_group(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
-    use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
-
-    let pid = match child.process_id() {
-        Some(id) => Pid::from_raw(id as i32),
-        None => return, // Already exited.
-    };
-    let pgid = Pid::from_raw(-pid.as_raw());
-
-    debug!(worker_pid = %pid, "Sending SIGTERM to wave-worker PTY process group");
-    let _ = kill(pgid, Signal::SIGTERM);
-
-    // Bounded graceful-exit window (mirrors pty_executor's 2s grace and
-    // cli_executor's TERMINATION_GRACE_TIMEOUT).
-    let grace = Duration::from_secs(2);
-    let deadline = std::time::Instant::now() + grace;
-    while std::time::Instant::now() < deadline {
-        if child.try_wait().ok().flatten().is_some() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    debug!(worker_pid = %pid, "Grace expired, sending SIGKILL to wave-worker PTY process group");
-    let _ = kill(pgid, Signal::SIGKILL);
-}
-
 async fn run_wave_worker_pty(
     index: u32,
     worker_backend: &CliBackend,
     prompt: &str,
     worker_events_path: &Path,
     wave_timeout: Duration,
+    cwd: PathBuf,
+    stall_detection: ralph_core::StallDetectionConfig,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    active_pids: Arc<std::sync::Mutex<std::collections::HashMap<u32, i32>>>,
     tx: tokio::sync::mpsc::UnboundedSender<(u32, bool, Duration)>,
     worker_rpc_tx: Option<tokio::sync::mpsc::Sender<RpcEvent>>,
     worker_tui_state: Option<Arc<std::sync::Mutex<ralph_tui::TuiState>>>,
-) -> (u32, WaveWorkerOutcome) {
+) -> (u32, WaveWorkerOutcome, crate::swarm_runner::WaveWorkerMeta) {
     let start = std::time::Instant::now();
 
-    // Build and spawn process in a PTY for real-time stdout streaming.
-    // Node.js structured backends buffer stdout when it's a pipe, so NDJSON
-    // events only arrive when the process exits. Using a PTY forces the
-    // child to see a terminal and flush after each line.
     let (cmd, args, stdin_input, _temp_file_guard) = worker_backend.build_command(prompt, false);
     let mut stdin_prompt_file = None;
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let output_format = worker_backend.output_format;
 
     #[cfg(test)]
@@ -4971,10 +6270,13 @@ async fn run_wave_worker_pty(
         let duration = start.elapsed();
         let _ = fs::remove_file(worker_events_path);
         let _ = tx.send((index, false, duration));
-        return (index, Err((format!("PTY open failed: {error}"), duration)));
+        return (
+            index,
+            Err((format!("PTY open failed: {error}"), duration)),
+            crate::swarm_runner::WaveWorkerMeta::default(),
+        );
     }
 
-    // Spawn worker in a PTY so stdout is unbuffered
     let pty_system = portable_pty::native_pty_system();
     let pty_pair = match pty_system.openpty(portable_pty::PtySize {
         rows: 24,
@@ -4987,7 +6289,11 @@ async fn run_wave_worker_pty(
             let duration = start.elapsed();
             let _ = fs::remove_file(worker_events_path);
             let _ = tx.send((index, false, duration));
-            return (index, Err((format!("PTY open failed: {e}"), duration)));
+            return (
+                index,
+                Err((format!("PTY open failed: {e}"), duration)),
+                crate::swarm_runner::WaveWorkerMeta::default(),
+            );
         }
     };
 
@@ -5004,6 +6310,7 @@ async fn run_wave_worker_pty(
                         format!("PTY stdin temp file creation failed: {e}"),
                         duration,
                     )),
+                    crate::swarm_runner::WaveWorkerMeta::default(),
                 );
             }
         };
@@ -5014,6 +6321,7 @@ async fn run_wave_worker_pty(
             return (
                 index,
                 Err((format!("PTY stdin temp file write failed: {e}"), duration)),
+                crate::swarm_runner::WaveWorkerMeta::default(),
             );
         }
 
@@ -5047,10 +6355,20 @@ async fn run_wave_worker_pty(
             let duration = start.elapsed();
             let _ = fs::remove_file(worker_events_path);
             let _ = tx.send((index, false, duration));
-            return (index, Err((format!("PTY spawn failed: {e}"), duration)));
+            return (
+                index,
+                Err((format!("PTY spawn failed: {e}"), duration)),
+                crate::swarm_runner::WaveWorkerMeta::default(),
+            );
         }
     };
     drop(pty_pair.slave);
+
+    if let Some(pid_raw) = child.process_id().and_then(|id| i32::try_from(id).ok())
+        && let Ok(mut guard) = active_pids.lock()
+    {
+        guard.insert(index, pid_raw);
+    }
 
     if let Some(input) = stdin_input
         && stdin_prompt_file.is_none()
@@ -5065,22 +6383,37 @@ async fn run_wave_worker_pty(
     if let Some(error) =
         forced_test_wave_pty_failure(worker_backend, "RALPH_TEST_FORCE_PTY_READER_FAIL")
     {
+        #[cfg(unix)]
+        crate::swarm_runner::terminate_wave_worker_pty_group(&mut child).await;
+        if let Ok(mut guard) = active_pids.lock() {
+            guard.remove(&index);
+        }
         let duration = start.elapsed();
         let _ = fs::remove_file(worker_events_path);
         let _ = tx.send((index, false, duration));
         return (
             index,
             Err((format!("PTY reader failed: {error}"), duration)),
+            crate::swarm_runner::WaveWorkerMeta::default(),
         );
     }
 
     let pty_reader = match pty_pair.master.try_clone_reader() {
         Ok(reader) => reader,
         Err(e) => {
+            #[cfg(unix)]
+            crate::swarm_runner::terminate_wave_worker_pty_group(&mut child).await;
+            if let Ok(mut guard) = active_pids.lock() {
+                guard.remove(&index);
+            }
             let duration = start.elapsed();
             let _ = fs::remove_file(worker_events_path);
             let _ = tx.send((index, false, duration));
-            return (index, Err((format!("PTY reader failed: {e}"), duration)));
+            return (
+                index,
+                Err((format!("PTY reader failed: {e}"), duration)),
+                crate::swarm_runner::WaveWorkerMeta::default(),
+            );
         }
     };
 
@@ -5100,66 +6433,78 @@ async fn run_wave_worker_pty(
         }
     });
 
+    let mut watchdog = ralph_adapters::ProgressWatchdog::new(stall_detection, Some(cwd));
+    let mut watchdog_state = crate::swarm_runner::WaveStreamWatchdogState::new();
     let mut timed_out = false;
-    let stream_result = async {
-        let mut line_count: u64 = 0;
-        while let Some(line) = line_rx.recv().await {
-            line_count += 1;
-            if line_count == 1 {
-                info!(
-                    worker = index,
-                    line_len = line.len(),
-                    ?output_format,
-                    "Wave worker: first stdout line received"
-                );
-            }
-            if let Some(delta) = extract_readable_delta(&line, output_format) {
-                if let Some(ref rpc_tx) = worker_rpc_tx {
-                    let _ = rpc_tx.try_send(RpcEvent::WaveWorkerTextDelta {
-                        worker_index: index,
-                        delta: delta.clone(),
-                    });
-                }
-                if let Some(ref state) = worker_tui_state {
-                    let tui_lines = ralph_tui::text_to_lines(&delta);
-                    push_to_wave_worker_buffer(state, index as usize, &tui_lines);
-                }
-            }
-        }
-        Ok::<_, std::io::Error>(())
-    };
+    let mut cancelled = false;
+    let mut stalled_reason: Option<String> = None;
+    let worker_deadline = tokio::time::Instant::now() + wave_timeout;
+    let mut line_count: u64 = 0;
 
-    match tokio::time::timeout(wave_timeout, stream_result).await {
-        Ok(result) => {
-            if let Err(e) = result {
-                warn!(error = %e, worker = index, "Wave worker I/O error");
-            }
+    loop {
+        if *cancel_rx.borrow() {
+            cancelled = true;
+            break;
         }
-        Err(_) => {
-            warn!(
-                timeout_secs = wave_timeout.as_secs(),
+        let next_line = tokio::select! {
+            _ = cancel_rx.changed() => {
+                cancelled = true;
+                break;
+            }
+            res = tokio::time::timeout_at(worker_deadline, line_rx.recv()) => match res {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(_) => {
+                    timed_out = true;
+                    break;
+                }
+            }
+        };
+
+        line_count += 1;
+        if line_count == 1 {
+            info!(
                 worker = index,
-                "Wave worker timeout, killing process"
+                line_len = next_line.len(),
+                ?output_format,
+                "Wave worker: first stdout line received"
             );
-            timed_out = true;
-            // Group-kill the PTY child (negative pgid) so OMP-spawned
-            // descendants that ignore SIGHUP are reaped. `child.kill()` alone
-            // is single-PID (portable-pty SIGHUP/SIGKILL) and leaks them.
-            #[cfg(unix)]
-            terminate_wave_worker_pty_group(&mut child).await;
-            #[cfg(not(unix))]
-            {
-                let _ = child.kill();
+        }
+
+        watchdog_state.observe_line(&next_line, output_format, &mut watchdog);
+        if let Some(trigger) = watchdog.take_tripped() {
+            warn!(
+                worker = index,
+                trigger = %trigger,
+                "Wave worker ProgressWatchdog tripped — terminating process group"
+            );
+            stalled_reason = Some(trigger.summary());
+            break;
+        }
+
+        if let Some(delta) = extract_readable_delta(&next_line, output_format) {
+            if let Some(ref rpc_tx) = worker_rpc_tx {
+                let _ = rpc_tx.try_send(RpcEvent::WaveWorkerTextDelta {
+                    worker_index: index,
+                    delta: delta.clone(),
+                });
+            }
+            if let Some(ref state) = worker_tui_state {
+                let tui_lines = ralph_tui::text_to_lines(&delta);
+                push_to_wave_worker_buffer(state, index as usize, &tui_lines);
             }
         }
     }
 
-    // Bound the post-kill wait so a pathological `child.wait()` cannot consume
-    // a blocking-pool thread indefinitely. The group kill above already
-    // delivered SIGKILL, so the child is dead or imminently dead and this bound
-    // is a safety net — matches cli_executor's bounded `child.wait()`
-    // (cli_executor.rs:342). When the child exits its inherited PTY-slave fd
-    // closes, the master reader hits EOF, and `reader_handle.join()` returns.
+    if timed_out || cancelled || stalled_reason.is_some() {
+        #[cfg(unix)]
+        crate::swarm_runner::terminate_wave_worker_pty_group(&mut child).await;
+        #[cfg(not(unix))]
+        {
+            let _ = child.kill();
+        }
+    }
+
     let wait_bound = Duration::from_secs(5);
     let (status, _) = match tokio::time::timeout(
         wait_bound,
@@ -5187,13 +6532,37 @@ async fn run_wave_worker_pty(
             )
         }
     };
-    let success = status.map(|s| s.success() && !timed_out).unwrap_or(false);
+
+    if let Ok(mut guard) = active_pids.lock() {
+        guard.remove(&index);
+    }
+
+    let success = status
+        .map(|s| s.success() && !timed_out && !cancelled && stalled_reason.is_none())
+        .unwrap_or(false);
     let duration = start.elapsed();
+    let tokens = watchdog_state.observed_tokens();
+    let meta = crate::swarm_runner::WaveWorkerMeta {
+        tokens,
+        stalled: stalled_reason.clone(),
+        cancelled,
+        ..Default::default()
+    };
 
     let events = read_worker_events(worker_events_path);
     let _ = fs::remove_file(worker_events_path);
 
-    if timed_out && events.is_empty() {
+    if let Some(reason) = stalled_reason {
+        let _ = tx.send((index, false, duration));
+        (
+            index,
+            Err((format!("Worker stalled: {reason}"), duration)),
+            meta,
+        )
+    } else if cancelled {
+        let _ = tx.send((index, false, duration));
+        (index, Err(("Worker cancelled".to_string(), duration)), meta)
+    } else if timed_out && events.is_empty() {
         let _ = tx.send((index, false, duration));
         (
             index,
@@ -5204,10 +6573,11 @@ async fn run_wave_worker_pty(
                 ),
                 duration,
             )),
+            meta,
         )
     } else {
         let _ = tx.send((index, success, duration));
-        (index, Ok((events, duration, success)))
+        (index, Ok((events, duration, success)), meta)
     }
 }
 
@@ -5334,6 +6704,39 @@ fn extract_readable_delta(line: &str, output_format: BackendOutputFormat) -> Opt
                 _ => None,
             }
         }
+        BackendOutputFormat::OpenCodeStreamJson => {
+            use ralph_adapters::OpenCodeStreamEvent;
+            match OpenCodeStreamParser::parse_line(line) {
+                Some(OpenCodeStreamEvent::Text { part, .. }) if !part.text.is_empty() => {
+                    Some(part.text)
+                }
+                Some(OpenCodeStreamEvent::ToolUse { part, .. }) => {
+                    let name = part.tool.unwrap_or_else(|| "tool".to_string());
+                    let state = part.state?;
+                    match state.status.as_deref() {
+                        Some("completed") => state
+                            .output
+                            .map(|out| format!("→ {}\n", truncate_wave_worker_preview(&out))),
+                        Some("error") => state
+                            .error
+                            .or(state.output)
+                            .map(|err| format!("✗ {}\n", truncate_wave_worker_preview(&err))),
+                        _ => Some(format!(
+                            "⚙ {name}({})\n",
+                            state.input.unwrap_or(serde_json::Value::Null)
+                        )),
+                    }
+                }
+                Some(OpenCodeStreamEvent::Error { error, .. }) => {
+                    let msg = error
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| error.to_string());
+                    Some(format!("✗ {}\n", truncate_wave_worker_preview(&msg)))
+                }
+                _ => None,
+            }
+        }
     }
 }
 
@@ -5353,10 +6756,20 @@ fn read_worker_events(path: &Path) -> Vec<ralph_core::Event> {
 ///
 /// Appends all result events to the main JSONL file so the aggregator hat
 /// picks them up on the next iteration.
+#[cfg(test)]
 fn merge_wave_results_to_events_file(
     completed: &ralph_core::CompletedWave,
     events_file: &Path,
     publish_topics: &[String],
+) -> Result<()> {
+    merge_wave_results_to_events_file_with_total(completed, events_file, publish_topics, None)
+}
+
+fn merge_wave_results_to_events_file_with_total(
+    completed: &ralph_core::CompletedWave,
+    events_file: &Path,
+    publish_topics: &[String],
+    wave_total: Option<u32>,
 ) -> Result<()> {
     use std::io::Write;
 
@@ -5374,13 +6787,16 @@ fn merge_wave_results_to_events_file(
 
     for result in &completed.results {
         for event in &result.events {
-            let record = serde_json::json!({
+            let mut record = serde_json::json!({
                 "topic": event.topic.as_str(),
                 "payload": event.payload,
                 "ts": ts,
                 "wave_id": completed.wave_id,
                 "wave_index": result.index,
             });
+            if let Some(total) = wave_total {
+                record["wave_total"] = serde_json::Value::Number(total.into());
+            }
             buf.push_str(&serde_json::to_string(&record)?);
             buf.push('\n');
         }
@@ -5388,20 +6804,23 @@ fn merge_wave_results_to_events_file(
 
     // Also write failure events so the aggregator knows about partial results
     for failure in &completed.failures {
-        let record = serde_json::json!({
+        let mut record = serde_json::json!({
             "topic": "wave.worker.failed",
             "payload": format!("Worker {} failed: {}", failure.index, failure.error),
             "ts": ts,
             "wave_id": completed.wave_id,
             "wave_index": failure.index,
         });
+        if let Some(total) = wave_total {
+            record["wave_total"] = serde_json::Value::Number(total.into());
+        }
         buf.push_str(&serde_json::to_string(&record)?);
         buf.push('\n');
 
         // Emit synthetic events on the hat's publish topics so downstream
         // aggregators can still trigger even when workers fail/timeout
         for topic in publish_topics {
-            let record = serde_json::json!({
+            let mut record = serde_json::json!({
                 "topic": topic,
                 "payload": format!(
                     "## Worker {} (FAILED)\n\nError: {}",
@@ -5411,6 +6830,9 @@ fn merge_wave_results_to_events_file(
                 "wave_id": completed.wave_id,
                 "wave_index": failure.index,
             });
+            if let Some(total) = wave_total {
+                record["wave_total"] = serde_json::Value::Number(total.into());
+            }
             buf.push_str(&serde_json::to_string(&record)?);
             buf.push('\n');
         }
@@ -5449,6 +6871,7 @@ mod tests {
             num_turns: 3,
             protocol_error: None,
             context_window: 200_000,
+            stall: None,
         };
 
         assert_eq!(context_tokens_from_pty_result(&pty_result), 90_000);
@@ -8417,10 +9840,13 @@ exit 73"#
     #[test]
     fn test_convert_termination_type_in_both_modes() {
         use TerminationReason::{Interrupted, Stopped};
-        use ralph_adapters::TerminationType::{ForceKill, IdleTimeout, Natural, UserInterrupt};
+        use ralph_adapters::TerminationType::{
+            ForceKill, IdleTimeout, Natural, UserInterrupt, WallTimeout,
+        };
 
         for (termination, interactive, autonomous) in [
             (Natural, None, None),
+            (WallTimeout, None, None),
             (IdleTimeout, None, Some(Stopped)),
             (UserInterrupt, Some(Interrupted), Some(Interrupted)),
             (ForceKill, Some(Interrupted), Some(Interrupted)),
@@ -8433,6 +9859,72 @@ exit 73"#
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_sequential_and_wave_timeout_share_r13_chain() {
+        let yaml = r"
+adapters:
+  default:
+    timeout: 420
+  claude:
+    timeout: 900
+";
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+
+        for (hat_timeout, backend, interactive, expected_secs) in [
+            (Some(45), "claude", false, Some(45)),
+            (None, "claude", false, Some(900)),
+            (None, "pi", false, Some(420)),
+            (Some(30), "claude", true, Some(30)),
+            (None, "claude", true, None),
+        ] {
+            let shared_secs = config.per_worker_timeout_secs(hat_timeout, backend);
+            assert_eq!(
+                sequential_wall_limit(shared_secs, interactive, hat_timeout),
+                expected_secs.map(Duration::from_secs),
+                "hat_timeout={hat_timeout:?} backend={backend} interactive={interactive}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_execute_pty_temp_executor_enforces_wall_limit_on_active_output() {
+        let backend = CliBackend {
+            command: "sh".to_string(),
+            args: vec!["-c".to_string()],
+            prompt_mode: ralph_adapters::PromptMode::Arg,
+            prompt_flag: None,
+            output_format: BackendOutputFormat::Text,
+            env_vars: vec![],
+        };
+        let config = RalphConfig::default();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let prompt = "i=0; while [ $i -lt 50 ]; do echo tick $i; sleep 0.1; i=$((i+1)); done";
+
+        let outcome = execute_pty(
+            None,
+            &backend,
+            &config,
+            prompt,
+            false,
+            Some(Duration::from_millis(250)),
+            rx,
+            Verbosity::Quiet,
+            None,
+            None,
+            1,
+            "worker",
+            "custom",
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.timed_out);
+        assert!(!outcome.success);
+        assert!(outcome.output.is_empty());
+        assert_eq!(outcome.termination, None);
     }
 
     #[test]
@@ -8625,7 +10117,7 @@ hats:
             ),
             (
                 "opencode",
-                BackendOutputFormat::Text,
+                BackendOutputFormat::OpenCodeStreamJson,
                 WaveWorkerExecutionMode::Pty,
                 "execution-mode:named:opencode",
             ),
@@ -8665,7 +10157,7 @@ hats:
                     backend_type: "opencode".to_string(),
                     args: vec!["--from-hat-backend".to_string()],
                 },
-                BackendOutputFormat::Text,
+                BackendOutputFormat::OpenCodeStreamJson,
                 WaveWorkerExecutionMode::Pty,
                 "execution-mode:hat:named-with-args",
             ),
@@ -8860,6 +10352,12 @@ hats:
                 disallowed_tools: vec![],
                 timeout: Some(timeout_secs),
                 concurrency: 1,
+                max_in_flight: None,
+                token_budget: None,
+                wall_budget_secs: None,
+                scale: None,
+                isolation: ralph_core::IsolationMode::default(),
+                requires_seen: vec![],
                 aggregate: None,
                 scratchpad: None,
                 run: None,
@@ -10166,7 +11664,7 @@ EOF"#,
             },
             NamedBackendCase {
                 name: "opencode",
-                expected_prefix: &["run"],
+                expected_prefix: &["run", "--format", "json"],
                 prompt_delivery: PromptDeliveryExpectation::Positional,
             },
             NamedBackendCase {
@@ -10390,7 +11888,13 @@ EOF"#,
             assert_single_success(&completed, "hat named-with-args invocation contract ok");
             assert_named_backend_invocation_contract(
                 &captured,
-                &["run", "--from-hat-backend", "--hat-runtime-arg"],
+                &[
+                    "run",
+                    "--format",
+                    "json",
+                    "--from-hat-backend",
+                    "--hat-runtime-arg",
+                ],
                 PromptDeliveryExpectation::Positional,
             );
             emit_wave_validation_marker("invocation-contract:hat:named-with-args", &["backend"]);
@@ -10579,7 +12083,7 @@ EOF"#,
             HatNamedLargePromptCase {
                 backend_type: "opencode",
                 executable_name: "opencode",
-                expected_prefix: &["run", "--hat-runtime-arg"],
+                expected_prefix: &["run", "--format", "json", "--hat-runtime-arg"],
                 prompt_delivery: PromptDeliveryExpectation::TempFilePositional,
                 success_payload: "hat opencode named large prompt contract ok",
                 marker_id: "large-prompt-contract:hat:named:opencode",
@@ -11188,12 +12692,16 @@ EOF"#,
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let backend = CliBackend::kiro_acp();
 
-        let (_index, outcome) = run_wave_worker_acp(
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (_index, outcome, _meta) = run_wave_worker_acp(
             0,
             &backend,
             "prompt",
             &worker_events_path,
             Duration::from_millis(1),
+            temp_dir.path().to_path_buf(),
+            ralph_core::StallDetectionConfig::default(),
+            cancel_rx,
             tx,
             None,
             None,
@@ -11336,12 +12844,18 @@ EOF"#,
             env_vars: vec![],
         };
 
-        let (_index, outcome) = run_wave_worker_pty(
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let active_pids = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (_index, outcome, _meta) = run_wave_worker_pty(
             0,
             &backend,
             "prompt",
             &worker_events_path,
             Duration::from_secs(1),
+            temp_dir.path().to_path_buf(),
+            ralph_core::StallDetectionConfig::default(),
+            cancel_rx,
+            active_pids,
             tx,
             None,
             None,
@@ -11460,12 +12974,18 @@ sleep 300
         // wave_timeout (1s) is well above grandchild-spawn time (~ms). The
         // stalling script emits no stdout, so `stream_result` blocks on
         // `line_rx.recv()` and the timeout branch fires → terminate the child.
-        let (_index, _outcome) = run_wave_worker_pty(
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let active_pids = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let (_index, _outcome, _meta) = run_wave_worker_pty(
             0,
             &backend,
             "review",
             &worker_events_path,
             Duration::from_secs(1),
+            temp_dir.path().to_path_buf(),
+            ralph_core::StallDetectionConfig::default(),
+            cancel_rx,
+            active_pids,
             tx,
             None,
             None,
@@ -12486,5 +14006,1200 @@ hats:
                 captured.args
             );
         }
+    }
+
+    fn make_default_publishes_test_loop() -> EventLoop {
+        let yaml = r#"
+event_loop:
+  starting_event: "work.start"
+  enforce_hat_scope: true
+hats:
+  builder:
+    name: "Builder"
+    triggers: ["work.start"]
+    publishes: ["verify.ready"]
+    default_publishes: "verify.ready"
+  verify_gate:
+    name: "Verify Gate"
+    triggers: ["verify.ready"]
+    publishes: ["checks.green"]
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).expect("parse yaml");
+        EventLoop::new(config)
+    }
+
+    #[test]
+    fn test_maybe_inject_default_publishes_suppresses_on_nonzero_exit() {
+        let mut event_loop = make_default_publishes_test_loop();
+        let builder = HatId::new("builder");
+        event_loop.process_output(&HatId::new("ralph"), "", false);
+
+        let injected =
+            maybe_inject_default_publishes(&mut event_loop, &builder, false, false, false);
+        assert!(
+            !injected,
+            "non-zero backend exit without events must suppress default_publishes"
+        );
+        assert!(
+            !event_loop.has_pending_events(),
+            "suppressed default_publishes must not enqueue verify.ready"
+        );
+    }
+
+    #[test]
+    fn test_maybe_inject_default_publishes_injects_on_zero_exit_without_events() {
+        let mut event_loop = make_default_publishes_test_loop();
+        let builder = HatId::new("builder");
+        event_loop.process_output(&HatId::new("ralph"), "", true);
+
+        let injected =
+            maybe_inject_default_publishes(&mut event_loop, &builder, true, false, false);
+        assert!(
+            injected,
+            "exit 0 without events should still inject default_publishes"
+        );
+        assert!(event_loop.has_pending_events());
+        assert_eq!(event_loop.get_active_hat_id().as_str(), "verify_gate");
+    }
+
+    #[test]
+    fn test_maybe_inject_default_publishes_skips_when_events_or_waves_present() {
+        let mut event_loop = make_default_publishes_test_loop();
+        let builder = HatId::new("builder");
+
+        assert!(!maybe_inject_default_publishes(
+            &mut event_loop,
+            &builder,
+            true,
+            true,
+            false
+        ));
+        assert!(!maybe_inject_default_publishes(
+            &mut event_loop,
+            &builder,
+            true,
+            false,
+            true
+        ));
+        assert!(!event_loop.has_pending_events());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod swarm_v3_chaos_tests {
+    use super::*;
+    use ralph_core::{
+        AggregateConfig, AggregateMode, IsolationMode, ScaleConfig, SwarmTrailStore, TrailKind,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn write_exec_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod");
+        path
+    }
+
+    fn custom_text_backend(script: &Path) -> CliBackend {
+        CliBackend {
+            command: script.display().to_string(),
+            args: vec![],
+            prompt_mode: ralph_adapters::PromptMode::Arg,
+            prompt_flag: None,
+            output_format: BackendOutputFormat::Text,
+            env_vars: vec![],
+        }
+    }
+
+    fn make_wave(
+        wave_id: &str,
+        payloads: &[&str],
+        concurrency: u32,
+        isolation: IsolationMode,
+        disallowed_tools: Vec<&str>,
+    ) -> ralph_core::DetectedWave {
+        let total = payloads.len() as u32;
+        let events = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ralph_core::Event {
+                topic: "work.item".to_string(),
+                payload: Some((*p).to_string()),
+                ts: chrono::Utc::now().to_rfc3339(),
+                wave_id: Some(wave_id.to_string()),
+                wave_index: Some(i as u32),
+                wave_total: Some(total),
+            })
+            .collect();
+        ralph_core::DetectedWave {
+            wave_id: wave_id.to_string(),
+            target_hat: "worker".into(),
+            hat_config: ralph_core::HatConfig {
+                name: "Worker".to_string(),
+                description: Some("Chaos test worker".to_string()),
+                triggers: vec!["work.item".to_string()],
+                publishes: vec!["work.done".to_string()],
+                instructions: "Process work.".to_string(),
+                extra_instructions: vec![],
+                backend: None,
+                backend_args: None,
+                effort: None,
+                model: None,
+                default_publishes: None,
+                max_activations: None,
+                scratchpad: None,
+                disallowed_tools: disallowed_tools.into_iter().map(String::from).collect(),
+                timeout: Some(15),
+                concurrency,
+                max_in_flight: None,
+                token_budget: None,
+                wall_budget_secs: None,
+                scale: None,
+                isolation,
+                requires_seen: vec![],
+                aggregate: None,
+                run: None,
+            },
+            events,
+            total,
+        }
+    }
+
+    fn init_git_repo(dir: &Path) {
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {:?}",
+                out.stderr
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@localhost"]);
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+    }
+
+    async fn wait_for_pid_dead(pid: i32) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+            if !alive {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("grandchild PID {pid} is still alive after group SIGKILL");
+    }
+
+    #[tokio::test]
+    async fn test_chaos_aggregate_timeout_preserves_completed_and_kills_sigterm_immune_grandchild()
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pid_file = tmp.path().join("grandchild.pid");
+        let script = write_exec_script(
+            tmp.path(),
+            "worker.sh",
+            &format!(
+                r#"if [ "$RALPH_WAVE_INDEX" = "0" ]; then
+  printf '{{"topic":"work.done","payload":"fast-ok","ts":"2026-01-01T00:00:00Z"}}\n' >> "$RALPH_EVENTS_FILE"
+  exit 0
+fi
+(trap '' TERM; sleep 60) &
+echo $! > "{}"
+trap '' TERM
+sleep 60"#,
+                pid_file.display()
+            ),
+        );
+        let wave = make_wave(
+            "timeout1",
+            &["fast", "slow"],
+            2,
+            IsolationMode::Auto,
+            vec![],
+        );
+        let opts = crate::swarm_runner::WaveExecutionOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            trail_store: Some(SwarmTrailStore::new(tmp.path())),
+            ..Default::default()
+        };
+        let completed = execute_wave_with_options(
+            &wave,
+            &custom_text_backend(&script),
+            &ralph_core::CliConfig::default(),
+            15,
+            Some(Duration::from_secs(1)),
+            &tmp.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            opts,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            completed.results.len(),
+            1,
+            "completed worker 0 must be preserved"
+        );
+        assert_eq!(completed.results[0].index, 0);
+        assert_eq!(completed.results[0].events[0].payload.as_str(), "fast-ok");
+        assert_eq!(completed.failures.len(), 1);
+        assert_eq!(completed.failures[0].index, 1);
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("pid integer");
+        wait_for_pid_dead(pid).await;
+    }
+
+    #[tokio::test]
+    async fn test_chaos_quorum_returns_early_and_kills_straggler() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pid_file = tmp.path().join("straggler.pid");
+        let script = write_exec_script(
+            tmp.path(),
+            "quorum.sh",
+            &format!(
+                r#"if [ "$RALPH_WAVE_INDEX" = "2" ]; then
+  (trap '' TERM; sleep 60) &
+  echo $! > "{}"
+  sleep 60
+fi
+printf '{{"topic":"work.done","payload":"ok-%s","ts":"2026-01-01T00:00:00Z"}}\n' "$RALPH_WAVE_INDEX" >> "$RALPH_EVENTS_FILE"
+exit 0"#,
+                pid_file.display()
+            ),
+        );
+        let wave = make_wave("quorum1", &["a", "b", "c"], 3, IsolationMode::Auto, vec![]);
+        let opts = crate::swarm_runner::WaveExecutionOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            aggregate_config: Some(AggregateConfig {
+                mode: AggregateMode::Quorum {
+                    min: 2,
+                    cancel_remaining: true,
+                },
+                timeout: 15,
+            }),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let completed = execute_wave_with_options(
+            &wave,
+            &custom_text_backend(&script),
+            &ralph_core::CliConfig::default(),
+            15,
+            Some(Duration::from_secs(15)),
+            &tmp.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            opts,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "quorum must exit early"
+        );
+        assert_eq!(completed.results.len(), 2);
+        if pid_file.exists() {
+            let pid: i32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            wait_for_pid_dead(pid).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chaos_veto_on_fail_cancels_sibling() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let meta_tmp = tempfile::TempDir::new().unwrap();
+        let pid_file = meta_tmp.path().join("sibling.pid");
+        let script = write_exec_script(
+            meta_tmp.path(),
+            "veto.sh",
+            &format!(
+                r#"if [ "$RALPH_WAVE_INDEX" = "0" ]; then
+  printf '{{"topic":"verify.rejected","payload":"repro exit=1","ts":"2026-01-01T00:00:00Z"}}\n' >> "$RALPH_EVENTS_FILE"
+  exit 0
+fi
+(trap '' TERM; sleep 60) &
+echo $! > "{}"
+sleep 60"#,
+                pid_file.display()
+            ),
+        );
+        init_git_repo(tmp.path());
+        let wave = make_wave(
+            "veto1",
+            &["probe-a", "probe-b"],
+            2,
+            IsolationMode::ReadOnly,
+            vec!["Edit", "Write"],
+        );
+        let opts = crate::swarm_runner::WaveExecutionOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            aggregate_config: Some(AggregateConfig {
+                mode: AggregateMode::VetoOnFail {
+                    cancel_remaining: true,
+                },
+                timeout: 15,
+            }),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let completed = execute_wave_with_options(
+            &wave,
+            &custom_text_backend(&script),
+            &ralph_core::CliConfig::default(),
+            15,
+            Some(Duration::from_secs(15)),
+            &tmp.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            opts,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "veto_on_fail must cancel sibling"
+        );
+        assert!(
+            completed
+                .results
+                .iter()
+                .flat_map(|r| &r.events)
+                .any(|e| e.topic.as_str() == "verify.rejected")
+        );
+        if pid_file.exists() {
+            let pid: i32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            wait_for_pid_dead(pid).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chaos_first_verified_picks_winner_merges_and_cleans_worktrees() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp.path());
+        let script = write_exec_script(
+            tmp.path(),
+            "race.sh",
+            r#"if [ "$RALPH_WAVE_INDEX" = "0" ]; then
+  echo "winner" > winner.txt
+  printf '{"topic":"work.done","payload":"cand-0","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+  exit 0
+fi
+sleep 10
+echo "loser" > loser.txt
+exit 0"#,
+        );
+        let wave = make_wave(
+            "race1",
+            &["cand-0", "cand-1"],
+            2,
+            IsolationMode::Worktree,
+            vec![],
+        );
+        let opts = crate::swarm_runner::WaveExecutionOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            aggregate_config: Some(AggregateConfig {
+                mode: AggregateMode::FirstVerified {
+                    gate: vec!["test".into(), "-f".into(), "winner.txt".into()],
+                    cancel_remaining: true,
+                },
+                timeout: 15,
+            }),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let completed = execute_wave_with_options(
+            &wave,
+            &custom_text_backend(&script),
+            &ralph_core::CliConfig::default(),
+            15,
+            Some(Duration::from_secs(15)),
+            &tmp.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            opts,
+        )
+        .await
+        .unwrap();
+
+        assert!(start.elapsed() < Duration::from_secs(8));
+        assert!(
+            tmp.path().join("winner.txt").exists(),
+            "winning worktree must merge"
+        );
+        assert!(
+            !tmp.path().join("loser.txt").exists(),
+            "losing worktree must not merge"
+        );
+        assert_eq!(completed.results.len(), 1);
+        let wt_dir = tmp.path().join(".worktrees");
+        let remaining = if wt_dir.exists() {
+            std::fs::read_dir(&wt_dir).unwrap().count()
+        } else {
+            0
+        };
+        assert_eq!(remaining, 0, "ephemeral worktrees must be cleaned up");
+    }
+
+    #[tokio::test]
+    async fn test_chaos_read_only_catches_dirty_file_mutation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp.path());
+        let script = write_exec_script(
+            tmp.path(),
+            "dirty.sh",
+            r#"echo "oops" > stray.txt
+printf '{"topic":"work.done","payload":"ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+exit 0"#,
+        );
+        let wave = make_wave(
+            "ro1",
+            &["check"],
+            2,
+            IsolationMode::ReadOnly,
+            vec!["Edit", "Write"],
+        );
+        let opts = crate::swarm_runner::WaveExecutionOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let completed = execute_wave_with_options(
+            &wave,
+            &custom_text_backend(&script),
+            &ralph_core::CliConfig::default(),
+            10,
+            Some(Duration::from_secs(10)),
+            &tmp.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            opts,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(completed.failures.len(), 1);
+        assert!(
+            completed
+                .results
+                .iter()
+                .flat_map(|r| &r.events)
+                .any(|e| e.topic.as_str() == "worker.scope_violation")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chaos_read_only_catches_already_dirty_tracked_file_and_fails_closed_without_git()
+    {
+        // 1. Mutating an already-dirty tracked file (same git status ` M base.txt`) MUST trigger scope_violation.
+        let tmp = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp.path());
+        std::fs::write(tmp.path().join("base.txt"), "pre-existing dirty edit\n").unwrap();
+        let script = write_exec_script(
+            tmp.path(),
+            "mutate_dirty.sh",
+            r#"echo "mutated again during read_only wave" > base.txt
+printf '{"topic":"work.done","payload":"ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+exit 0"#,
+        );
+        let wave = make_wave(
+            "ro-dirty",
+            &["check"],
+            2,
+            IsolationMode::ReadOnly,
+            vec!["Edit", "Write"],
+        );
+        let opts = crate::swarm_runner::WaveExecutionOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let completed = execute_wave_with_options(
+            &wave,
+            &custom_text_backend(&script),
+            &ralph_core::CliConfig::default(),
+            10,
+            Some(Duration::from_secs(10)),
+            &tmp.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(completed.failures.len(), 1);
+        assert!(
+            completed
+                .results
+                .iter()
+                .flat_map(|r| &r.events)
+                .any(|e| e.topic.as_str() == "worker.scope_violation"
+                    && e.payload.contains("base.txt")),
+            "mutating already-dirty tracked file must trigger worker.scope_violation: {completed:?}"
+        );
+
+        // 2. Non-git workspace MUST fail closed before launching workers.
+        let non_git = tempfile::TempDir::new().unwrap();
+        let marker = non_git.path().join("ran.txt");
+        let guard_script = write_exec_script(
+            non_git.path(),
+            "should_not_run.sh",
+            &format!("touch '{}'\nexit 0", marker.display()),
+        );
+        let completed_nogit = execute_wave_with_options(
+            &make_wave(
+                "ro-nogit",
+                &["check"],
+                2,
+                IsolationMode::ReadOnly,
+                vec!["Edit", "Write"],
+            ),
+            &custom_text_backend(&guard_script),
+            &ralph_core::CliConfig::default(),
+            10,
+            Some(Duration::from_secs(10)),
+            &non_git.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            crate::swarm_runner::WaveExecutionOptions {
+                workspace_root: non_git.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!marker.exists(), "worker must not run when snapshot fails");
+        assert_eq!(completed_nogit.failures.len(), 1);
+        assert!(
+            completed_nogit
+                .results
+                .iter()
+                .flat_map(|r| &r.events)
+                .any(|e| e.topic.as_str() == "worker.scope_violation")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chaos_first_verified_rejects_blocked_candidate_via_exit_code_gate() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp.path());
+        std::fs::write(
+            tmp.path().join(".gitignore"),
+            "node_modules/\n.ralph/\n.worktrees/\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("AGENTS.md"),
+            "# AGENTS\n- Stack: Node\n- Test: npm test\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"name":"fv-demo","type":"module","scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("test")).unwrap();
+        std::fs::write(
+            tmp.path().join("src/index.mjs"),
+            "export const ok = true;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("test/index.test.mjs"),
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.equal(1, 1));\n",
+        )
+        .unwrap();
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "fixture"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap();
+
+        let script = write_exec_script(
+            tmp.path(),
+            "fv_blocked.sh",
+            r#"echo "blocked-$RALPH_WAVE_INDEX" > cand.txt
+printf 'import test from "node:test"; test("s", (t) => t.skip("blocked"));\n' > test/skip.test.mjs
+printf '{"topic":"work.done","payload":"blocked-%s","ts":"2026-01-01T00:00:00Z"}\n' "$RALPH_WAVE_INDEX" >> "$RALPH_EVENTS_FILE"
+exit 0"#,
+        );
+        // Gate script mimics `ralph factory verify --exit-code` exiting non-zero on verify.blocked.
+        let gate_script = write_exec_script(
+            tmp.path(),
+            "gate_exit.sh",
+            r#"grep -q "t.skip" test/skip.test.mjs && exit 1 || exit 0"#,
+        );
+        let completed = execute_wave_with_options(
+            &make_wave(
+                "fv-block",
+                &["cand-0", "cand-1"],
+                2,
+                IsolationMode::Worktree,
+                vec![],
+            ),
+            &custom_text_backend(&script),
+            &ralph_core::CliConfig::default(),
+            15,
+            Some(Duration::from_secs(15)),
+            &tmp.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            crate::swarm_runner::WaveExecutionOptions {
+                workspace_root: tmp.path().to_path_buf(),
+                aggregate_config: Some(AggregateConfig {
+                    mode: AggregateMode::FirstVerified {
+                        gate: vec![gate_script.display().to_string()],
+                        cancel_remaining: true,
+                    },
+                    timeout: 15,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            completed.failures.len(),
+            2,
+            "blocked candidates must never win FirstVerified: {completed:?}"
+        );
+        assert!(
+            !tmp.path().join("cand.txt").exists(),
+            "blocked candidate worktree must never be merged"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chaos_worktree_isolates_writers_and_surfaces_merge_conflict() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp.path());
+        let script = write_exec_script(
+            tmp.path(),
+            "conflict.sh",
+            r#"echo "change-$RALPH_WAVE_INDEX" > base.txt
+printf '{"topic":"work.done","payload":"ok-%s","ts":"2026-01-01T00:00:00Z"}\n' "$RALPH_WAVE_INDEX" >> "$RALPH_EVENTS_FILE"
+exit 0"#,
+        );
+        let wave = make_wave("wtc1", &["w0", "w1"], 2, IsolationMode::Worktree, vec![]);
+        let opts = crate::swarm_runner::WaveExecutionOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let completed = execute_wave_with_options(
+            &wave,
+            &custom_text_backend(&script),
+            &ralph_core::CliConfig::default(),
+            10,
+            Some(Duration::from_secs(10)),
+            &tmp.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            opts,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            completed
+                .results
+                .iter()
+                .flat_map(|r| &r.events)
+                .any(|e| e.topic.as_str() == "merge.conflict"),
+            "conflicting parallel worktree edits must emit merge.conflict"
+        );
+        let base_content = std::fs::read_to_string(tmp.path().join("base.txt")).unwrap();
+        assert_eq!(
+            base_content, "change-0\n",
+            "first merge stays intact without conflict markers"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chaos_wave_watchdog_kills_stalled_worker_and_releases_lease() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pid_file = tmp.path().join("stalled.pid");
+        let script = write_exec_script(
+            tmp.path(),
+            "stall.sh",
+            &format!(
+                r#"(trap '' TERM; sleep 60) &
+echo $! > "{}"
+printf '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"1","name":"Read","input":{{"file_path":"a.txt"}}}}]}}}}\n'
+printf '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"2","name":"Read","input":{{"file_path":"a.txt"}}}}]}}}}\n'
+sleep 60"#,
+                pid_file.display()
+            ),
+        );
+        let backend = CliBackend {
+            command: script.display().to_string(),
+            args: vec![],
+            prompt_mode: ralph_adapters::PromptMode::Arg,
+            prompt_flag: None,
+            output_format: BackendOutputFormat::StreamJson,
+            env_vars: vec![],
+        };
+        let wave = make_wave("stall1", &["item"], 2, IsolationMode::Auto, vec![]);
+        let store = SwarmTrailStore::new(tmp.path());
+        let opts = crate::swarm_runner::WaveExecutionOptions {
+            workspace_root: tmp.path().to_path_buf(),
+            trail_store: Some(store.clone()),
+            stall_detection: ralph_core::StallDetectionConfig {
+                enabled: true,
+                max_identical_reads: 2,
+                max_no_progress_tool_calls: 8,
+                no_progress_timeout_secs: 120,
+                max_stalls: 2,
+            },
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let completed = execute_wave_with_options(
+            &wave,
+            &backend,
+            &ralph_core::CliConfig::default(),
+            30,
+            Some(Duration::from_secs(30)),
+            &tmp.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            opts,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "watchdog must prune stalled worker immediately"
+        );
+        assert_eq!(completed.failures.len(), 1);
+        assert!(
+            completed.failures[0].error.contains("stalled"),
+            "{}",
+            completed.failures[0].error
+        );
+
+        let active_leases = store.active_leases(chrono::Utc::now()).unwrap();
+        assert!(
+            active_leases.is_empty(),
+            "stalled worker lease must be released synchronously"
+        );
+        let records = store.active_records(chrono::Utc::now()).unwrap();
+        assert!(records.iter().any(|r| r.kind == TrailKind::Release));
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_for_pid_dead(pid).await;
+    }
+
+    #[tokio::test]
+    async fn test_chaos_tier2_caps_max_in_flight_and_token_budget() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let script = write_exec_script(
+            tmp.path(),
+            "cap.sh",
+            r#"printf '{"topic":"work.done","payload":"ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+exit 0"#,
+        );
+        let mut wave = make_wave("cap1", &["a", "b", "c"], 2, IsolationMode::Auto, vec![]);
+        wave.hat_config.max_in_flight = Some(1);
+        wave.hat_config.scale = Some(ScaleConfig {
+            min: 1,
+            max: 2,
+            recruit_on: ralph_core::RecruitTrigger {
+                pending_items: Some(2),
+                failures: None,
+            },
+        });
+        let completed = execute_wave_with_options(
+            &wave,
+            &custom_text_backend(&script),
+            &ralph_core::CliConfig::default(),
+            10,
+            Some(Duration::from_secs(10)),
+            &tmp.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            crate::swarm_runner::WaveExecutionOptions {
+                workspace_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(completed.results.len(), 1);
+        assert_eq!(completed.failures.len(), 2);
+        assert!(completed.failures[0].error.contains("max_in_flight"));
+
+        let pre_spent = Arc::new(std::sync::atomic::AtomicU64::new(500));
+        let wave2 = make_wave("tok1", &["a"], 2, IsolationMode::Auto, vec![]);
+        let completed2 = execute_wave_with_options(
+            &wave2,
+            &custom_text_backend(&script),
+            &ralph_core::CliConfig::default(),
+            10,
+            Some(Duration::from_secs(10)),
+            &tmp.path().join(".ralph/events.jsonl"),
+            false,
+            false,
+            None,
+            None,
+            crate::swarm_runner::WaveExecutionOptions {
+                workspace_root: tmp.path().to_path_buf(),
+                global_tokens: Some((pre_spent, Some(500))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(completed2.results.is_empty());
+        assert!(completed2.failures[0].error.contains("max_tokens"));
+    }
+
+    #[tokio::test]
+    async fn test_chaos_parallel_hat_batch_runs_concurrently_and_merges_events() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let script_tmp = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp.path());
+        let script = write_exec_script(
+            script_tmp.path(),
+            "hat.sh",
+            r#"sleep 1
+if [ "$RALPH_PARALLEL_HAT" = "planner" ]; then
+  printf '{"topic":"plan.build","payload":"plan-ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+else
+  printf '{"topic":"invariants.written","payload":"inv-ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+fi
+exit 0"#,
+        );
+        let yaml = r#"
+event_loop:
+  starting_event: upgrade.passed
+  swarm:
+    max_parallel_workers: 2
+    allow_parallel_hats: true
+hats:
+  planner:
+    name: Planner
+    description: Read-only planner
+    triggers: ["upgrade.passed"]
+    publishes: ["plan.build"]
+    isolation: read_only
+    disallowed_tools: [Edit, Write]
+    instructions: "Plan."
+  author:
+    name: Author
+    description: Single writer
+    triggers: ["upgrade.passed"]
+    publishes: ["invariants.written"]
+    instructions: "Author."
+"#;
+        let mut config = RalphConfig::parse_yaml(yaml).unwrap();
+        config.core.workspace_root = tmp.path().to_path_buf();
+        config.validate().unwrap();
+        let ctx = LoopContext::primary(tmp.path().to_path_buf());
+        std::fs::create_dir_all(tmp.path().join(".ralph")).unwrap();
+        let mut event_loop = ralph_core::EventLoop::with_context(config.clone(), ctx.clone());
+        event_loop.initialize("prompt");
+        let batch = event_loop
+            .take_parallel_hat_batch()
+            .expect("expected parallel batch");
+        assert_eq!(batch.len(), 2);
+
+        let (_tx, interrupt_rx) = tokio::sync::watch::channel(false);
+        let sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let start = std::time::Instant::now();
+        let interrupted = handle_parallel_hat_batch(
+            batch,
+            1,
+            &mut event_loop,
+            &custom_text_backend(&script),
+            &config,
+            &ctx,
+            &sem,
+            &interrupt_rx,
+            false,
+            false,
+            None,
+            None,
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert!(!interrupted);
+        assert!(
+            elapsed < Duration::from_millis(1900),
+            "2x 1s hats must overlap (~1s), took {elapsed:?}"
+        );
+        let merged = std::fs::read_to_string(resolve_current_events_path(&ctx)).unwrap();
+        assert!(
+            merged.contains("plan.build") && merged.contains("plan-ok"),
+            "{merged}"
+        );
+        assert!(
+            merged.contains("invariants.written") && merged.contains("inv-ok"),
+            "{merged}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chaos_parallel_read_only_ignores_sibling_invariants_but_catches_src_write() {
+        let yaml_mixed = r#"
+event_loop:
+  starting_event: upgrade.passed
+  swarm:
+    max_parallel_workers: 2
+    allow_parallel_hats: true
+hats:
+  build_planner:
+    name: Build Planner
+    description: Read-only planner
+    triggers: ["upgrade.passed"]
+    publishes: ["plan.build"]
+    isolation: read_only
+    disallowed_tools: [Edit, Write]
+    instructions: "Plan."
+  invariant_author:
+    name: Invariant Author
+    description: Sole writer of .ralph-invariants/
+    triggers: ["upgrade.passed"]
+    publishes: ["invariants.written"]
+    instructions: "Author."
+"#;
+
+        // Case A: sibling invariant_author writes .ralph-invariants/verify_invariants.mjs
+        // while read_only build_planner finishes -> 0 false scope_violation.
+        let tmp_a = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp_a.path());
+        let script_a = write_exec_script(
+            tmp_a.path(),
+            "mixed_ok.sh",
+            r#"if [ "$RALPH_PARALLEL_HAT" = "invariant_author" ]; then
+  mkdir -p .ralph-invariants
+  printf 'export const ok = true;\n' > .ralph-invariants/verify_invariants.mjs
+  printf '{"topic":"invariants.written","payload":"inv-ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+else
+  sleep 0.2
+  printf '{"topic":"plan.build","payload":"plan-ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+fi
+exit 0"#,
+        );
+        let mut config_a = RalphConfig::parse_yaml(yaml_mixed).unwrap();
+        config_a.core.workspace_root = tmp_a.path().to_path_buf();
+        config_a.validate().unwrap();
+        let ctx_a = LoopContext::primary(tmp_a.path().to_path_buf());
+        std::fs::create_dir_all(tmp_a.path().join(".ralph")).unwrap();
+        let mut loop_a = ralph_core::EventLoop::with_context(config_a.clone(), ctx_a.clone());
+        loop_a.initialize("prompt");
+        let batch_a = loop_a.take_parallel_hat_batch().unwrap();
+        let (_tx_a, interrupt_a) = tokio::sync::watch::channel(false);
+        let sem_a = Arc::new(tokio::sync::Semaphore::new(2));
+        let interrupted_a = handle_parallel_hat_batch(
+            batch_a,
+            1,
+            &mut loop_a,
+            &custom_text_backend(&script_a),
+            &config_a,
+            &ctx_a,
+            &sem_a,
+            &interrupt_a,
+            false,
+            false,
+            None,
+            None,
+        )
+        .await;
+        assert!(!interrupted_a);
+        let merged_a = std::fs::read_to_string(resolve_current_events_path(&ctx_a)).unwrap();
+        assert!(
+            !merged_a.contains("scope_violation"),
+            "sibling .ralph-invariants/ write must NOT trigger false scope_violation: {merged_a}"
+        );
+        assert!(merged_a.contains("plan.build") && merged_a.contains("invariants.written"));
+
+        // Case B: sibling writes .ralph-invariants/ AND read_only hat writes src/foo.js
+        // -> build_planner.scope_violation MUST fire citing src/foo.js only.
+        let tmp_b = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp_b.path());
+        let script_b = write_exec_script(
+            tmp_b.path(),
+            "mixed_bad.sh",
+            r#"if [ "$RALPH_PARALLEL_HAT" = "invariant_author" ]; then
+  mkdir -p .ralph-invariants
+  printf 'export const ok = true;\n' > .ralph-invariants/verify_invariants.mjs
+  printf '{"topic":"invariants.written","payload":"inv-ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+else
+  mkdir -p src
+  printf 'export const bad = 1;\n' > src/foo.js
+  printf '{"topic":"plan.build","payload":"plan-bad","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+fi
+exit 0"#,
+        );
+        let mut config_b = RalphConfig::parse_yaml(yaml_mixed).unwrap();
+        config_b.core.workspace_root = tmp_b.path().to_path_buf();
+        config_b.validate().unwrap();
+        let ctx_b = LoopContext::primary(tmp_b.path().to_path_buf());
+        std::fs::create_dir_all(tmp_b.path().join(".ralph")).unwrap();
+        let mut loop_b = ralph_core::EventLoop::with_context(config_b.clone(), ctx_b.clone());
+        loop_b.initialize("prompt");
+        let batch_b = loop_b.take_parallel_hat_batch().unwrap();
+        let (_tx_b, interrupt_b) = tokio::sync::watch::channel(false);
+        let sem_b = Arc::new(tokio::sync::Semaphore::new(2));
+        let interrupted_b = handle_parallel_hat_batch(
+            batch_b,
+            1,
+            &mut loop_b,
+            &custom_text_backend(&script_b),
+            &config_b,
+            &ctx_b,
+            &sem_b,
+            &interrupt_b,
+            false,
+            false,
+            None,
+            None,
+        )
+        .await;
+        assert!(!interrupted_b);
+        let merged_b = std::fs::read_to_string(resolve_current_events_path(&ctx_b)).unwrap();
+        assert!(
+            merged_b.contains("build_planner.scope_violation"),
+            "src/foo.js write must trigger build_planner.scope_violation: {merged_b}"
+        );
+        assert!(
+            merged_b.contains("src/foo.js"),
+            "violation must cite src/foo.js: {merged_b}"
+        );
+        assert!(
+            !merged_b.contains("verify_invariants.mjs"),
+            "sibling .ralph-invariants/ file must not be blamed on build_planner: {merged_b}"
+        );
+        assert!(
+            !merged_b.contains("invariant_author.scope_violation"),
+            "sibling writer must not receive read_only scope_violation: {merged_b}"
+        );
+
+        // Case C: pure read_only batch mutating .ralph-invariants/ MUST still fire scope_violation.
+        let yaml_pure_ro = r#"
+event_loop:
+  starting_event: upgrade.passed
+  swarm:
+    max_parallel_workers: 2
+    allow_parallel_hats: true
+hats:
+  ro_a:
+    name: RO A
+    description: Read-only A
+    triggers: ["upgrade.passed"]
+    publishes: ["a.passed"]
+    isolation: read_only
+    disallowed_tools: [Edit, Write]
+    instructions: "Read."
+  ro_b:
+    name: RO B
+    description: Read-only B
+    triggers: ["upgrade.passed"]
+    publishes: ["b.passed"]
+    isolation: read_only
+    disallowed_tools: [Edit, Write]
+    instructions: "Read."
+"#;
+        let tmp_c = tempfile::TempDir::new().unwrap();
+        init_git_repo(tmp_c.path());
+        let script_c = write_exec_script(
+            tmp_c.path(),
+            "pure_ro_bad.sh",
+            r#"if [ "$RALPH_PARALLEL_HAT" = "ro_a" ]; then
+  mkdir -p .ralph-invariants
+  printf '// tamper\n' > .ralph-invariants/verify_invariants.mjs
+  printf '{"topic":"a.passed","payload":"ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+else
+  printf '{"topic":"b.passed","payload":"ok","ts":"2026-01-01T00:00:00Z"}\n' >> "$RALPH_EVENTS_FILE"
+fi
+exit 0"#,
+        );
+        let mut config_c = RalphConfig::parse_yaml(yaml_pure_ro).unwrap();
+        config_c.core.workspace_root = tmp_c.path().to_path_buf();
+        config_c.validate().unwrap();
+        let ctx_c = LoopContext::primary(tmp_c.path().to_path_buf());
+        std::fs::create_dir_all(tmp_c.path().join(".ralph")).unwrap();
+        let mut loop_c = ralph_core::EventLoop::with_context(config_c.clone(), ctx_c.clone());
+        loop_c.initialize("prompt");
+        let batch_c = loop_c.take_parallel_hat_batch().unwrap();
+        let (_tx_c, interrupt_c) = tokio::sync::watch::channel(false);
+        let sem_c = Arc::new(tokio::sync::Semaphore::new(2));
+        handle_parallel_hat_batch(
+            batch_c,
+            1,
+            &mut loop_c,
+            &custom_text_backend(&script_c),
+            &config_c,
+            &ctx_c,
+            &sem_c,
+            &interrupt_c,
+            false,
+            false,
+            None,
+            None,
+        )
+        .await;
+        let merged_c = std::fs::read_to_string(resolve_current_events_path(&ctx_c)).unwrap();
+        assert!(
+            merged_c.contains("ro_a.scope_violation") && merged_c.contains("verify_invariants.mjs"),
+            "pure read_only batch mutating .ralph-invariants/ must still fire scope_violation: {merged_c}"
+        );
     }
 }

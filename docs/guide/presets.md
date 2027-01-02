@@ -9,50 +9,47 @@ ralph init --backend claude
 ralph init --list-presets
 
 ralph run -c ralph.yml -H builtin:code-assist -p "Add user authentication"
+
+# Software Factory shortcut (scaffolds COMPASS.md + concise factory: ralph.yml)
+ralph factory init
+ralph factory init --with-invariants --parallel-verify
 ```
+
+See [Software Factory](software-factory.md) for the closed-loop, locked-invariant, and swarm presets, plus `factory:` YAML sugar.
 
 ## Supported Builtins
 
-| Collection | Hats | Best for | Notes |
-|---|---|---|---|
-| `code-assist` | `planner`, `builder`, `critic`, `finalizer` | Default implementation work | Recommended default; adds fresh-eyes review and a final completion gate |
-| `debug` | `investigator`, `tester`, `fixer`, `verifier` | Root-cause debugging | Strong on repro and fix verification |
-| `research` | `researcher`, `synthesizer` | Read-only analysis | No code changes |
-| `review` | `reviewer`, `analyzer` | Adversarial code review | No code changes |
-| `pdd-to-code-assist` | multi-stage design + build pipeline | Idea to code | Advanced and fun, but slower and less predictable |
+Entries match `presets/index.json`:
+
+| Collection | Category | Canonical source | Hats | Start event | Completion | Description |
+|---|---|---|---|---|---|---|
+| `autoresearch` | optimization | `presets/autoresearch.yml` | `strategist`, `implementer`, `benchmarker`, `judge`, `evaluator` | `experiment.start` | `LOOP_COMPLETE` | Autonomous experiment loop: try ideas, measure, keep what works, discard what doesn't |
+| `code-assist` | development | `presets/code-assist.yml` | `builder`, `reviewer` | `build.start` | `LOOP_COMPLETE` | Lean two-hat implementation workflow with independent read-only review (`scratchpad.enabled: false`, fail-closed `reviewer.default_publishes: review.rejected`, `required_events: ["review.passed"]`, `builder.timeout: 240`, `reviewer.timeout: 120`) |
+| `code-assist-astra` | development | `presets/code-assist-astra.yml` | `owner`, `qa`, `finalizer` | `build.start` | `LOOP_COMPLETE` | Astra High builds and Neon High signs off, with Astra Medium finalization for full reviews |
+| `debug` | workflow | `presets/debug.yml` | `investigator`, `tester`, `fixer`, `verifier` | `debug.start` | `DEBUG_COMPLETE` | Bug investigation, root-cause analysis, and adversarial fix verification |
+| `pdd-to-code-assist` | development | `presets/pdd-to-code-assist.yml` | `inquisitor`, `architect`, `design_critic`, `explorer`, `planner`, `task_writer`, `builder`, `critic`, `validator`, `committer` | `design.start` | `LOOP_COMPLETE` | Advanced end-to-end idea-to-code workflow; powerful, slower, and best treated as a fun example |
+| `research` | research | `presets/research.yml` | `researcher`, `synthesizer` | `research.start` | `RESEARCH_COMPLETE` | Read-only codebase and architecture exploration with evidence-first synthesis |
+| `review` | review | `presets/review.yml` | `reviewer`, `analyzer`, `closer` | `review.start` | `REVIEW_COMPLETE` | Adversarial code review without making modifications |
+| `software-factory` | development | `presets/software-factory.yml` | `probe`, `upgrader`, `builder`, `verify_gate`, `verifier` | `factory.start` | `LOOP_COMPLETE` | Lean closed-loop software factory (H1 default): native Rust `ralph factory` gates, `COMPASS.md`, stall detection, no `build_planner` — also accessible via `factory:` YAML sugar |
+| `software-factory-invariants` | development | `presets/software-factory-invariants.yml` | `probe`, `upgrader`, `invariant_author`, `invariant_red_gate`, `invariant_dispute_gate`, `builder`, `verify_gate`, `verifier` | `factory.start` | `LOOP_COMPLETE` | Risk-tiered software factory (H2): adds delta-only pre-build black-box invariant verifiers, immutable SHA-256 `.ralph-invariants/_helpers.mjs`, 1-shot dispute gate, and safe lock promotion |
+| `software-factory-swarm` | development | `presets/software-factory-swarm.yml` | `probe`, `upgrader`, `build_planner`, `builder` (`concurrency: 2`, `isolation: worktree`), `verify_gate`, `verifier` (`concurrency: 2`, `isolation: read_only`), `verdict` (`veto_on_fail`) | `factory.start` | `LOOP_COMPLETE` | Opt-in bounded swarm software factory with separate `build_planner`, worktree-isolated parallel builder, 2× parallel read-only aspect verifiers, and zero-token `ralph factory verdict` |
+| `software-factory-invariants-swarm` | development | `presets/software-factory-invariants-swarm.yml` | `probe`, `upgrader`, `invariant_author`, `invariant_red_gate`, `invariant_dispute_gate`, `builder`, `verify_gate`, `verifier` (`concurrency: 2`, `isolation: read_only`), `verdict` (`veto_on_fail`) | `factory.start` | `LOOP_COMPLETE` | Opt-in high-assurance swarm software factory (H3): combines delta black-box invariants and immutable `.ralph-invariants/_helpers.mjs` with 2× parallel read-only aspect verifiers, live `ralph swarm post`/`read` message board, and zero-token `ralph factory verdict` |
+
+> **Shortcut vs. preset note:** `ralph factory init` writes a concise `factory:` `ralph.yml` with `planning: inline` (matching `software-factory`, `software-factory-invariants`, and `software-factory-invariants-swarm`). Use `-H builtin:software-factory-swarm` directly when you want the preset's separate `build_planner` and worktree-isolated parallel `builder` (`concurrency: 2`).
 
 ## Internal Presets
 
-Ralph also keeps a few internal/testing presets available without advertising them in the normal list:
+Ralph also keeps a few internal/testing presets available without advertising them in `presets/index.json`:
 
-- `merge-loop`
-- `hatless-baseline`
+- `hatless-baseline` (`presets/hatless-baseline.yml`, no hats, `task.start` → `LOOP_COMPLETE`)
+- `merge-loop` (`crates/ralph-cli/presets/merge-loop.yml`, `merger`, `resolver`, `tester`, `cleaner`, `failure_handler`, `merge.start` → `MERGE_COMPLETE`)
 
 ## Recommended Workflow
 
-- Use `code-assist` for most implementation tasks.
+- Use `code-assist` for lean everyday implementation tasks with independent read-only review.
+- Use `software-factory` (or `ralph factory init`) for closed-loop builds with native deterministic `probe`, `verify`, and `gate` checks; add `--with-invariants` / `--parallel-verify` when higher assurance is warranted.
 - Use `debug`, `research`, or `review` when you need a specialized mode.
 - Use `pdd-to-code-assist` when you specifically want an end-to-end exploratory workflow and are comfortable paying for extra iterations.
-
-| Collection | Canonical source | Hats | Start event | Completion | Best for |
-|---|---|---|---|---|---|
-| `bugfix` | `presets/bugfix.yml` | `reproducer`, `fixer`, `verifier`, `committer` | `repro.start` | `LOOP_COMPLETE` (default) | Reproduce/fix/verify/commit bug workflow |
-| `code-assist` | `presets/code-assist.yml` | `planner`, `builder`, `validator`, `committer` | `build.start` | `LOOP_COMPLETE` | TDD implementation from specs/tasks/descriptions |
-| `debug` | `presets/debug.yml` | `investigator`, `tester`, `fixer`, `verifier` | `debug.start` | `DEBUG_COMPLETE` | Root-cause debugging and hypothesis testing |
-| `deploy` | `presets/deploy.yml` | `builder`, `deployer`, `verifier` | `task.start` (default) | `LOOP_COMPLETE` | Deployment and release workflows |
-| `docs` | `presets/docs.yml` | `writer`, `reviewer` | `task.start` (default) | `DOCS_COMPLETE` | Documentation writing and review |
-| `feature` | `presets/feature.yml` | `builder`, `reviewer` | `task.start` (default) | `LOOP_COMPLETE` | Feature development with integrated review |
-| `fresh-eyes` | `presets/fresh-eyes.yml` | `builder`, `fresh_eyes_auditor`, `fresh_eyes_gatekeeper` | `fresh_eyes.start` | `LOOP_COMPLETE` | Enforced repeated skeptical self-review passes |
-| `gap-analysis` | `presets/gap-analysis.yml` | `analyzer`, `verifier`, `reporter` | `gap.start` | `GAP_ANALYSIS_COMPLETE` | Spec-vs-implementation auditing |
-| `hatless-baseline` | `presets/hatless-baseline.yml` | _(none)_ | `task.start` | `LOOP_COMPLETE` | Baseline no-hat behavior for comparison |
-| `merge-loop` | `crates/ralph-cli/presets/merge-loop.yml` | `merger`, `resolver`, `tester`, `cleaner`, `failure_handler` | `merge.start` | `MERGE_COMPLETE` | Internal merge/worktree automation |
-| `pdd-to-code-assist` | `presets/pdd-to-code-assist.yml` | `inquisitor`, `architect`, `design_critic`, `explorer`, `planner`, `task_writer`, `builder`, `validator`, `committer` | `design.start` | `LOOP_COMPLETE` | Full idea → plan → implementation pipeline |
-| `pr-review` | `presets/pr-review.yml` | `correctness_reviewer`, `security_reviewer`, `architecture_reviewer`, `synthesizer` | `task.start` (default) | `LOOP_COMPLETE` | Multi-perspective PR review |
-| `refactor` | `presets/refactor.yml` | `refactorer`, `verifier` | `task.start` (default) | `REFACTOR_COMPLETE` | Incremental, verified refactoring |
-| `research` | `presets/research.yml` | `researcher`, `synthesizer` | `research.start` | `RESEARCH_COMPLETE` | Exploration and analysis without code changes |
-| `review` | `presets/review.yml` | `reviewer`, `analyzer` | `review.start` | `REVIEW_COMPLETE` | Review-only workflow |
-| `spec-driven` | `presets/spec-driven.yml` | `spec_writer`, `spec_reviewer`, `implementer`, `verifier` | `spec.start` | `LOOP_COMPLETE` (default) | Specification-driven implementation |
-| `wave-review` | `presets/wave-review.yml` | `coordinator`, `reviewer` (x3), `synthesizer` | `review.start` | `LOOP_COMPLETE` | Specialized parallel code review (wave-enabled) |
 
 ## Why The Builtin Set Is Small
 

@@ -31,7 +31,7 @@ const PRESETS: &[EmbeddedPreset] = &[
     },
     EmbeddedPreset {
         name: "code-assist",
-        description: "Default implementation workflow with TDD and adversarial validation",
+        description: "Lean two-hat implementation workflow with independent read-only review",
         content: include_str!("../presets/code-assist.yml"),
         public: true,
     },
@@ -81,6 +81,30 @@ const PRESETS: &[EmbeddedPreset] = &[
         name: "review",
         description: "Adversarial code review without making modifications",
         content: include_str!("../presets/review.yml"),
+        public: true,
+    },
+    EmbeddedPreset {
+        name: "software-factory",
+        description: "Software Factory v3.0 lean closed-loop (H1, no build_planner): probe, upgrade, build, verify_gate, and verifier",
+        content: include_str!("../presets/software-factory.yml"),
+        public: true,
+    },
+    EmbeddedPreset {
+        name: "software-factory-invariants",
+        description: "Software Factory v3.0 Invariants (H2 + immutable _helpers.mjs): adds delta-only pre-build black-box invariants, 1-shot dispute gate, and safe lock promotion",
+        content: include_str!("../presets/software-factory-invariants.yml"),
+        public: true,
+    },
+    EmbeddedPreset {
+        name: "software-factory-swarm",
+        description: "Opt-in v3.0 bounded swarm software factory: parallel read_only verifier (veto_on_fail) and adaptive worktree-isolated builder",
+        content: include_str!("../presets/software-factory-swarm.yml"),
+        public: true,
+    },
+    EmbeddedPreset {
+        name: "software-factory-invariants-swarm",
+        description: "Opt-in v3.0 high-assurance factory (H3 + immutable _helpers.mjs): 2x parallel read_only aspect verifiers + Live Board + veto_on_fail verdict",
+        content: include_str!("../presets/software-factory-invariants-swarm.yml"),
         public: true,
     },
 ];
@@ -146,7 +170,7 @@ mod tests {
     #[test]
     fn test_list_presets_returns_all() {
         let presets = list_presets();
-        assert_eq!(presets.len(), 8, "Expected 8 public presets");
+        assert_eq!(presets.len(), 12, "Expected 12 public presets");
     }
 
     #[test]
@@ -220,7 +244,7 @@ mod tests {
     #[test]
     fn test_preset_names_returns_all_names() {
         let names = preset_names();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 12);
         assert!(names.contains(&"code-assist-astra"));
         assert!(names.contains(&"code-assist-multimodel"));
         assert!(names.contains(&"autoresearch"));
@@ -229,6 +253,10 @@ mod tests {
         assert!(names.contains(&"research"));
         assert!(names.contains(&"review"));
         assert!(names.contains(&"pdd-to-code-assist"));
+        assert!(names.contains(&"software-factory"));
+        assert!(names.contains(&"software-factory-invariants"));
+        assert!(names.contains(&"software-factory-swarm"));
+        assert!(names.contains(&"software-factory-invariants-swarm"));
     }
 
     #[test]
@@ -392,129 +420,120 @@ mod tests {
     }
 
     #[test]
-    fn test_code_assist_uses_canonical_artifact_layout_and_builder_workflow() {
+    fn test_code_assist_uses_lean_two_hat_fail_closed_workflow() {
         let preset = get_preset("code-assist").expect("code-assist should exist");
+        assert!(
+            !preset.content.contains("/home/"),
+            "code-assist preset must not embed personal machine paths"
+        );
+
         let config =
             RalphConfig::parse_yaml(preset.content).expect("embedded preset YAML should parse");
+        config
+            .validate()
+            .expect("code-assist preset should pass validation");
 
         assert_eq!(config.core.specs_dir, ".ralph/specs/");
+        assert!(!config.core.scratchpad.enabled);
+        assert!(
+            config
+                .core
+                .guardrails
+                .iter()
+                .any(|g| g.contains("over-deliberating"))
+        );
         assert_eq!(
             config.event_loop.required_events,
             strings(&["review.passed"])
         );
-
-        let planner = config
-            .hats
-            .get("planner")
-            .expect("planner hat should exist");
-        assert_eq!(planner.triggers, strings(&["build.start", "plan.revise"]));
         assert_eq!(
-            planner.publishes,
-            strings(&["tasks.ready", "review.passed"])
+            config.event_loop.starting_event.as_deref(),
+            Some("build.start")
         );
-        assert!(planner.instructions.contains("--blocked-by"));
-        assert!(planner.instructions.contains(".ralph/specs/{task_name}/"));
-        assert!(planner.instructions.contains("ralph tools task ensure"));
-        assert!(
-            planner
-                .instructions
-                .contains("`code-assist:{task_name}:step-NN:{slug}`")
-        );
-        assert!(planner.instructions.contains("`task_id`"));
-        assert!(planner.instructions.contains("`task_key`"));
-        assert!(planner.instructions.contains("context.md"));
-        assert!(planner.instructions.contains("plan.md"));
-        assert!(planner.instructions.contains("progress.md"));
-        assert!(!planner.instructions.contains("rough-idea.md"));
-        assert!(planner.instructions.contains("`## Verification Notes`"));
-        assert!(planner.instructions.contains("`## Completed Tasks`"));
+        assert_eq!(config.event_loop.completion_promise, "LOOP_COMPLETE");
+        assert_eq!(config.event_loop.max_iterations, 12);
+        assert_eq!(config.event_loop.max_runtime_seconds, 1800);
+        assert_eq!(config.cli.backend, "claude");
+        assert_eq!(config.hats.len(), 2);
+        assert!(!config.hats.contains_key("planner"));
+        assert!(!config.hats.contains_key("critic"));
+        assert!(!config.hats.contains_key("finalizer"));
 
         let builder = config
             .hats
             .get("builder")
             .expect("builder hat should exist");
-        assert!(builder.instructions.contains("CODEASSIST.md"));
-        assert!(
-            builder
-                .instructions
-                .contains("ralph tools task show <task_id> --format json")
-        );
-        assert!(
-            builder
-                .instructions
-                .contains("ralph tools task start <task_id>")
-        );
         assert_eq!(
-            builder.publishes,
-            strings(&["review.ready", "build.blocked", "plan.revise"])
+            builder.triggers,
+            strings(&["build.start", "review.blocked", "review.rejected"])
         );
+        assert_eq!(builder.publishes, strings(&["review.ready"]));
+        assert_eq!(builder.default_publishes.as_deref(), Some("review.ready"));
+        assert_eq!(builder.max_activations, Some(3));
+        assert_eq!(builder.timeout, Some(240));
+        assert_eq!(builder.scratchpad.as_ref().map(|s| s.enabled), Some(false));
 
-        let critic = config.hats.get("critic").expect("critic hat should exist");
-        assert_eq!(
-            critic.publishes,
-            strings(&[
-                "review.rejected",
-                "tasks.ready",
-                "plan.revise",
-                "review.passed"
-            ])
-        );
-        assert!(
-            critic
-                .instructions
-                .contains("ralph tools task close <task_id>")
-        );
-        assert!(critic.instructions.contains("ralph tools task ready"));
-        // Minor findings are tracked as follow-ups instead of triggering another round.
-        assert!(critic.instructions.contains("## Follow-ups"));
-
-        let finalizer = config
+        let reviewer = config
             .hats
-            .get("finalizer")
-            .expect("finalizer hat should exist");
+            .get("reviewer")
+            .expect("reviewer hat should exist");
+        assert_eq!(reviewer.triggers, strings(&["review.ready"]));
         assert_eq!(
-            finalizer.publishes,
-            strings(&["finalization.failed", "LOOP_COMPLETE"])
+            reviewer.publishes,
+            strings(&["review.rejected", "review.passed", "LOOP_COMPLETE"])
         );
-        // Hats only see their own instructions, so the Finalizer needs the
-        // shared docs path spelled out to find context.md / plan.md / progress.md.
-        assert!(finalizer.instructions.contains(".ralph/specs/{task_name}/"));
-        assert!(!finalizer.instructions.contains("task.complete"));
-        // Missing work found at the final gate becomes a task the Builder can pick up.
+        assert_eq!(
+            reviewer.default_publishes.as_deref(),
+            Some("review.rejected"),
+            "reviewer must fail closed on non-emitting or aborted runs"
+        );
+        assert_eq!(reviewer.max_activations, Some(2));
+        assert_eq!(reviewer.timeout, Some(120));
+        assert_eq!(reviewer.scratchpad.as_ref().map(|s| s.enabled), Some(false));
+        assert_eq!(reviewer.disallowed_tools, strings(&["Edit", "Write"]));
         assert!(
-            finalizer
+            reviewer
                 .instructions
-                .contains("`code-assist:{task_name}:fix-NN:{slug}`")
+                .contains("never repeat long digit/character literals")
         );
     }
 
     #[test]
-    fn test_code_assist_multimodel_matches_code_assist_events_with_per_hat_backends() {
+    fn test_code_assist_multimodel_uses_four_hat_workflow_with_per_hat_backends() {
         use ralph_core::{EffortLevel, HatBackend};
-        let base = RalphConfig::parse_yaml(get_preset("code-assist").unwrap().content).unwrap();
         let multi =
             RalphConfig::parse_yaml(get_preset("code-assist-multimodel").unwrap().content).unwrap();
 
         assert_eq!(
             multi.event_loop.required_events,
-            base.event_loop.required_events
+            strings(&["review.passed"])
         );
         assert_eq!(
-            multi.event_loop.starting_event,
-            base.event_loop.starting_event
+            multi.event_loop.starting_event.as_deref(),
+            Some("build.start")
         );
-        for (id, hat) in &base.hats {
-            let m = multi
-                .hats
-                .get(id)
-                .expect("multimodel keeps every code-assist hat");
-            assert_eq!(m.triggers, hat.triggers, "{id} triggers");
-            assert_eq!(m.publishes, hat.publishes, "{id} publishes");
-            assert_eq!(
-                m.default_publishes, hat.default_publishes,
-                "{id} default_publishes"
-            );
-        }
+        assert_eq!(multi.hats.len(), 4);
+        assert_eq!(
+            multi.hats["planner"].triggers,
+            strings(&["build.start", "plan.revise"])
+        );
+        assert_eq!(
+            multi.hats["builder"].triggers,
+            strings(&["tasks.ready", "review.rejected", "finalization.failed"])
+        );
+        assert_eq!(multi.hats["critic"].triggers, strings(&["review.ready"]));
+        assert_eq!(
+            multi.hats["critic"].default_publishes.as_deref(),
+            Some("review.rejected")
+        );
+        assert_eq!(
+            multi.hats["finalizer"].triggers,
+            strings(&["review.passed"])
+        );
+        assert_eq!(
+            multi.hats["finalizer"].default_publishes.as_deref(),
+            Some("finalization.failed")
+        );
 
         // Each hat pins the claude backend and names its model with `model:`,
         // and that model is what reaches the hat's command line.
@@ -790,5 +809,450 @@ mod tests {
                 .contains("ralph tools task start <task_id>")
         );
         assert!(verifier.instructions.contains("`task_id`/`task_key`"));
+    }
+
+    #[test]
+    fn test_software_factory_uses_gated_two_phase_script_hat_workflow() {
+        let preset = get_preset("software-factory").expect("software-factory should exist");
+        assert!(
+            !preset.content.contains("/home/"),
+            "software-factory preset must not embed personal machine paths"
+        );
+
+        let canonical_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../presets/software-factory.yml");
+        let canonical =
+            std::fs::read_to_string(&canonical_path).expect("canonical software-factory.yml");
+        assert_eq!(
+            preset.content, canonical,
+            "embedded software-factory.yml must stay byte-for-byte synced with presets/"
+        );
+
+        let config =
+            RalphConfig::parse_yaml(preset.content).expect("embedded preset YAML should parse");
+        config
+            .validate()
+            .expect("software-factory preset should pass validation");
+
+        assert_eq!(config.cli.backend, "claude");
+        assert!(config.event_loop.enforce_hat_scope);
+        assert_eq!(
+            config.event_loop.required_events,
+            strings(&["review.passed"])
+        );
+        assert_eq!(
+            config.event_loop.starting_event.as_deref(),
+            Some("factory.start")
+        );
+        assert_eq!(config.event_loop.completion_promise, "LOOP_COMPLETE");
+        assert_eq!(config.event_loop.max_iterations, 14);
+        assert_eq!(config.event_loop.max_runtime_seconds, 1800);
+        assert!(!config.core.scratchpad.enabled);
+
+        assert!(
+            config.gates.iter().any(|g| g.event == "LOOP_COMPLETE"),
+            "software-factory must gate LOOP_COMPLETE"
+        );
+
+        let probe = config.hats.get("probe").expect("probe hat should exist");
+        assert!(probe.run.is_some(), "probe must be a script hat");
+
+        let upgrader = config
+            .hats
+            .get("upgrader")
+            .expect("upgrader hat should exist");
+        assert_eq!(upgrader.timeout, Some(300));
+        assert_eq!(upgrader.max_activations, Some(3));
+
+        assert_eq!(config.hats.len(), 5);
+        assert!(
+            !config.hats.contains_key("build_planner"),
+            "promoted H1 software-factory must omit build_planner"
+        );
+        assert!(config.event_loop.stall_detection.enabled);
+        assert_eq!(config.event_loop.stall_detection.max_identical_reads, 2);
+        assert_eq!(
+            config.event_loop.stall_detection.max_no_progress_tool_calls,
+            8
+        );
+        assert_eq!(
+            config.event_loop.stall_detection.no_progress_timeout_secs,
+            120
+        );
+        assert_eq!(config.event_loop.stall_detection.max_stalls, 2);
+        assert_eq!(config.core.guardrails.len(), 3);
+        assert!(
+            config
+                .core
+                .guardrails
+                .iter()
+                .all(|g| !g.contains("Progress-Token Stall Detector")),
+            "mechanical stall detection belongs in the engine, not core.guardrails prose"
+        );
+        assert!(
+            config
+                .core
+                .guardrails
+                .iter()
+                .any(|g| g.contains("verifiable first"))
+        );
+        assert!(
+            config
+                .core
+                .guardrails
+                .iter()
+                .any(|g| g.contains("Fix root causes"))
+        );
+        assert!(
+            config
+                .core
+                .guardrails
+                .iter()
+                .any(|g| g.contains("loop.cancel"))
+        );
+
+        let verify_gate = config
+            .hats
+            .get("verify_gate")
+            .expect("verify_gate hat should exist");
+        assert!(
+            verify_gate.run.is_some(),
+            "verify_gate must be a script hat"
+        );
+        assert_eq!(verify_gate.max_activations, Some(12));
+
+        let builder = config
+            .hats
+            .get("builder")
+            .expect("builder hat should exist");
+        assert_eq!(builder.max_activations, Some(8));
+        assert_eq!(builder.timeout, Some(720));
+        assert!(
+            verify_gate.max_activations.unwrap() > builder.max_activations.unwrap(),
+            "verify_gate.max_activations must exceed builder.max_activations to prevent catch-all fallback"
+        );
+        assert!(builder.triggers.contains(&"upgrade.passed".to_string()));
+        assert!(builder.triggers.contains(&"slice.passed".to_string()));
+        assert!(builder.triggers.contains(&"builder.timeout".to_string()));
+        assert!(builder.triggers.contains(&"upgrader.timeout".to_string()));
+        assert!(builder.triggers.contains(&"verifier.timeout".to_string()));
+        assert!(builder.instructions.contains("3-bullet plan"));
+
+        let verifier = config
+            .hats
+            .get("verifier")
+            .expect("verifier hat should exist");
+        assert_eq!(verifier.max_activations, Some(4));
+        assert_eq!(verifier.timeout, Some(300));
+        assert_eq!(
+            verifier.default_publishes.as_deref(),
+            Some("verify.rejected"),
+            "verifier must fail closed"
+        );
+        assert_eq!(verifier.disallowed_tools, strings(&["Edit", "Write"]));
+        assert!(verifier.publishes.contains(&"slice.passed".to_string()));
+        assert!(verifier.publishes.contains(&"review.passed".to_string()));
+        assert!(verifier.publishes.contains(&"LOOP_COMPLETE".to_string()));
+
+        assert_no_catch_all_and_all_events_routed(&config);
+    }
+
+    fn assert_no_catch_all_and_all_events_routed(config: &RalphConfig) {
+        for (hat_id, hat_cfg) in &config.hats {
+            for trig in &hat_cfg.triggers {
+                assert!(
+                    !trig.contains('*'),
+                    "hat '{hat_id}' must not declare catch-all trigger '{trig}'"
+                );
+            }
+        }
+        let registry = ralph_core::HatRegistry::from_config(config);
+        let starting = config
+            .event_loop
+            .starting_event
+            .as_deref()
+            .expect("starting_event");
+        let start_target = registry.find_by_trigger(starting).map(|id| id.as_str());
+        assert!(
+            start_target.is_some() && start_target != Some("ralph"),
+            "starting_event '{starting}' must route to an explicit scoped hat, got {start_target:?}"
+        );
+        for gate in &config.gates {
+            if let Some(blocked) = gate.blocked.as_deref() {
+                let target = registry.find_by_trigger(blocked).map(|id| id.as_str());
+                assert!(
+                    target.is_some() && target != Some("ralph"),
+                    "gate.blocked '{blocked}' must route to an explicit scoped hat, got {target:?}"
+                );
+            }
+        }
+        let terminal_or_required = |topic: &str| {
+            topic == config.event_loop.completion_promise
+                || config.event_loop.cancellation_promise == topic
+                || config.event_loop.required_events.iter().any(|e| e == topic)
+        };
+        for (hat_id, hat_cfg) in &config.hats {
+            for topic in &hat_cfg.publishes {
+                if terminal_or_required(topic) {
+                    continue;
+                }
+                let target = registry.find_by_trigger(topic).map(|id| id.as_str());
+                assert!(
+                    target.is_some() && target != Some("ralph"),
+                    "published event '{hat_id} -> {topic}' must route to an explicit scoped hat, got {target:?}"
+                );
+            }
+            if let Some(default_topic) = hat_cfg.default_publishes.as_deref()
+                && !terminal_or_required(default_topic)
+            {
+                let target = registry
+                    .find_by_trigger(default_topic)
+                    .map(|id| id.as_str());
+                assert!(
+                    target.is_some() && target != Some("ralph"),
+                    "default_publishes '{hat_id} -> {default_topic}' must route to an explicit scoped hat, got {target:?}"
+                );
+            }
+            for suffix in ["timeout", "exhausted", "scope_violation"] {
+                let topic = format!("{hat_id}.{suffix}");
+                let target = registry.find_by_trigger(&topic).map(|id| id.as_str());
+                assert!(
+                    target.is_some() && target != Some("ralph"),
+                    "synthetic event '{topic}' must route to an explicit scoped hat, got {target:?}"
+                );
+            }
+            if hat_cfg.run.is_some() {
+                let topic = format!("{hat_id}.failed");
+                let target = registry.find_by_trigger(&topic).map(|id| id.as_str());
+                assert!(
+                    target.is_some() && target != Some("ralph"),
+                    "script failure event '{topic}' must route to an explicit scoped hat, got {target:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_software_factory_v25_line_budget_and_native_commands() {
+        let preset = get_preset("software-factory").expect("software-factory should exist");
+        let lines = preset.content.lines().count();
+        assert!(
+            lines <= 105,
+            "software-factory.yml must be <= 105 lines, got {lines}"
+        );
+        assert!(
+            !preset.content.contains("<<"),
+            "must not contain inline heredocs"
+        );
+        assert!(
+            !preset.content.contains("sparks"),
+            "must not mention sparks"
+        );
+
+        let config =
+            RalphConfig::parse_yaml(preset.content).expect("embedded preset YAML should parse");
+        assert_eq!(
+            config.hats["probe"]
+                .run
+                .as_ref()
+                .map(ralph_core::HatRun::argv),
+            Some(strings(&["ralph", "factory", "probe"]))
+        );
+        assert_eq!(
+            config.hats["verify_gate"]
+                .run
+                .as_ref()
+                .map(ralph_core::HatRun::argv),
+            Some(strings(&["ralph", "factory", "verify"]))
+        );
+        let gate_cmd = config
+            .gates
+            .iter()
+            .find(|g| g.event == "LOOP_COMPLETE")
+            .and_then(|g| g.requires.first())
+            .and_then(|r| match r {
+                ralph_core::GateRequirement::Command(cmd) => Some(cmd.command.clone()),
+                ralph_core::GateRequirement::Field(_) => None,
+            });
+        assert_eq!(gate_cmd, Some(strings(&["ralph", "factory", "gate"])));
+    }
+
+    #[test]
+    fn test_software_factory_swarm_presets_topology_sync_and_line_caps() {
+        for (name, max_lines) in [
+            ("software-factory-swarm", 155usize),
+            ("software-factory-invariants-swarm", 160usize),
+        ] {
+            let preset = get_preset(name).unwrap_or_else(|| panic!("{name} should exist"));
+            let lines = preset.content.lines().count();
+            assert!(
+                lines <= max_lines,
+                "{name}.yml must be <= {max_lines} lines, got {lines}"
+            );
+            assert!(
+                !preset.content.contains("<<"),
+                "{name} must not contain inline heredocs"
+            );
+            assert!(
+                !preset.content.contains("sparks"),
+                "{name} must not mention sparks"
+            );
+
+            let canonical_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../../presets/{name}.yml"));
+            let canonical = std::fs::read_to_string(&canonical_path)
+                .unwrap_or_else(|_| panic!("canonical {name}.yml"));
+            assert_eq!(
+                preset.content, canonical,
+                "embedded {name}.yml must stay byte-for-byte synced with presets/"
+            );
+
+            let config = RalphConfig::parse_yaml(preset.content)
+                .unwrap_or_else(|e| panic!("{name} YAML parse failed: {e}"));
+            let warnings = config
+                .validate()
+                .unwrap_or_else(|e| panic!("{name} validation failed: {e}"));
+            assert!(
+                warnings.is_empty(),
+                "{name} should validate with 0 warnings, got: {warnings:?}"
+            );
+            assert_no_catch_all_and_all_events_routed(&config);
+        }
+    }
+
+    #[test]
+    fn test_software_factory_invariants_v25_topology_sync_and_native_commands() {
+        let preset = get_preset("software-factory-invariants")
+            .expect("software-factory-invariants should exist");
+        let lines = preset.content.lines().count();
+        assert!(
+            lines <= 185,
+            "software-factory-invariants.yml must be <= 185 lines, got {lines}"
+        );
+        assert!(
+            !preset.content.contains("/home/"),
+            "software-factory-invariants preset must not embed personal machine paths"
+        );
+        assert!(
+            !preset.content.contains("<<"),
+            "must not contain inline heredocs"
+        );
+        assert!(
+            !preset.content.contains("sparks"),
+            "must not mention sparks"
+        );
+
+        let canonical_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../presets/software-factory-invariants.yml");
+        let canonical = std::fs::read_to_string(&canonical_path)
+            .expect("canonical software-factory-invariants.yml");
+        assert_eq!(
+            preset.content, canonical,
+            "embedded software-factory-invariants.yml must stay byte-for-byte synced with presets/"
+        );
+
+        let config =
+            RalphConfig::parse_yaml(preset.content).expect("embedded preset YAML should parse");
+        config
+            .validate()
+            .expect("software-factory-invariants preset should pass validation");
+
+        assert!(config.event_loop.enforce_hat_scope);
+        assert!(config.event_loop.stall_detection.enabled);
+        assert_eq!(config.event_loop.stall_detection.max_identical_reads, 2);
+        assert_eq!(
+            config.event_loop.stall_detection.max_no_progress_tool_calls,
+            8
+        );
+        assert_eq!(
+            config.event_loop.stall_detection.no_progress_timeout_secs,
+            120
+        );
+        assert_eq!(config.event_loop.stall_detection.max_stalls, 2);
+        assert_eq!(config.core.guardrails.len(), 3);
+        assert!(
+            config
+                .core
+                .guardrails
+                .iter()
+                .all(|g| !g.contains("Progress-Token Stall Detector")),
+            "mechanical stall detection belongs in the engine, not core.guardrails prose"
+        );
+        assert_eq!(config.hats.len(), 8);
+        assert!(!config.hats.contains_key("build_planner"));
+        assert!(config.hats.contains_key("invariant_author"));
+        assert!(config.hats.contains_key("invariant_red_gate"));
+        assert!(config.hats.contains_key("invariant_dispute_gate"));
+        assert!(
+            config.hats["invariant_author"]
+                .instructions
+                .contains("<=180")
+        );
+        assert!(
+            config.hats["invariant_author"]
+                .instructions
+                .contains("50-90 LOC")
+        );
+        assert!(
+            config.hats["invariant_author"]
+                .instructions
+                .contains("./_helpers.mjs")
+        );
+        assert!(
+            config.hats["invariant_author"]
+                .instructions
+                .contains("Object.keys(mod).sort()")
+        );
+        assert!(
+            config.hats["builder"]
+                .publishes
+                .contains(&"invariants.dispute".to_string())
+        );
+        assert!(
+            config.hats["verify_gate"].max_activations.unwrap()
+                > config.hats["builder"].max_activations.unwrap()
+        );
+        assert_eq!(
+            config.hats["probe"]
+                .run
+                .as_ref()
+                .map(ralph_core::HatRun::argv),
+            Some(strings(&["ralph", "factory", "probe", "--invariants"]))
+        );
+        assert_eq!(
+            config.hats["invariant_red_gate"]
+                .run
+                .as_ref()
+                .map(ralph_core::HatRun::argv),
+            Some(strings(&["ralph", "factory", "invariants", "red-gate"]))
+        );
+        assert_eq!(
+            config.hats["invariant_dispute_gate"]
+                .run
+                .as_ref()
+                .map(ralph_core::HatRun::argv),
+            Some(strings(&["ralph", "factory", "invariants", "dispute-gate"]))
+        );
+        assert_eq!(
+            config.hats["verify_gate"]
+                .run
+                .as_ref()
+                .map(ralph_core::HatRun::argv),
+            Some(strings(&["ralph", "factory", "verify", "--invariants"]))
+        );
+        let gate_cmd = config
+            .gates
+            .iter()
+            .find(|g| g.event == "LOOP_COMPLETE")
+            .and_then(|g| g.requires.first())
+            .and_then(|r| match r {
+                ralph_core::GateRequirement::Command(cmd) => Some(cmd.command.clone()),
+                ralph_core::GateRequirement::Field(_) => None,
+            });
+        assert_eq!(
+            gate_cmd,
+            Some(strings(&["ralph", "factory", "gate", "--invariants"]))
+        );
+        assert_no_catch_all_and_all_events_routed(&config);
     }
 }

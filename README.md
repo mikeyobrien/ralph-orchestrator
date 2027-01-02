@@ -41,6 +41,26 @@ cargo install ralph-cli
 
 ## Quick Start
 
+### Software Factory (3 Steps)
+
+```bash
+# 1. Scaffold COMPASS.md and a concise factory: ralph.yml
+ralph factory init
+
+# 2. Write PROMPT.md (edit cli.backend in ralph.yml if not using claude)
+cat > PROMPT.md << 'EOF'
+Add input validation to the /users endpoint with tests.
+EOF
+
+# 3. Validate and run
+ralph preflight -c ralph.yml
+ralph run -P PROMPT.md
+```
+
+Use `ralph factory init --with-invariants` for SHA-256 locked black-box invariants, or add `--parallel-verify` for 2× parallel read-only aspect verifiers and the live swarm board. See the [Software Factory guide](https://mikeyobrien.github.io/ralph-orchestrator/guide/software-factory/).
+
+### Traditional & PDD Mode
+
 ```bash
 # 1. Initialize Ralph with your preferred backend
 ralph init --backend claude
@@ -140,7 +160,7 @@ Ralph implements the [Ralph Wiggum technique](https://ghuntley.com/ralph/) — a
 - **Hat System** — Specialized personas coordinating through events
 - **Backpressure** — Gates that reject incomplete work (tests, lint, typecheck)
 - **Memories & Tasks** — Persistent learning and runtime work tracking
-- **5 Supported Builtins** — `code-assist`, `debug`, `research`, `review`, and `pdd-to-code-assist`, with more patterns documented as examples
+- **12 Built-in Hat Collections** — including the 4 Software Factory workflows (`software-factory`, `software-factory-invariants`, `software-factory-swarm`, `software-factory-invariants-swarm`), plus `code-assist`, `code-assist-astra`, `code-assist-multimodel`, `debug`, `research`, `review`, `autoresearch`, and `pdd-to-code-assist`
 
 ## RObot (Human-in-the-Loop)
 
@@ -176,6 +196,7 @@ Full documentation is available at **[mikeyobrien.github.io/ralph-orchestrator](
 
 - [Installation](https://mikeyobrien.github.io/ralph-orchestrator/getting-started/installation/)
 - [Quick Start](https://mikeyobrien.github.io/ralph-orchestrator/getting-started/quick-start/)
+- [Software Factory](https://mikeyobrien.github.io/ralph-orchestrator/guide/software-factory/)
 - [Configuration](https://mikeyobrien.github.io/ralph-orchestrator/guide/configuration/)
 - [CLI Reference](https://mikeyobrien.github.io/ralph-orchestrator/guide/cli-reference/)
 - [Presets](https://mikeyobrien.github.io/ralph-orchestrator/guide/presets/)
@@ -212,16 +233,19 @@ Homebrew is not currently published from this repository's automated release flo
 
 **How do I start a new project with Ralph?**
 ```bash
-ralph init --backend claude
-ralph plan "Add user authentication with JWT"
-ralph run -p "Implement the feature in .ralph/specs/user-authentication/"
+ralph factory init
+# Write PROMPT.md (edit cli.backend in ralph.yml if not using claude)
+ralph preflight -c ralph.yml
+ralph run -P PROMPT.md
 ```
+
+Or use traditional/PDD mode with `ralph init --backend claude` and `ralph plan`.
 
 **What backends does Ralph support?**
 Claude Code, Kiro, Gemini CLI, Codex, Forge, Amp, Copilot CLI, OpenCode, Pi, Roo, and OMP (oh-my-pi).
 
 **What is the "hat system"?**
-Ralph uses specialized personas (hats) that coordinate through events. Each hat has a specific role — code-assist, debug, research, review, and pdd-to-code-assist — enabling structured multi-step task execution.
+Ralph uses specialized personas (hats) that coordinate through events. Built-in collections include the 4 `software-factory*` workflows plus `code-assist`, `debug`, `research`, `review`, `autoresearch`, and `pdd-to-code-assist`.
 
 ### RObot (Human-in-the-Loop)
 

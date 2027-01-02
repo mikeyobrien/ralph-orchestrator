@@ -235,6 +235,68 @@ Controls the orchestration loop behavior.
 | `starting_event` | string | `null` | First event (enables hat mode) |
 | `checkpoint_interval` | integer | `5` | Git checkpoint frequency |
 | `prompt_file` | string | `"PROMPT.md"` | Default prompt file |
+| `stall_detection` | object | see below | Native intra-iteration stall detection settings |
+| `swarm` | object | see below | Tier 1 global bounded swarm caps and trail TTL |
+
+#### event_loop.stall_detection
+
+Tracks normalized tool calls and workspace progress signals inside each iteration so stuck read/exec loops terminate and recover cleanly without prompt prose.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `enabled` | boolean | `true` | Enable intra-iteration stall detection |
+| `max_identical_reads` | integer | `2` | Trips at `max_identical_reads` consecutive identical reads or `max_identical_reads + 1` total since the last workspace/events mutation. Set `0` to disable |
+| `max_no_progress_tool_calls` | integer | `8` | Maximum tool calls completed since the last progress token without progress. Set `0` to disable |
+| `no_progress_timeout_secs` | integer | `120` | Wall-clock seconds since the last progress token while completing tool calls without progress. Evaluated only when a tool completes without progress or between tool calls (never interrupts a single in-flight slow command mid-execution). Set `0` to disable |
+| `max_stalls` | integer | `2` | Consecutive stalled iterations before stopping with `TerminationReason::LoopStalled` (resets to `0` on any non-stalled iteration; effective minimum `1`) |
+
+#### event_loop.swarm
+
+Tier 1 global swarm controls for parallel hat execution and the live message board.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `max_parallel_workers` | integer | `2` | Hard global ceiling on concurrent workers (must be `>= 1`). When omitted, the effective ceiling is `max(2, max_hat_concurrency)` for backwards compatibility; when set explicitly, any hat's `concurrency > max_parallel_workers` fails validation |
+| `max_tokens` | integer | `null` | Optional global effective-token ceiling across the run (must be `>= 1` when set) |
+| `trail_ttl_secs` | integer | `600` | Default evaporation TTL in seconds for `.ralph/swarm-trails.jsonl` records |
+| `allow_parallel_hats` | boolean | `false` | Opt-in heterogeneous parallel execution of simultaneously triggered distinct hats under `max_parallel_workers` when isolation-safe |
+
+### factory
+
+Optional top-level sugar that expands a compact block into standard, inspectable `event_loop`, `core`, `hooks`, `gates`, and `hats` sections. Expansion runs deterministically **before** core defaults are merged underneath (idempotent via `_factory_applied: true`). Unknown keys under `factory:` are rejected. See [Software Factory](software-factory.md) for full workflows and `ralph factory init`.
+
+```yaml
+factory:
+  invariants: false       # default: false (H1 lean closed-loop)
+  parallel_verify: false  # default: false (single verifier)
+  planning: inline        # inline (default) or separate
+  max_workers: 2          # optional (>= 1)
+
+cli:
+  backend: "claude"
+  prompt_mode: "arg"
+```
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `invariants` | boolean | `false` | `false` selects H1 lean closed-loop (`probe`, `upgrader`, `builder`, `verify_gate`, `verifier`); `true` adds locked black-box invariant gates (`invariant_author`, `invariant_red_gate`, `invariant_dispute_gate`) and passes `--invariants` to `probe`, `verify`, and `gate` |
+| `parallel_verify` | boolean | `false` | `false` uses a single fresh-context `verifier`; `true` configures 2× parallel read-only aspect verifiers (`concurrency: 2`, `isolation: read_only`, `token_budget: 300000`, `wall_budget_secs: 300`), `verify --fanout-aspects`, and deterministic `verdict` (`aggregate.mode: veto_on_fail`, `cancel_remaining: true`, `timeout: 300`) using `ralph swarm post`/`read` |
+| `planning` | enum | `"inline"` | `"inline"` omits `build_planner` (builder plans inline); `"separate"` adds a read-only `build_planner` hat (`disallowed_tools: [Edit, Write]`, `timeout: 240`) |
+| `max_workers` | integer | `null` | Sets `event_loop.swarm.max_parallel_workers` (must be `>= 1`). Defaults to `2` when `parallel_verify: true`; omitted otherwise unless explicitly set |
+
+**Compiled defaults:** `starting_event: factory.start`, `completion_promise: LOOP_COMPLETE`, `cancellation_promise: loop.cancel`, `required_events: [review.passed]`, `enforce_hat_scope: true`, `max_consecutive_failures: 4`, `stall_detection` enabled with its defaults, `core.scratchpad: { enabled: false }`, `hooks: { enabled: false, defaults: { max_output_bytes: 65536 } }`, and a `LOOP_COMPLETE` gate (blocked topic `verify.blocked`) running `ralph factory gate [--invariants]` (`timeout: 180`). Budget defaults scale with mode:
+
+- `max_iterations`: `14` (default), `16` (`planning: separate` or `parallel_verify: true`), `18` (`separate` + `parallel_verify`), `22` (`invariants`), `24` (`invariants` + `separate` or `parallel_verify`), `26` (all three enabled).
+- `max_script_runs`: `36` with `invariants: true`, else `30`.
+- `max_runtime_seconds`: `3600` with `invariants: true`, else `1800`.
+
+**Overrides & composition:**
+- `cli:` is untouched.
+- `event_loop`, `core`, and `hooks` deep-merge so every explicit user key wins.
+- `core.guardrails` preserves every explicit user guardrail verbatim and in order, appending only missing built-in factory guardrails.
+- `gates` keeps explicit user gates and skips any default gate whose `event` already exists in the user list.
+- `hats` keeps explicit user hat entries over compiled hats with the same key.
+- Because `factory:` expands into standard config sections, `-H builtin:<name>` composes normally per [Combined Config Compatibility](#combined-config-compatibility-c-h).
 
 ### cli
 
@@ -249,6 +311,7 @@ Backend configuration.
 - `claude` — Claude Code
 - `kiro` / `kiro-acp` — Kiro (both invoke the `kiro-cli` binary)
 - `gemini` — Gemini CLI
+- `agy` / `antigravity` — Antigravity (both invoke the `agy` binary)
 - `codex` — Codex
 - `forge` — Forge
 - `amp` — Amp
@@ -432,7 +495,7 @@ Specialized personas for hat-based mode.
 | `default_publishes` | string | No | Event published when an iteration emits none |
 | `max_activations` | integer | No | Limit activations (script runs count) |
 | `run` | string or list | No | Run this command instead of a model. See [Script hats](#script-hats) |
-| `timeout` | integer | No | Seconds before the hat's backend or script is stopped |
+| `timeout` | integer | No | Seconds before the hat's backend or script is stopped (see wall-clock semantics below) |
 | `backend` | string | No | Backend override |
 | `effort` | string | No | Reasoning effort for this hat: `low`, `medium`, `high`, `xhigh`, or `max`. Inherits `cli.effort`. Passed as `--effort` to Claude; other backends ignore it |
 | `model` | string | No | Model ID for this hat. Inherits `cli.model`. Passed as `--model <id>` to Claude and Kiro and `-m <id>` to Codex; other backends ignore it. A model flag already in the hat's backend args wins |
@@ -459,6 +522,19 @@ hats:
 ```
 
 **Resolution order:** hat override → `core.scratchpad` → defaults.
+
+**`hats.<hat>.timeout` wall-clock semantics.** Worker timeout resolves as `hat.timeout`, else `adapters.<backend>.timeout`, else `adapters.default.timeout`, else `300` seconds (`aggregate.timeout` is aggregator-wait only). In **non-interactive** (autonomous/headless) mode, the resolved timeout is always enforced as a wall-clock limit. In **interactive** mode, a wall-clock limit is enforced only when `hats.<hat>.timeout` is explicitly set; otherwise the iteration relies on interactive idle timeout rather than interrupting an active session at the adapter default.
+
+**`default_publishes` safety and gating.** For non-script hats, `default_publishes` is suppressed if the backend exits non-zero without emitting any regular or wave events, so downstream hats do not spin on failed or empty runs. If `default_publishes` equals `event_loop.completion_promise`, Ralph refuses to complete silently (config load error on script hats; targeted `task.resume` recovery event on model hats). Injected `default_publishes` events still pass through `gates:`, emitting the gate's `blocked` topic if the gate fails.
+
+### Giving a Hat a Fresh Context
+
+Review hats often should not inherit the builder's scratchpad notes (its plan, reasoning, or self-assessment). Because hats inherit `core.scratchpad` when `scratchpad` is omitted, set `scratchpad` explicitly on the reviewer while keeping the global scratchpad enabled for planning and building:
+
+- **Disable scratchpad completely** (`scratchpad: { enabled: false }`) so the reviewer receives no `<scratchpad>` block and starts from the diff and codebase alone.
+- **Isolate to a dedicated file** (`scratchpad: .ralph/agent/reviewer.md`) if the reviewer needs its own notes across review rounds without seeing the builder's scratchpad.
+
+See [With Per-Hat Scratchpads](#with-per-hat-scratchpads) for a full plan/build/review configuration example. With `RALPH_DIAGNOSTICS=1`, `.ralph/diagnostics/<timestamp>/prompt-log.md` records `Scratchpad: disabled (fresh context)` or `Scratchpad: enabled (<path>)` at the top of each iteration so you can confirm isolation after a run.
 
 ### Script hats
 
@@ -541,7 +617,8 @@ detection.
 
 **Limits.**
 - The hat's `timeout` stops the command. If the hat sets none, the global backend's adapter timeout (`adapters.<backend>.timeout`, default 300) applies. The command runs in its own process group, so a timeout or Ctrl+C stops its children too.
-- Each output stream is captured up to `hooks.defaults.max_output_bytes` (8192 by default). Anything past that is dropped without blocking the command.
+- Each output stream (stdout and stderr) is captured independently up to `65536` bytes (64 KiB), decoupled from `hooks.defaults.max_output_bytes` (default `8192`). Anything past that is dropped without blocking the command.
+- `RALPH_TRIGGER_PAYLOAD` is also capped at `64 KiB` (`65536` bytes); read `RALPH_TRIGGER_EVENTS_FILE` for untruncated payloads.
 - A child left running in the background (`sleep 60 &`) keeps the output pipes open, so the run lasts until that child exits or the timeout fires. Redirect a background child's output (`cmd >/dev/null 2>&1 &`), or don't leave one running.
 
 ## Fragments
@@ -732,8 +809,8 @@ other: to a hat that triggers on it, or to Ralph. Each block is logged as
 thrashing and stale-loop detection.
 
 Gates apply wherever an event enters the loop: `ralph emit`, wave dispatch,
-events that arrive while Ralph waits for a human, and events replayed on
-resume.
+`default_publishes` fallback injection, events that arrive while Ralph waits
+for a human, and events replayed on resume.
 
 ### Gating completion
 

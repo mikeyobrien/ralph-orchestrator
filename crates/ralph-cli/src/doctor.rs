@@ -462,6 +462,12 @@ mod tests {
             disallowed_tools: vec![],
             timeout: None,
             concurrency: 1,
+            max_in_flight: None,
+            token_budget: None,
+            wall_budget_secs: None,
+            scale: None,
+            isolation: ralph_core::IsolationMode::default(),
+            requires_seen: vec![],
             aggregate: None,
             run: None,
         }

@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.1] - 2026-12-31
+
+### Fixed
+
+- Replaced all four Linux-only `nix::sys::wait::{Id, waitid}` calls (`hooks/executor.rs`, `pty_executor.rs`, `cli_executor.rs`, `swarm_runner.rs`) with a shared cross-platform Unix helper (`ralph_core::unix_process::poll_child_exited_nowait`) backed by `rustix::process::waitid`, fixing macOS (`aarch64-apple-darwin` and `x86_64-apple-darwin`) compilation while preserving non-reaping `WNOWAIT` semantics and `unsafe_code = "forbid"`.
+- Aligned `ralph swarm post --kind` prompt/help strings from `dead_end` to `dead-end` in `factory_sugar.rs`, `software-factory-invariants-swarm.yml` (and its embedded copy), and `swarm_cli.rs` to match clap's kebab-case enum parsing.
+
+### Changed
+
+- Added a `Check macOS` CI job (`macos-15`, `cargo check --workspace --all-targets`) to `.github/workflows/ci.yml` so macOS compilation regressions are caught on every PR and `main` push.
+
+## [2.14.0] - 2026-12-31
+
+### Added
+
+- Software Factory workflow and `factory:` top-level YAML sugar (`invariants`, `parallel_verify`, `planning`, `max_workers`), native `ralph factory init|probe|verify|gate|invariants|verdict` CLI (`verify --invariants --fanout-aspects`, `invariants red-gate|dispute-gate|helpers`, `init --with-invariants --parallel-verify --force`), `COMPASS.md` scaffold (`<=30` lines), and SHA-256-locked immutable `.ralph-invariants/_helpers.mjs` (#456).
+- Bounded swarm semantics: `event_loop.swarm` global caps (`max_parallel_workers`, `max_tokens`, `trail_ttl_secs`, `allow_parallel_hats`) alongside per-hat `scale` (`min`/`max`/`recruit_on`) adaptive recruitment; `AggregateMode` (`Quorum`, `FirstVerified`, `VetoOnFail` with `cancel_remaining`); `IsolationMode` (`Auto`, `ReadOnly`, `Worktree`); `flock()`-protected `.ralph/swarm-trails.jsonl` with TTL evaporation and SHA-256 deduplication; `requires_seen` gating; and live `ralph swarm post|read` message board (`finding`, `dead-end`, `claim`, `veto`) (#456).
+- Native `ProgressWatchdog` stall detection (`event_loop.stall_detection` across CLI, PTY, and ACP executors) terminating stalled loops with `TerminationReason::LoopStalled` (exit code `1`), calibrated against `agy` NDJSON traces (`max_identical_reads` default `2`), while preserving user `core.guardrails` verbatim (#456).
+- Promoted Software Factory presets: `software-factory`, `software-factory-invariants`, `software-factory-swarm`, and `software-factory-invariants-swarm` (#456).
+- Astra review and evidence workflows (independent signoff, reusable evidence packets, retained behavior checks, and the `code-assist-astra` preset) with shared runtime and test paths across CLI, core, adapters, and scenario runners.
+
+### Changed
+
+- Replaced `code-assist` with a lean two-hat implementation workflow featuring independent read-only review (#456).
+- Bumped dashboard dependency `tailwind-merge` from `3.4.0` to `3.4.1` (#440).
+- Shared task status, RPC helpers, and test fixtures across the web server and dashboard, handling pending tasks on the detail page while preserving existing actions and response contracts.
+- Updated workspace formatting and lint compliance for Rust 1.101 `clippy` (including `clippy::ifs_as_logical_ops`) and `rustfmt` (#456).
+
+### Fixed
+
+- Deterministic local `ralph hats graph` rendering for `unicode`, `ascii`, `compact`, and `mermaid`, with `--format ai` kept as an explicit opt-in (#410, #456).
+- OpenCode `--format json` NDJSON stream parser (`opencode_stream.rs`) reporting live input/output tokens, prompt cache read/write counts, context utilization, turn count, and cumulative USD cost from `step_finish` events (#441, #456).
+- Wall-clock `hats.<hat>.timeout` enforcement on sequential activations, `TerminationType::WallTimeout` classification, termination hook guards, and ACP kill-race handling (#412, #456).
+- Routed `default_publishes` through `gate_event` and suppressed `default_publishes` on non-zero backend exits (#456).
+- Independent `64 KiB` output cap (`DEFAULT_SCRIPT_HAT_MAX_OUTPUT_BYTES`) for script hats (#456).
+- Process-group `SIGKILL` cleanup on timeouts across CLI, PTY, gate, and hook executors (#456).
+- Isolated sibling `.ralph-invariants/` writes during parallel runs and fixed swarm/factory preflight edge cases (#456).
+- Fixed search, diagnostics, and cancellation regressions during the v2 simplification pass.
+
+### Documentation
+
+- Added fresh-context per-hat scratchpad isolation documentation and tests, with `prompt-log.md` recording `Scratchpad: disabled (fresh context)` or `Scratchpad: enabled (<path>)` when `RALPH_DIAGNOSTICS=1` (#414, #456).
+- Moved the full agent guide to `docs/agent-guide.md` and trimmed `AGENTS.md` (#456).
+- Recorded Ralph workflow experiments and parked v3 designs.
+- Updated Software Factory and `code-assist` preset descriptions in `presets/index.json` (#456).
+- Overhauled release documentation with the Software Factory quick-start guide (`docs/guide/software-factory.md`) and updated getting-started, CLI, configuration, presets, backends, and advanced swarm/stall-detection/event docs.
+
 ## [2.1.0] - 2026-01-20
 
 ### Added
