@@ -23,6 +23,31 @@ fn run_ralph_with_home(temp_path: &Path, home_path: &Path, args: &[&str]) -> Out
 }
 
 #[test]
+fn test_run_rejects_missing_explicit_config_even_with_default_name() {
+    let dir = TempDir::new().unwrap();
+    let output = run_ralph(
+        dir.path(),
+        &[
+            "run",
+            "-c",
+            "ralph.yml",
+            "--dry-run",
+            "--skip-preflight",
+            "--prompt",
+            "hello",
+            "--backend",
+            "claude",
+            "--no-tui",
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("ralph.yml"), "{stderr}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Dry run mode"));
+}
+
+#[test]
 fn test_run_dry_run_succeeds() {
     let temp_dir = TempDir::new().expect("temp dir");
     let temp_path = temp_dir.path();

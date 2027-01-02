@@ -34,6 +34,11 @@ The `-c` flag specifies where to load **core** configuration from. If not provid
 
 The first non-override core source is used as the base config. Later core overrides replace earlier values.
 
+If you explicitly select a missing file with `-c` or `--config`, Ralph exits with
+status 1 and names the file on stderr before running checks. If you omit the
+file and the default path is missing, `run` and `preflight` warn and continue
+with defaults.
+
 Backward compatibility: a `-c` config file may still contain `hats`/`events` (single-file combined config).
 
 If `-H/--hats` is provided, it takes precedence over hats in `-c`:

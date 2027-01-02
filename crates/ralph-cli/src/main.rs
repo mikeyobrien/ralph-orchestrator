@@ -558,16 +558,11 @@ pub(crate) fn load_config_with_overrides(
 
     let (primary_value, primary_label, primary_uses_defaults) = match primary_sources.first() {
         Some(ConfigSource::File(path)) => {
-            if path.exists() {
-                let label = path.display().to_string();
-                let content = std::fs::read_to_string(path)
-                    .with_context(|| format!("Failed to load config from {}", label))?;
-                let value = config_resolution::parse_yaml_value(&content, &label)?;
-                (Some(value), label, false)
-            } else {
-                warn!("Config file {:?} not found, using defaults", path);
-                (None, path.display().to_string(), false)
-            }
+            let label = path.display().to_string();
+            let content = std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to load config from {}", label))?;
+            let value = config_resolution::parse_yaml_value(&content, &label)?;
+            (Some(value), label, false)
         }
         Some(ConfigSource::Builtin(name)) => {
             anyhow::bail!(
@@ -1166,11 +1161,17 @@ async fn main() -> Result<()> {
 
     let diagnostics = init_logging(&cli);
 
-    // Parse all config sources from CLI
     let config_sources = if cli.config.is_empty() {
-        vec![ConfigSource::parse(
-            &default_config_path().to_string_lossy(),
-        )]
+        // Let the loaders discover optional files. Forwarding one as -c to the
+        // TUI child would make it required. The bot daemon needs a direct path.
+        let default = ConfigSource::parse(&default_config_path().to_string_lossy());
+        if matches!(cli.command, Some(Commands::Bot(_)))
+            || !matches!(default, ConfigSource::File(_))
+        {
+            vec![default]
+        } else {
+            Vec::new()
+        }
     } else {
         let mut sources = Vec::new();
         for value in &cli.config {
@@ -3487,13 +3488,19 @@ core:
     }
 
     #[test]
-    fn test_load_config_with_overrides_missing_file_falls_back_to_defaults() {
+    fn test_load_config_with_overrides_rejects_missing_explicit_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = [ConfigSource::File(dir.path().join("missing.yml"))];
+        let error = load_config_with_overrides(&sources).unwrap_err();
+        assert!(error.to_string().contains("missing.yml"));
+    }
+
+    #[test]
+    fn test_load_config_with_overrides_missing_default_uses_defaults() {
         let temp_dir = tempfile::tempdir().unwrap();
         let _cwd = CwdGuard::set(temp_dir.path());
 
-        let sources = vec![ConfigSource::File(PathBuf::from("missing.yml"))];
-
-        let config = load_config_with_overrides(&sources).unwrap();
+        let config = load_config_with_overrides(&[]).unwrap();
 
         assert_ne!(config.core.scratchpad.path, "");
         let expected_root = std::fs::canonicalize(temp_dir.path())

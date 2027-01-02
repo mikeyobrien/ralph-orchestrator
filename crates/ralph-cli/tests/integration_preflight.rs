@@ -30,6 +30,12 @@ fn test_preflight_check_config_json() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warning = "not found, using defaults";
+    assert!(
+        stderr.contains(warning) || stdout.contains(warning),
+        "{stderr}\n{stdout}"
+    );
     let json_start = stdout.find('{').expect("no json start");
     let json_end = stdout.rfind('}').expect("no json end");
     let json = &stdout[json_start..=json_end];
@@ -39,6 +45,50 @@ fn test_preflight_check_config_json() {
     let checks = report["checks"].as_array().expect("checks array");
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0]["name"], "config");
+}
+
+#[test]
+fn test_preflight_rejects_missing_explicit_config_before_checks() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("good.yml"), "hats: {}\n").unwrap();
+    let output = ralph_preflight(
+        dir.path(),
+        &[
+            "preflight",
+            "--check",
+            "config",
+            "--format",
+            "json",
+            "--config",
+            "./missing.yml",
+            "-H",
+            "good.yml",
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("./missing.yml"), "{stderr}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("\"checks\""));
+}
+
+#[test]
+fn test_preflight_ignores_missing_secondary_config() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("first.yml"), "{}\n").unwrap();
+    let output = ralph_preflight(
+        dir.path(),
+        &[
+            "preflight",
+            "--check",
+            "config",
+            "-c",
+            "first.yml",
+            "-c",
+            "missing.yml",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]
